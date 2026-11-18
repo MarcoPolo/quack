@@ -4,7 +4,7 @@ import (
 	"net"
 	"net/netip"
 
-	"github.com/marco/quic/quic"
+	"origin.cursor.com/marcopolo/m-quic/quic"
 )
 
 type plainSocket struct {

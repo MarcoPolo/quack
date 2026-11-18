@@ -8,7 +8,7 @@ import (
 	"net/netip"
 	"testing"
 
-	"github.com/marco/quic/internal/testutil"
+	"origin.cursor.com/marcopolo/m-quic/internal/testutil"
 )
 
 func newFeaturePair(t *testing.T, client, server Config) *corePair {

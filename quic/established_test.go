@@ -9,7 +9,7 @@ import (
 	"net/netip"
 	"testing"
 
-	"github.com/marco/quic/internal/testutil"
+	"origin.cursor.com/marcopolo/m-quic/internal/testutil"
 )
 
 type corePair struct {

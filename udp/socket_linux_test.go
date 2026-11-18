@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/marco/quic/quic"
+	"origin.cursor.com/marcopolo/m-quic/quic"
 )
 
 func TestLinuxSocketBatch(t *testing.T) {

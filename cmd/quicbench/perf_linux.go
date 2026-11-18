@@ -6,7 +6,7 @@ import (
 	"os"
 	"os/exec"
 
-	"github.com/marco/quic/internal/perfcount"
+	"origin.cursor.com/marcopolo/m-quic/internal/perfcount"
 	"golang.org/x/sys/unix"
 )
 

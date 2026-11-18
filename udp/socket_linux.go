@@ -13,7 +13,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
-	"github.com/marco/quic/quic"
+	"origin.cursor.com/marcopolo/m-quic/quic"
 )
 
 const groBufferSize = 64 << 10

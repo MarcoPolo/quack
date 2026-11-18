@@ -18,10 +18,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/marco/quic/hq"
-	"github.com/marco/quic/internal/tlsinterop"
-	"github.com/marco/quic/quic"
-	"github.com/marco/quic/udp"
+	"origin.cursor.com/marcopolo/m-quic/hq"
+	"origin.cursor.com/marcopolo/m-quic/internal/tlsinterop"
+	"origin.cursor.com/marcopolo/m-quic/quic"
+	"origin.cursor.com/marcopolo/m-quic/udp"
 )
 
 func main() {

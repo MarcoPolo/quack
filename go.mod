@@ -1,4 +1,4 @@
-module github.com/marco/quic
+module origin.cursor.com/marcopolo/m-quic
 
 go 1.27.3
 

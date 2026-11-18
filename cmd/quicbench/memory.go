@@ -10,7 +10,7 @@ import (
 	"math/rand"
 	"os"
 
-	"github.com/marco/quic/quic"
+	"origin.cursor.com/marcopolo/m-quic/quic"
 )
 
 const batchSize = 32

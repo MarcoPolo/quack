@@ -11,8 +11,8 @@ import (
 	"net/netip"
 	"time"
 
-	"github.com/marco/quic/hq"
-	"github.com/marco/quic/quic"
+	"origin.cursor.com/marcopolo/m-quic/hq"
+	"origin.cursor.com/marcopolo/m-quic/quic"
 )
 
 const batchSize = 32

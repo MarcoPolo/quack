@@ -7,7 +7,7 @@ import (
 	"io/fs"
 	"strings"
 
-	"github.com/marco/quic/quic"
+	"origin.cursor.com/marcopolo/m-quic/quic"
 )
 
 const ALPN = "hq-interop"

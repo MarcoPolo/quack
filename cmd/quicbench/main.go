@@ -23,9 +23,9 @@ import (
 	"testing/fstest"
 	"time"
 
-	"github.com/marco/quic/internal/perfcount"
-	"github.com/marco/quic/internal/testutil"
-	"github.com/marco/quic/udp"
+	"origin.cursor.com/marcopolo/m-quic/internal/perfcount"
+	"origin.cursor.com/marcopolo/m-quic/internal/testutil"
+	"origin.cursor.com/marcopolo/m-quic/udp"
 )
 
 const callgrindBase = 0x43540000

@@ -10,8 +10,8 @@ import (
 	"net/netip"
 	"time"
 
-	"github.com/marco/quic/hq"
-	"github.com/marco/quic/quic"
+	"origin.cursor.com/marcopolo/m-quic/hq"
+	"origin.cursor.com/marcopolo/m-quic/quic"
 )
 
 // Serve runs a multi-connection listener until ctx is canceled or the

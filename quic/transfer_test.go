@@ -3,8 +3,8 @@ package quic_test
 import (
 	"testing"
 
-	"github.com/marco/quic/internal/sim"
-	"github.com/marco/quic/internal/testutil"
+	"origin.cursor.com/marcopolo/m-quic/internal/sim"
+	"origin.cursor.com/marcopolo/m-quic/internal/testutil"
 )
 
 func TestTransfer(t *testing.T) {

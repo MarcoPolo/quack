@@ -15,9 +15,9 @@ import (
 
 	qgo "github.com/quic-go/quic-go"
 
-	"github.com/marco/quic/internal/testutil"
-	"github.com/marco/quic/quic"
-	"github.com/marco/quic/udp"
+	"origin.cursor.com/marcopolo/m-quic/internal/testutil"
+	"origin.cursor.com/marcopolo/m-quic/quic"
+	"origin.cursor.com/marcopolo/m-quic/udp"
 )
 
 func loopback(t *testing.T) *net.UDPConn {
