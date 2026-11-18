@@ -44,7 +44,10 @@ func (c *Conn) acknowledge(i int, r *reader, ecn bool) error {
 		}
 		for j := range s.sent[:s.active] {
 			p := &s.sent[j]
-			if p.size == 0 || p.pn < start || p.pn >= end {
+			if p.pn >= end {
+				break
+			}
+			if p.size == 0 || p.pn < start {
 				continue
 			}
 			c.inFlight -= p.size
@@ -202,11 +205,17 @@ func (s *space) previous(pn uint64) *packetHistory {
 }
 func (c *Conn) detectLoss(i int) {
 	s := &c.spaces[i]
+	if s.active == 0 || s.sent[0].pn+1 >= s.largestAck {
+		return
+	}
 	delay := c.lossDelay()
 	anyLost, blackHole := false, false
 	for j := range s.sent[:s.active] {
 		p := &s.sent[j]
-		if p.size == 0 || p.pn+1 >= s.largestAck {
+		if p.pn+1 >= s.largestAck {
+			break
+		}
+		if p.size == 0 {
 			continue
 		}
 		if s.largestAck-(p.pn+1) < 3 && c.now-p.time < delay {
@@ -302,12 +311,10 @@ func (c *Conn) deadline() (Time, int, bool) {
 		if s.discarded {
 			continue
 		}
-		for j := range s.sent[:s.active] {
-			p := &s.sent[j]
-			if p.size == 0 {
-				continue
-			}
-			if t := p.time + c.lossDelay(); p.pn+1 < s.largestAck && t < loss {
+		// Outstanding packets are compacted in send order. Only the
+		// oldest can supply the earliest time-threshold loss deadline.
+		if s.active != 0 && s.sent[0].pn+1 < s.largestAck {
+			if t := s.sent[0].time + c.lossDelay(); t < loss {
 				loss = t
 				lossSpace = i
 			}
@@ -344,11 +351,10 @@ func (c *Conn) NextTimeout() Time {
 		if c.pacingBlocked {
 			deadline = min(deadline, c.pacing.next)
 		}
-		for i := range c.spaces {
-			s := &c.spaces[i]
-			if !s.discarded && s.tx.aead != nil && s.ackCount != 0 && !s.ack {
-				deadline = min(deadline, s.ackAt)
-			}
+		// Only application ACKs can be delayed.
+		s := &c.spaces[2]
+		if !s.discarded && s.tx.aead != nil && s.ackCount != 0 && !s.ack {
+			deadline = min(deadline, s.ackAt)
 		}
 	}
 	return min(deadline, c.pmtuTimeout(), c.pathTimeout())

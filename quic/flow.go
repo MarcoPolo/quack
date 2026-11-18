@@ -7,7 +7,10 @@ type receiveWindowUpdate struct {
 }
 
 func (u *receiveWindowUpdate) grow(now, srtt Time, window, maximum uint64) uint64 {
-	if u.started && srtt > 0 && (now-u.at)/2 < srtt && window < maximum {
+	if window >= maximum {
+		return window
+	}
+	if u.started && srtt > 0 && (now-u.at)/2 < srtt {
 		window = min(2*window, maximum)
 	}
 	u.at, u.started = now, true

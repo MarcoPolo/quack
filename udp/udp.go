@@ -209,7 +209,13 @@ func readDeadline(ctx context.Context, t time.Time) time.Time {
 	}
 	return t
 }
-func isTimeout(err error) bool { var e net.Error; return errors.As(err, &e) && e.Timeout() }
+func isTimeout(err error) bool {
+	if e, ok := err.(net.Error); ok {
+		return e.Timeout()
+	}
+	var e net.Error
+	return err != nil && errors.As(err, &e) && e.Timeout()
+}
 
 func run(ctx context.Context, sock *net.UDPConn, peer netip.AddrPort, c *quic.Conn, app func() (bool, error), obs Observer, waitForPeerClose bool) error {
 	start := time.Now()

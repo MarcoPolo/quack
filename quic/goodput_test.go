@@ -169,8 +169,8 @@ func TestRunnerGoodput(t *testing.T) {
 						loss := links[0].drops + links[1].drops
 						t.Logf("goodput=%.9f Mbit/s elapsed_ns=%d bytes=%d lost=%d client_ack_packets=%d stream_window=%d connection_window=%d",
 							mbps, elapsed, read, loss, acks, streamWindow, connWindow)
-						if tc.dropEvery == 0 && mbps < 8.5 {
-							t.Errorf("goodput %.3f Mbit/s is below 8.5 Mbit/s", mbps)
+						if tc.dropEvery == 0 && mbps < 9.0 {
+							t.Errorf("goodput %.3f Mbit/s is below 9.0 Mbit/s", mbps)
 						}
 						if tc.dropEvery != 0 && loss == 0 {
 							t.Error("loss pattern did not drop any packets")

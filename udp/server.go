@@ -134,7 +134,11 @@ func serve(ctx context.Context, sock *net.UDPConn, cfg quic.Config, files fs.FS,
 				if r != nil {
 					event.Streams = r.Served()
 				}
-				errors.As(c.Err(), &event.PeerClose)
+				if err := c.Err(); err != nil {
+					var peerClose *quic.PeerClose
+					errors.As(err, &peerClose)
+					event.PeerClose = peerClose
+				}
 				if event != entry.event {
 					report(event)
 					entry.event = event

@@ -261,6 +261,27 @@ func (c *Conn) Send(now Time, out []Datagram) int {
 	c.handlePMTUTimeout()
 	c.pacingBlocked = false
 	limit := c.MaxUDPPayloadSize()
+	c.pacingLimit = -1
+	credit := -1
+	if c.confirmed && c.close.state == Active && c.srtt > 0 {
+		credit = c.pacing.budget(c.now, c.srtt, c.cwnd, limit)
+	}
+	flight := c.inFlight
+	if credit >= 0 {
+		c.pacingLimit = flight + credit
+	}
+	n := c.sendBatch(out, limit)
+	if credit >= 0 {
+		c.pacing.sent(c.now, c.srtt, c.cwnd, limit, max(0, c.inFlight-flight), c.pacingBlocked)
+	}
+	return n
+}
+
+func (c *Conn) sendBatch(out []Datagram, limit int) int {
+	firstSpace := 0
+	for firstSpace < 2 && c.spaces[firstSpace].discarded {
+		firstSpace++
+	}
 	for j := range out {
 		out[j].ECN = NotECT
 		out[j].probeOwner = nil
@@ -284,7 +305,7 @@ func (c *Conn) Send(now Time, out []Datagram) int {
 			return j
 		}
 		written := false
-		for i := range c.spaces {
+		for i := firstSpace; i < len(c.spaces); i++ {
 			if n := c.sendPacket(i, out[j].Data[:0:limit], false, 0, 0); n > 0 {
 				out[j].Data = out[j].Data[:n]
 				c.sentBytes += n
@@ -299,7 +320,7 @@ func (c *Conn) Send(now Time, out []Datagram) int {
 			return j
 		}
 	}
-	if len(out) != 0 && !c.pacing.ready(now) {
+	if len(out) != 0 && c.pacingLimit >= 0 && c.inFlight+limit > c.pacingLimit && c.inFlight+limit <= c.cwnd {
 		c.pacingBlocked = true
 	}
 	return len(out)
@@ -347,12 +368,11 @@ func (c *Conn) sendPacket(i int, b []byte, mtuProbe bool, pathKind byte, pathTok
 		return 0
 	}
 	probing := !closing && c.probe > 0 && c.probeSpace == i
-	paced := i == 2 && c.confirmed && c.srtt > 0 && !probing && pathKind == 0
-	canSend := !paced || c.pacing.ready(c.now)
+	canSend := i != 2 || probing || c.pacingLimit < 0 || c.inFlight+cap(b) <= c.pacingLimit
 	if pathKind != 0 {
 		body.kind = 1
 	} else if mtuProbe {
-		if !canSend {
+		if !canSend && c.inFlight+c.MaxUDPPayloadSize() > c.pacingLimit {
 			c.pacingBlocked = true
 			return 0
 		}
@@ -427,9 +447,6 @@ func (c *Conn) sendPacket(i int, b []byte, mtuProbe bool, pathKind byte, pathTok
 		b[off+j] ^= mask[j+1]
 	}
 	if body.kind != 0 {
-		if paced {
-			c.pacing.sent(c.now, c.srtt, c.cwnd, c.MaxUDPPayloadSize(), len(b))
-		}
 		s.sent[s.active] = sentPacket{pn: pn, ackThrough: ackThrough, time: c.now, size: len(b), body: body}
 		s.active++
 		if mtuProbe {

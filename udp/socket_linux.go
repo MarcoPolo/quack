@@ -17,7 +17,7 @@ import (
 )
 
 const groBufferSize = 64 << 10
-const maxGSOSegments = quic.MaxPacingBurst
+const maxGSOSegments = batchSize
 
 type multiHeader struct {
 	header unix.Msghdr
@@ -264,11 +264,11 @@ func (s *linuxSocket) receive(in *batch) (int, error) {
 			s.messages[i] = multiHeader{header: h}
 		}
 		n, err := s.mmsg(true, batchSize)
-		if unsupported(err) {
-			s.recvBatch = false
-			continue
-		}
 		if err != nil {
+			if !isTimeout(err) && unsupported(err) {
+				s.recvBatch = false
+				continue
+			}
 			return 0, err
 		}
 		s.cursor, s.queued, s.offset = 0, n, 0

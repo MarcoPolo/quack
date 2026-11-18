@@ -224,6 +224,7 @@ type Conn struct {
 	inFlight, cwnd, ssthresh                                 int
 	pacing                                                   pacer
 	pacingBlocked                                            bool
+	pacingLimit                                              int
 	recoveryStart, srtt, rttvar, minRTT, latestRTT           Time
 	cubicEpoch                                               Time
 	cubicMax, cubicOrigin, cubicK                            float64
