@@ -56,10 +56,10 @@ type segment struct {
 	fin    bool
 }
 type sentPacket struct {
-	pn   uint64
-	time Time
-	size int
-	body segment
+	pn, ackThrough uint64
+	time           Time
+	size           int
+	body           segment
 }
 type lossStatus uint8
 
@@ -581,7 +581,10 @@ func longHeaderIDs(b []byte) (int, []byte, []byte, bool) {
 // Close releases the TLS handshake driver, including on an abandoned handshake.
 func (c *Conn) Close() error {
 	c.close.state = Closed
-	return c.tls.Close()
+	if c.tls != nil {
+		return c.tls.Close()
+	}
+	return nil
 }
 
 // Pending reports whether this connection has outstanding send work.

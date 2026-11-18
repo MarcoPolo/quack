@@ -4,6 +4,9 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/rand"
+	"errors"
+	"fmt"
 	"io"
 	"net"
 	"testing"
@@ -13,6 +16,7 @@ import (
 	qgo "github.com/quic-go/quic-go"
 
 	"github.com/marco/quic/internal/testutil"
+	"github.com/marco/quic/quic"
 	"github.com/marco/quic/udp"
 )
 
@@ -82,7 +86,7 @@ func TestQuicGo(t *testing.T) {
 		sock := loopback(t)
 		served := make(chan error, 1)
 		go func() {
-			served <- udp.ServeOne(ctx, sock, serverTLS, fstest.MapFS{"file": &fstest.MapFile{Data: payload}}, nil)
+			served <- udp.Serve(ctx, sock, quic.Config{TLS: serverTLS, Random: rand.Reader}, fstest.MapFS{"file": &fstest.MapFile{Data: payload}})
 		}()
 		c, err := qgo.DialAddr(ctx, sock.LocalAddr().String(), clientTLS, nil)
 		if err != nil {
@@ -109,8 +113,64 @@ func TestQuicGo(t *testing.T) {
 		if !bytes.Equal(response, payload) {
 			t.Fatalf("received %d bytes", len(response))
 		}
-		if err := <-served; err != nil {
+		if err := c.CloseWithError(0, ""); err != nil {
+			t.Fatal(err)
+		}
+		cancel()
+		if err := <-served; !errors.Is(err, context.Canceled) {
 			t.Fatal(err)
 		}
 	})
+}
+
+func TestServeMultiplexing(t *testing.T) {
+	clientTLS, serverTLS, err := testutil.TLS()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	sock := loopback(t)
+	served := make(chan error, 1)
+	payload := []byte("multiplexed response")
+	go func() {
+		served <- udp.Serve(ctx, sock, quic.Config{TLS: serverTLS, Random: rand.Reader}, fstest.MapFS{
+			"file": &fstest.MapFile{Data: payload},
+		})
+	}()
+	peer := sock.LocalAddr().(*net.UDPAddr).AddrPort()
+	clients := [2]*net.UDPConn{loopback(t), loopback(t)}
+	fetched := make(chan error, len(clients))
+	for i, client := range clients {
+		go func() {
+			count := 32
+			if i == 0 {
+				count = 2000
+			}
+			results := make([]bytes.Buffer, count)
+			requests := make([]udp.Request, count)
+			for j := range requests {
+				requests[j] = udp.Request{Path: "/file", Destination: &results[j]}
+			}
+			err := udp.FetchMany(ctx, client, peer, quic.Config{TLS: clientTLS, Random: rand.Reader}, requests, nil)
+			if err == nil {
+				for j := range results {
+					if !bytes.Equal(results[j].Bytes(), payload) {
+						err = fmt.Errorf("client %d response %d differs from fixture", i, j)
+						break
+					}
+				}
+			}
+			fetched <- err
+		}()
+	}
+	for range clients {
+		if err := <-fetched; err != nil {
+			t.Error(err)
+		}
+	}
+	cancel()
+	if err := <-served; !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
 }

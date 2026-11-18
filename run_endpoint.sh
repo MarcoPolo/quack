@@ -2,8 +2,8 @@
 set -euo pipefail
 
 case "${TESTCASE:-handshake}" in
-    handshake|transfer) ;;
-    retry|multiplexing|chacha20|resumption|zerortt|keyupdate|ecn|v2|rebind-*|connectionmigration|http3|*)
+    handshake|transfer|multiplexing) ;;
+    retry|chacha20|resumption|zerortt|keyupdate|ecn|v2|rebind-*|connectionmigration|http3|*)
         printf 'Unsupported TESTCASE %s\n' "${TESTCASE}" >&2
         exit 127
         ;;

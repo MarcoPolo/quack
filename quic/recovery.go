@@ -26,6 +26,7 @@ func (c *Conn) acknowledge(i int, r *reader, ecn bool) error {
 	end, start := largest+1, largest-span
 	var sample Time
 	var haveSample, acked bool
+	var ackThrough uint64
 	if largest+1 > s.largestAck && largest >= s.historyFloor {
 		sample = max(1, c.now-s.previous(largest).time)
 		haveSample = true
@@ -43,6 +44,7 @@ func (c *Conn) acknowledge(i int, r *reader, ecn bool) error {
 				continue
 			}
 			c.inFlight -= p.size
+			ackThrough = max(ackThrough, p.ackThrough)
 			c.grow(p)
 			if p.body.kind == 8 {
 				b := p.body
@@ -76,6 +78,13 @@ func (c *Conn) acknowledge(i int, r *reader, ecn bool) error {
 		return ErrProtocol
 	}
 	s.compactSent()
+	if ackThrough > s.oldestPN {
+		s.oldestPN = ackThrough
+		s.recv.discardBefore(ackThrough)
+		if s.recv.n == 0 {
+			s.ack, s.ackDeferred = false, false
+		}
+	}
 	s.largestAck = max(s.largestAck, largest+1)
 	if !c.server && i == 1 {
 		c.peerValidated = true
@@ -203,6 +212,7 @@ func (c *Conn) detectLoss(i int) {
 		if p.body.kind != 1 {
 			if s.retries == len(s.retry) {
 				c.err = ErrProtocol
+				c.startClose(0x1, false, "")
 				return
 			}
 			s.retry[s.retries] = p.body

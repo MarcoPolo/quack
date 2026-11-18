@@ -30,6 +30,8 @@ type linuxSocket struct {
 	to                             unix.RawSockaddrAny
 	toLen                          uint32
 	gsoTo                          unix.Sockaddr
+	gsoTo4                         unix.SockaddrInet4
+	gsoTo6                         unix.SockaddrInet6
 	sendBatch, recvBatch, gso, gro bool
 	ipv6                           bool
 	sendVec                        [batchSize]unix.Iovec
@@ -100,10 +102,11 @@ func (s *linuxSocket) setPeer(peer netip.AddrPort) error {
 		addr.Scope_id = zone
 		networkPort(&addr.Port, peer.Port())
 		s.toLen = unix.SizeofSockaddrInet6
-		s.gsoTo = &unix.SockaddrInet6{Port: int(peer.Port()), Addr: ip, ZoneId: zone}
+		s.gsoTo6 = unix.SockaddrInet6{Port: int(peer.Port()), Addr: ip, ZoneId: zone}
+		s.gsoTo = &s.gsoTo6
 	} else {
 		if !peer.Addr().Is4() {
-			return nil
+			return unix.EAFNOSUPPORT
 		}
 		ip := peer.Addr().As4()
 		addr := (*unix.RawSockaddrInet4)(unsafe.Pointer(&s.to))
@@ -111,7 +114,8 @@ func (s *linuxSocket) setPeer(peer netip.AddrPort) error {
 		addr.Addr = ip
 		networkPort(&addr.Port, peer.Port())
 		s.toLen = unix.SizeofSockaddrInet4
-		s.gsoTo = &unix.SockaddrInet4{Port: int(peer.Port()), Addr: ip}
+		s.gsoTo4 = unix.SockaddrInet4{Port: int(peer.Port()), Addr: ip}
+		s.gsoTo = &s.gsoTo4
 	}
 	return nil
 }

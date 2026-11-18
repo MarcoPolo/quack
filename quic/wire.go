@@ -89,3 +89,14 @@ func (s *ranges) contiguous() uint64 {
 	}
 	return 0
 }
+
+func (s *ranges) discardBefore(floor uint64) {
+	i := 0
+	for i < s.n && s.a[i].end <= floor {
+		i++
+	}
+	if i < s.n {
+		s.a[i].start = max(s.a[i].start, floor)
+	}
+	s.n = copy(s.a[:], s.a[i:s.n])
+}

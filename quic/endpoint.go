@@ -2,6 +2,7 @@ package quic
 
 import (
 	"encoding/binary"
+	"io"
 	"iter"
 	"net/netip"
 )
@@ -44,7 +45,7 @@ type Endpoint struct {
 // NewEndpoint makes a bounded listener. maxConnections includes closing
 // and draining connections whose CIDs are still registered.
 func NewEndpoint(cfg Config, maxConnections int) (*Endpoint, error) {
-	if cfg.TLS == nil || cfg.Random == nil || maxConnections < 1 || maxConnections > 65535 ||
+	if cfg.TLS == nil || cfg.Random == nil || cfg.InitialMaxStreamData > streamLimit || cfg.InitialMaxData > MaxConcurrentStreams*streamLimit || maxConnections < 1 || maxConnections > 65535 ||
 		(cfg.MaxUDPPayloadSize != 0 && (cfg.MaxUDPPayloadSize < minInitialSize || cfg.MaxUDPPayloadSize > MaxDatagramSize)) {
 		return nil, ErrProtocol
 	}
@@ -177,7 +178,7 @@ func (e *Endpoint) negotiate(d AddressedDatagram) {
 		return
 	}
 	v := &e.versions[e.versionCount]
-	if _, err := e.config.Random.Read(v.data[:1]); err != nil {
+	if _, err := io.ReadFull(e.config.Random, v.data[:1]); err != nil {
 		return
 	}
 	v.data[0] |= 0x80

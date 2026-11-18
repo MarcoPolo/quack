@@ -83,9 +83,9 @@ func (c *Conn) receivePacket(b []byte) (int, error) {
 		p[off+j] ^= mask[j+1]
 		truncated = truncated<<8 | uint64(p[off+j])
 	}
-	var expected uint64
+	expected := s.oldestPN
 	if s.recv.n > 0 {
-		expected = s.recv.a[s.recv.n-1].end
+		expected = max(expected, s.recv.a[s.recv.n-1].end)
 	}
 	pn := decodePN(expected, truncated, uint(n*8))
 	if c.close.state == Active && (pn < s.oldestPN || s.recv.contains(pn)) {
@@ -173,7 +173,7 @@ func (c *Conn) receivePacket(b []byte) (int, error) {
 		s.recv.add(pn, pn+1)
 	}
 	eliciting, err := c.frames(i, data)
-	if !s.discarded {
+	if !s.discarded && s.recv.n > 0 {
 		s.ack = s.ack || eliciting
 	}
 	return end, err
@@ -275,11 +275,13 @@ func (c *Conn) sendPacket(i int, b []byte) int {
 	} else {
 		b = c.appendSegment(i, b, body)
 	}
+	var ackThrough uint64
 	if !closing && s.ack {
 		var scratch [136]byte
 		ack := appendAck(scratch[:0], &s.recv)
 		if len(b)+len(ack)+16 <= cap(b) {
 			b = append(b, ack...)
+			ackThrough = s.recv.a[s.recv.n-1].end
 			s.ack, s.ackDeferred = false, false
 		} else {
 			s.ackDeferred = true
@@ -304,7 +306,7 @@ func (c *Conn) sendPacket(i int, b []byte) int {
 		b[off+j] ^= mask[j+1]
 	}
 	if body.kind != 0 {
-		s.sent[s.active] = sentPacket{pn: pn, time: c.now, size: len(b), body: body}
+		s.sent[s.active] = sentPacket{pn: pn, ackThrough: ackThrough, time: c.now, size: len(b), body: body}
 		s.active++
 		s.lastEliciting = c.now
 		c.lastSend = c.now

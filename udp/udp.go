@@ -59,6 +59,8 @@ type Observer interface {
 type Request struct {
 	Path        string
 	Destination io.Writer
+	// Complete runs once after FIN, including for an empty response.
+	Complete func() error
 }
 
 func Fetch(ctx context.Context, sock *net.UDPConn, peer netip.AddrPort, tlsConfig *tls.Config, path string, dst io.Writer, obs Observer) error {
@@ -87,13 +89,13 @@ func FetchMany(ctx context.Context, sock *net.UDPConn, peer netip.AddrPort, cfg 
 	}
 	responses := make([]response, len(requests))
 	var buf [32 << 10]byte
-	requested := 0
+	requested, first := 0, 0
 	remaining := len(requests)
 	return run(ctx, sock, peer, c, func() (bool, error) {
 		if !c.Confirmed() {
 			return false, nil
 		}
-		for i := range responses[:requested] {
+		for i := first; i < requested; i++ {
 			r := &responses[i]
 			if r.finished {
 				continue
@@ -108,6 +110,11 @@ func FetchMany(ctx context.Context, sock *net.UDPConn, peer netip.AddrPort, cfg 
 					}
 				}
 				if fin {
+					if complete := requests[i].Complete; complete != nil {
+						if err := complete(); err != nil {
+							return false, err
+						}
+					}
 					r.finished = true
 					remaining--
 					break
@@ -116,6 +123,9 @@ func FetchMany(ctx context.Context, sock *net.UDPConn, peer netip.AddrPort, cfg 
 					break
 				}
 			}
+		}
+		for first < requested && responses[first].finished {
+			first++
 		}
 		for requested < len(requests) {
 			id, err := hq.Request(c, requests[requested].Path)

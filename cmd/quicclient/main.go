@@ -57,6 +57,48 @@ func targetURL(target string) (*url.URL, string, error) {
 	}
 	return u, net.JoinHostPort(u.Hostname(), port), nil
 }
+
+type outputFile struct {
+	root *os.Root
+	name string
+	file *os.File
+}
+
+func (f *outputFile) open() error {
+	if f.file != nil {
+		return nil
+	}
+	if err := f.root.MkdirAll(path.Dir(f.name), 0755); err != nil {
+		return err
+	}
+	file, err := f.root.Create(f.name)
+	f.file = file
+	return err
+}
+
+func (f *outputFile) Write(p []byte) (int, error) {
+	if err := f.open(); err != nil {
+		return 0, err
+	}
+	return f.file.Write(p)
+}
+
+func (f *outputFile) close() error {
+	if f.file == nil {
+		return nil
+	}
+	err := f.file.Close()
+	f.file = nil
+	return err
+}
+
+func (f *outputFile) finish() error {
+	if err := f.open(); err != nil {
+		return err
+	}
+	return f.close()
+}
+
 func fetch(targets []string, output, outDir, root string, insecure, smallWindow bool, timeout time.Duration) error {
 	u, authority, err := targetURL(targets[0])
 	if err != nil {
@@ -115,21 +157,16 @@ func fetch(targets []string, output, outDir, root string, insecure, smallWindow 
 	seen := make(map[string]bool, len(paths))
 	for i, p := range paths {
 		var dst io.Writer = os.Stdout
+		var complete func() error
 		if dir != nil {
 			name := strings.TrimPrefix(p, "/")
 			if !fs.ValidPath(name) || name == "." || seen[name] {
 				return fmt.Errorf("invalid or duplicate output path %q", name)
 			}
 			seen[name] = true
-			if err := dir.MkdirAll(path.Dir(name), 0755); err != nil {
-				return err
-			}
-			f, err := dir.Create(name)
-			if err != nil {
-				return err
-			}
-			defer f.Close()
-			dst = f
+			f := &outputFile{root: dir, name: name}
+			defer f.close()
+			dst, complete = f, f.finish
 		} else if output != "-" {
 			f, err := os.Create(output)
 			if err != nil {
@@ -138,7 +175,7 @@ func fetch(targets []string, output, outDir, root string, insecure, smallWindow 
 			defer f.Close()
 			dst = f
 		}
-		requests[i] = udp.Request{Path: p, Destination: dst}
+		requests[i] = udp.Request{Path: p, Destination: dst, Complete: complete}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()

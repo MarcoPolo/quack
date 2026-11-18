@@ -9,13 +9,12 @@ import (
 	"io"
 	"math/rand"
 	"os"
-	"testing/fstest"
 
-	"github.com/marco/quic/hq"
 	"github.com/marco/quic/quic"
 )
 
 const batchSize = 32
+const benchRequest = "GET /file\r\n"
 
 type step struct {
 	Now     quic.Time
@@ -39,7 +38,10 @@ type memorySide struct {
 	cfg                 quic.Config
 	conn                *quic.Conn
 	server              bool
-	responder           hq.Responder
+	payload             []byte
+	request             [len(benchRequest)]byte
+	requestBytes        int
+	responded           bool
 	dst                 []byte
 	read                int
 	id                  uint64
@@ -54,7 +56,7 @@ func newMemorySide(t *tls.Config, server bool, payload []byte) *memorySide {
 	return &memorySide{
 		cfg:    quic.Config{TLS: t, Random: replayRandom{rand.New(rand.NewSource(seed))}},
 		server: server, dst: make([]byte, len(payload)),
-		responder: hq.Responder{Files: fstest.MapFS{"file": &fstest.MapFile{Data: payload}}},
+		payload: payload,
 	}
 }
 
@@ -82,12 +84,25 @@ func (s *memorySide) run(phase int, st step, out []quic.Datagram) (int, error) {
 	if phase == 1 {
 		switch {
 		case s.server:
-			if err := s.responder.Step(c); err != nil {
-				return 0, err
+			if !s.responded {
+				n, fin := c.Read(0, s.request[s.requestBytes:])
+				s.requestBytes += n
+				if fin {
+					if !bytes.Equal(s.request[:s.requestBytes], []byte(benchRequest)) {
+						return 0, errors.New("invalid reference request")
+					}
+					if _, err := c.Write(0, s.payload, true); err != nil {
+						return 0, err
+					}
+					s.responded = true
+				}
 			}
 		case !s.requested:
-			s.id, err = hq.Request(c, "/file")
+			s.id, err = c.OpenStream()
 			if err != nil {
+				return 0, err
+			}
+			if _, err := c.Write(s.id, []byte(benchRequest), true); err != nil {
 				return 0, err
 			}
 			s.requested = true
