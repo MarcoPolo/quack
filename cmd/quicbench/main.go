@@ -431,7 +431,7 @@ func benchmark(n int, mode, profiles string) error {
 		for j := range sockets {
 			s := &sockets[j]
 			name := fmt.Sprintf("%s-%d", s.name, i+1)
-			s.samples[i], err = loopback(mode, filepath.Join(profiles, name), filepath.Join(temp, name), s.cap, &s.sizes)
+			s.samples[i], err = loopback(mode, filepath.Join(profiles, name), filepath.Join(temp, name+".sizes"), s.cap, &s.sizes)
 			if err != nil {
 				return fmt.Errorf("%s iteration %d: %w", s.name, i+1, err)
 			}
