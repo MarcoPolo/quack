@@ -241,6 +241,7 @@ func fetch(targets []string, output, outDir, root string, insecure, smallWindow,
 		transport.AllowEarlyData = session == "zerortt"
 		if transport.AllowEarlyData {
 			transport.StreamSlots = 40
+			transport.PathUDPPayloadLimit = earlyRequestPathLimit(transport.PathUDPPayloadLimit, paths)
 		}
 		if err := udp.FetchManyWithOptions(ctx, sock, addr, transport, requests[:1], nil, udp.FetchOptions{Report: options.Report}); err != nil {
 			return err
@@ -250,4 +251,19 @@ func fetch(targets []string, output, outDir, root string, insecure, smallWindow,
 		options.RequireEarlyData = transport.AllowEarlyData
 	}
 	return udp.FetchManyWithOptions(ctx, sock, addr, transport, requests, nil, options)
+}
+
+// Small HQ requests fit in a base datagram. A larger send MTU cannot make
+// these request packets smaller, and discovery would add padded 1-RTT traffic
+// to both short connections. The receive limit remains independent.
+func earlyRequestPathLimit(configured int, paths []string) int {
+	if configured != 0 {
+		return configured
+	}
+	for _, path := range paths {
+		if len(path) > 1024 {
+			return 0
+		}
+	}
+	return 1200
 }

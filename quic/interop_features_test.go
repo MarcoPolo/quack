@@ -147,12 +147,40 @@ func TestEarlyDataAcceptanceAndReplay(t *testing.T) {
 }
 
 func TestEarlyDataReplayFitsOneRTTBudget(t *testing.T) {
+	if got := earlyDataReplayPayload(t, 0, 3); got > 5000 {
+		t.Fatalf("client sent %d bytes of 1-RTT payload across both connections, want at most 5000", got)
+	}
+}
+
+func TestShortEarlyRequestsWithDelayedPeerFeedback(t *testing.T) {
+	for _, scenario := range []struct {
+		name     string
+		replayed int
+	}{
+		{"quic-go", 3},
+		{"quinn", 6},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			// Budget for three lost early requests and, for Quinn, three
+			// additional requests that could not be sent before 1-RTT.
+			// Dropping six early packets exercises the same replay volume.
+			got := earlyDataReplayPayload(t, minInitialSize, scenario.replayed)
+			if got > 3500 {
+				t.Fatalf("client sent %d bytes of 1-RTT payload across both connections, want at most 3500", got)
+			}
+		})
+	}
+}
+
+func earlyDataReplayPayload(t *testing.T, pathLimit, replayed int) int {
+	t.Helper()
 	client, server := featureConfigs(t)
 	client.EnableSessions, client.AllowEarlyData = true, true
 	server.EnableSessions, server.AllowEarlyData = true, true
 	client.TLS.ClientSessionCache = tls.NewLRUClientSessionCache(1)
 	server.TLS.SetSessionTicketKeys([][32]byte{{0xfe}})
 	client.StreamSlots, server.StreamSlots = 40, 40
+	client.PathUDPPayloadLimit = pathLimit
 	client.MaxStreamBytes, server.MaxStreamBytes = 4096, 4096
 
 	oneRTTBytes := 0
@@ -168,7 +196,7 @@ func TestEarlyDataReplayFitsOneRTTBudget(t *testing.T) {
 				oneRTTBytes += len(d.Data) - 1 - p.client.remoteLen - 4
 			} else if loseEarly && packetKind(d.Data[0], Version1) == 1 {
 				earlyPackets++
-				return earlyPackets >= 26 && earlyPackets <= 28
+				return earlyPackets >= 26 && earlyPackets < 26+replayed
 			}
 			return false
 		}
@@ -193,7 +221,7 @@ func TestEarlyDataReplayFitsOneRTTBudget(t *testing.T) {
 			// flight, leaving time to send more early data with the new credit.
 			p.sendClient()
 			p.prepare()
-			p.now += 100000
+			p.now += 25e6
 			if p.endpoint.Send(p.now, p.addressed[:1]) != 1 {
 				t.Fatal("missing server Initial")
 			}
@@ -230,10 +258,8 @@ func TestEarlyDataReplayFitsOneRTTBudget(t *testing.T) {
 	if earlyPackets != 39 || !resumed.server.SessionInfo().EarlyData {
 		t.Fatalf("sent %d early packets, server accepted=%t", earlyPackets, resumed.server.SessionInfo().EarlyData)
 	}
-	if oneRTTBytes > 5000 {
-		t.Fatalf("client sent %d bytes of 1-RTT payload across both connections, want at most 5000", oneRTTBytes)
-	}
 	t.Logf("client sent %d bytes of 1-RTT payload across both connections", oneRTTBytes)
+	return oneRTTBytes
 }
 
 func TestInitiatedKeyUpdateRequiresNewPhaseAck(t *testing.T) {
