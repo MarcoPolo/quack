@@ -6,15 +6,20 @@ import (
 	"net/netip"
 )
 
+type pathChallenge struct {
+	token  uint64
+	padded bool
+}
+
 type pathState struct {
 	peer, previous, source netip.AddrPort
 	random                 io.Reader
 	received               int
 	nonProbing             bool
-	challenge              uint64
-	challengeAt            Time
-	challenges             int
-	probing, padded        bool
+	challenges             [3]pathChallenge
+	sentChallenges         int
+	challengeAt, expires   Time
+	probing                bool
 	response               uint64
 	responseAddr           netip.AddrPort
 	responseBudget         int
@@ -22,22 +27,27 @@ type pathState struct {
 	recoveryPN             uint64
 }
 
-func (c *Conn) changePeer() error {
+func (c *Conn) changePeer() {
 	p := &c.path
-	var token [8]byte
-	if _, err := io.ReadFull(p.random, token[:]); err != nil {
-		return err
-	}
-	if c.validated {
+	if c.validated && !p.probing {
 		p.previous = p.peer
 	}
 	c.resetPathRecovery(p.peer, p.source)
 	p.peer = p.source
-	p.challenge, p.challengeAt = binary.BigEndian.Uint64(token[:]), c.now
-	p.probing, p.padded, p.challenges = true, false, 0
+	c.startPathValidation()
 	c.validated = false
 	c.receivedBytes, c.sentBytes = p.received, 0
-	return nil
+}
+
+func (c *Conn) startPathValidation() {
+	p := &c.path
+	p.probing, p.sentChallenges = true, 0
+	p.challengeAt = c.now
+	p.expires = c.now + 3*c.pathProbePeriod()
+}
+
+func (c *Conn) pathProbePeriod() Time {
+	return max(c.ptoPeriod(2), 1e9)
 }
 
 func (c *Conn) resetPathRecovery(old, peer netip.AddrPort) {
@@ -50,29 +60,39 @@ func (c *Conn) resetPathRecovery(old, peer netip.AddrPort) {
 	c.srtt, c.rttvar, c.latestRTT, c.minRTT = 0, 0, 0, 0
 	c.renoWindow, c.cubicMax, c.cubicPrior, c.cubicCredit = 0, 0, 0, 0
 	c.path.recoveryPN = c.spaces[2].next
+	c.spaces[2].persistentEnd = c.path.recoveryPN
 	c.ptoCount, c.probe = 0, 0
 }
 
 func (c *Conn) pathTimeout() Time {
 	p := &c.path
-	if c.close.state == Active && p.probing && p.challenges != 0 {
-		return p.challengeAt
+	if c.close.state == Active && p.probing {
+		return min(p.challengeAt, p.expires)
 	}
 	return Never
 }
 
 func (c *Conn) handlePathTimeout() {
 	p := &c.path
-	if c.now < c.pathTimeout() || p.challenges < 3 {
+	if c.now < c.pathTimeout() {
 		return
 	}
-	p.probing = false
-	if !c.validated && p.previous.IsValid() {
-		c.resetPathRecovery(p.peer, p.previous)
-		p.peer, c.validated = p.previous, true
+	if c.now >= p.expires {
+		p.probing = false
+		if p.previous.IsValid() {
+			c.resetPathRecovery(p.peer, p.previous)
+			p.peer, c.validated = p.previous, true
+		}
+		p.previous = netip.AddrPort{}
+		return
 	}
-	p.previous = netip.AddrPort{}
+	if c.spaces[2].active == len(c.spaces[2].sent) ||
+		!c.validated && 3*c.receivedBytes-c.sentBytes < c.pathPacketOverhead() {
+		p.challengeAt = c.now + c.pathProbePeriod()
+	}
 }
+
+func (c *Conn) pathPacketOverhead() int { return 1 + c.remoteLen + 4 + 9 + 16 }
 
 func (c *Conn) receiveChallenge(data []byte) {
 	if len(data) != 8 {
@@ -83,25 +103,27 @@ func (c *Conn) receiveChallenge(data []byte) {
 	p.responseBudget, p.respond = 3*p.received, true
 }
 
-func (c *Conn) receivePathResponse(data []byte) error {
+func (c *Conn) receivePathResponse(data []byte) {
 	p := &c.path
-	if len(data) != 8 || !p.probing || p.challenges == 0 || p.source != p.peer ||
-		binary.BigEndian.Uint64(data) != p.challenge {
-		return nil
+	if len(data) != 8 || !p.probing {
+		return
 	}
-	c.validated = true
-	p.previous = netip.AddrPort{}
-	p.probing = !p.padded
-	if p.probing {
-		// A small challenge can establish reachability, but validate that the
-		// path also carries a full-sized datagram once amplification permits it.
-		var token [8]byte
-		if _, err := io.ReadFull(p.random, token[:]); err != nil {
-			return err
+	token := binary.BigEndian.Uint64(data)
+	for _, challenge := range p.challenges[:p.sentChallenges] {
+		if token != challenge.token {
+			continue
 		}
-		p.challenge, p.challengeAt, p.challenges = binary.BigEndian.Uint64(token[:]), c.now, 0
+		c.validated = true
+		if challenge.padded {
+			p.probing = false
+			p.previous = netip.AddrPort{}
+		} else {
+			// An unpadded challenge establishes reachability. Verify that the
+			// path carries a full-sized datagram once amplification permits it.
+			c.startPathValidation()
+		}
+		return
 	}
-	return nil
 }
 
 func (c *Conn) sendPath(out *Datagram) bool {
@@ -114,15 +136,21 @@ func (c *Conn) sendPath(out *Datagram) bool {
 	if c.server && !c.validated {
 		budget = min(budget, 3*c.receivedBytes-c.sentBytes)
 	}
-	if p.probing && c.now >= p.challengeAt && budget >= 1+c.remoteLen+4+9+16 {
-		kind, token = 0x1a, p.challenge
+	if p.probing && c.now >= p.challengeAt && budget >= c.pathPacketOverhead() {
+		var random [8]byte
+		if _, err := io.ReadFull(p.random, random[:]); err != nil {
+			c.err = err
+			c.startClose(1, false, "")
+			return false
+		}
+		kind, token = 0x1a, binary.BigEndian.Uint64(random[:])
 	} else if p.respond {
 		kind, token, addr = 0x1b, p.response, p.responseAddr
 		if c.server && addr != p.peer {
 			budget = min(cap(out.Data), p.responseBudget)
 		}
 	}
-	if kind == 0 || budget < 1+c.remoteLen+4+9+16 {
+	if kind == 0 || budget < c.pathPacketOverhead() {
 		return false
 	}
 	n := c.sendPacket(2, out.Data[:0:min(budget, minInitialSize)], false, kind, token)
@@ -130,9 +158,12 @@ func (c *Conn) sendPath(out *Datagram) bool {
 		return false
 	}
 	if kind == 0x1a {
-		p.padded = n >= minInitialSize
-		p.challenges++
-		p.challengeAt = c.now + max(c.ptoPeriod(2), 1e9)
+		p.challenges[p.sentChallenges] = pathChallenge{token, n >= minInitialSize}
+		p.sentChallenges++
+		p.challengeAt = Never
+		if p.sentChallenges < len(p.challenges) {
+			p.challengeAt = c.now + c.pathProbePeriod()
+		}
 	} else {
 		p.respond = false
 	}

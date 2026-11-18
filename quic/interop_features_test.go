@@ -276,3 +276,34 @@ func TestEndpointRebinding(t *testing.T) {
 		})
 	}
 }
+
+func TestPathValidationRetriesAndExpires(t *testing.T) {
+	p := newCorePair(t, true, DatagramSize, DatagramSize)
+	old := p.peer
+	p.peer = netip.MustParseAddrPort("127.0.0.1:23456")
+	p.now += 100000
+	p.client.probe, p.client.probeSpace = 1, 2
+	p.sendClient()
+
+	p.drop = func(fromClient bool, _ Datagram) bool { return !fromClient }
+	p.sendServer()
+	path := &p.server.path
+	first := path.challenges[0].token
+	p.now = path.challengeAt
+	p.sendServer()
+	if path.sentChallenges != 2 || path.challenges[1].token == first {
+		t.Fatal("validation retry did not use a fresh token")
+	}
+
+	// Exhaust the amplification budget without any response and verify the
+	// timer still expires and restores the last validated path.
+	p.server.receivedBytes = p.server.sentBytes / 3
+	p.server.HandleTimeout(path.challengeAt)
+	if until := p.server.pathTimeout(); until <= p.server.now {
+		t.Fatal("amplification-blocked probe left an expired deadline")
+	}
+	p.server.HandleTimeout(path.expires)
+	if path.probing || !p.server.validated || p.endpoint.PeerAddress(p.server) != old {
+		t.Fatal("path validation timeout did not restore the previous path")
+	}
+}

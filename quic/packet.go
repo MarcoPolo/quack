@@ -223,7 +223,7 @@ func (c *Conn) receivePacket(b []byte) (int, error) {
 	eliciting, err := c.framesAt(i, data, early)
 	if err == nil && c.close.state == Active && c.path.source != c.path.peer &&
 		c.path.nonProbing && pn >= expected {
-		err = c.changePeer()
+		c.changePeer()
 	}
 	if !s.discarded && s.recv.n > 0 {
 		s.ack = s.ack || eliciting

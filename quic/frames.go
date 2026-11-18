@@ -159,9 +159,7 @@ func (c *Conn) framesAt(i int, data []byte, early bool) (bool, error) {
 		case typ == 0x1a:
 			c.receiveChallenge(r.take(8))
 		case typ == 0x1b:
-			if err := c.receivePathResponse(r.take(8)); err != nil {
-				return false, err
-			}
+			c.receivePathResponse(r.take(8))
 		case typ == 7:
 			if c.server {
 				return false, ErrProtocol
