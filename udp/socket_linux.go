@@ -17,7 +17,7 @@ import (
 )
 
 const groBufferSize = 64 << 10
-const maxGSOSegments = 16
+const maxGSOSegments = quic.MaxPacingBurst
 
 type multiHeader struct {
 	header unix.Msghdr

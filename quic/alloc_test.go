@@ -48,6 +48,7 @@ func TestSteadyStateAllocs(t *testing.T) {
 					batch[i].Data = wire[i][:0]
 				}
 				ack[0].Data = ackWire[:0]
+				now = max(now, tx.pacing.next)
 				n := tx.Send(now, batch[:])
 				start := 0
 				if drop {
@@ -80,6 +81,7 @@ func TestSteadyStateAllocs(t *testing.T) {
 				// Reset only the fixture's congestion window so each iteration sends five
 				// new packets. Drop one to exercise loss detection and CUBIC recovery.
 				tx.cwnd = 10 * DatagramSize
+				tx.pacing = pacer{}
 				if _, err := tx.Write(0, payload, false); err != nil {
 					t.Fatal(err)
 				}

@@ -141,9 +141,12 @@ func (p *corePair) sendServer() {
 }
 
 func (p *corePair) exchange() {
-	p.now += 100000
+	p.now = max(p.now+100000, p.client.pacing.next)
 	p.sendClient()
 	p.now += 100000
+	if p.server != nil {
+		p.now = max(p.now, p.server.pacing.next)
+	}
 	p.sendServer()
 	// Deliver timer-driven ACKs before the next scripted exchange.
 	if s := &p.client.spaces[2]; s.ackCount != 0 {
@@ -309,17 +312,25 @@ func TestPayloadLimits(t *testing.T) {
 			if _, err := p.client.Write(id, make([]byte, limit*2), false); err != nil {
 				t.Fatal(err)
 			}
-			p.prepare()
-			n := p.client.Send(p.now, p.packets[:])
-			if n < 2 || len(p.packets[0].Data) < limit-32 {
+			sawFull := false
+			for p.client.streamFor(id).sent < uint64(limit*2) {
+				p.prepare()
+				p.now = max(p.now, p.client.pacing.next)
+				n := p.client.Send(p.now, p.packets[:])
+				if n == 0 {
+					t.Fatal("missing paced data")
+				}
+				for _, d := range p.packets[:n] {
+					sawFull = sawFull || len(d.Data) >= limit-32
+					if len(d.Data) > limit {
+						t.Fatal("packet exceeded negotiated limit")
+					}
+				}
+				p.receiveServer(n)
+			}
+			if !sawFull {
 				t.Fatal("packets did not use the larger payload")
 			}
-			for _, d := range p.packets[:n] {
-				if len(d.Data) > limit {
-					t.Fatal("packet exceeded negotiated limit")
-				}
-			}
-			p.receiveServer(n)
 			if n, _ := p.server.Read(id, make([]byte, limit*2)); n != limit*2 {
 				t.Fatalf("received %d bytes", n)
 			}

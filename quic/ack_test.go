@@ -16,6 +16,8 @@ func TestApplicationACKScheduling(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p := newCorePair(t, false, DatagramSize, DatagramSize)
+			// Match receive time for the ACK policy fixtures.
+			p.client.pacing = pacer{}
 			for i, mark := range tc.marks {
 				p.client.keyUpdatePing = true
 				p.prepare()

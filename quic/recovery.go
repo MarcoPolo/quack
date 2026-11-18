@@ -341,6 +341,9 @@ func (c *Conn) deadline() (Time, int, bool) {
 func (c *Conn) NextTimeout() Time {
 	deadline, _, _ := c.deadline()
 	if c.close.state == Active {
+		if c.pacingBlocked {
+			deadline = min(deadline, c.pacing.next)
+		}
 		for i := range c.spaces {
 			s := &c.spaces[i]
 			if !s.discarded && s.tx.aead != nil && s.ackCount != 0 && !s.ack {

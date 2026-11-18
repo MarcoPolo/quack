@@ -22,3 +22,32 @@ func TestReceiveWindowGrowth(t *testing.T) {
 		}
 	}
 }
+
+func TestReceiveWindowGrowthAllocs(t *testing.T) {
+	c := &Conn{
+		streamCapacity: 4096, streamWindow: 1024, currentConnWindow: 1024,
+		maxStreamWindow: 4096, maxConnWindow: 8192, srtt: 30e6,
+	}
+	c.streams = c.inlineStreams[:]
+	s := c.initStream(0)
+	var dst [2048]byte
+	allocs := testing.AllocsPerRun(100, func() {
+		c.now = 0
+		c.localData, c.consumed, c.currentConnWindow = 1024, 0, 1024
+		c.connWindowUpdate = receiveWindowUpdate{}
+		s.read, s.localLimit, s.window = 0, 1024, 1024
+		s.windowUpdate = receiveWindowUpdate{}
+		s.recv = ranges{}
+		for _, end := range []uint64{512, 1024, 2048, 4096} {
+			s.recv.add(0, end)
+			c.now += 30e6
+			c.Read(0, dst[:])
+		}
+		if s.window != 4096 || c.currentConnWindow != 8192 {
+			t.Fatalf("windows = %d, %d", s.window, c.currentConnWindow)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("window growth allocated %.2f times", allocs)
+	}
+}

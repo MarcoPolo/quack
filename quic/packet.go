@@ -259,6 +259,7 @@ func (c *Conn) Send(now Time, out []Datagram) int {
 	}
 	c.setTime(now)
 	c.handlePMTUTimeout()
+	c.pacingBlocked = false
 	limit := c.MaxUDPPayloadSize()
 	for j := range out {
 		out[j].ECN = NotECT
@@ -297,6 +298,9 @@ func (c *Conn) Send(now Time, out []Datagram) int {
 			}
 			return j
 		}
+	}
+	if len(out) != 0 && !c.pacing.ready(now) {
+		c.pacingBlocked = true
 	}
 	return len(out)
 }
@@ -343,12 +347,22 @@ func (c *Conn) sendPacket(i int, b []byte, mtuProbe bool, pathKind byte, pathTok
 		return 0
 	}
 	probing := !closing && c.probe > 0 && c.probeSpace == i
+	paced := i == 2 && c.confirmed && c.srtt > 0 && !probing && pathKind == 0
+	canSend := !paced || c.pacing.ready(c.now)
 	if pathKind != 0 {
 		body.kind = 1
 	} else if mtuProbe {
+		if !canSend {
+			c.pacingBlocked = true
+			return 0
+		}
 		body.kind = pmtuPing
 	} else if !closing && !s.ackDeferred && (probing && s.active < len(s.sent) || c.inFlight+cap(b) <= c.cwnd && s.active < len(s.sent)-2) {
-		body = c.nextSegment(i, probing, uint64(cap(b)-off-4-16))
+		if canSend {
+			body = c.nextSegment(i, probing, uint64(cap(b)-off-4-16))
+		} else {
+			c.pacingBlocked = true
+		}
 	}
 	ackDue := !early && (s.ack || s.ackCount != 0 && (c.now >= s.ackAt || body.kind != 0))
 	if !closing && !ackDue && body.kind == 0 {
@@ -413,6 +427,9 @@ func (c *Conn) sendPacket(i int, b []byte, mtuProbe bool, pathKind byte, pathTok
 		b[off+j] ^= mask[j+1]
 	}
 	if body.kind != 0 {
+		if paced {
+			c.pacing.sent(c.now, c.srtt, c.cwnd, c.MaxUDPPayloadSize(), len(b))
+		}
 		s.sent[s.active] = sentPacket{pn: pn, ackThrough: ackThrough, time: c.now, size: len(b), body: body}
 		s.active++
 		if mtuProbe {

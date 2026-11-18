@@ -171,6 +171,7 @@ func TestInitiatedKeyUpdateRequiresNewPhaseAck(t *testing.T) {
 		t.Fatal(err)
 	}
 	p.exchange()
+	p.exchange()
 	if !p.client.KeyUpdateConfirmed() || !p.server.spaces[2].txPhase {
 		t.Fatal("peers did not confirm the new phase")
 	}

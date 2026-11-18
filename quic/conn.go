@@ -222,6 +222,8 @@ type Conn struct {
 	peerData, peerStream, peerBidi, dataSent                 uint64
 	receivedBytes, sentBytes                                 int
 	inFlight, cwnd, ssthresh                                 int
+	pacing                                                   pacer
+	pacingBlocked                                            bool
 	recoveryStart, srtt, rttvar, minRTT, latestRTT           Time
 	cubicEpoch                                               Time
 	cubicMax, cubicOrigin, cubicK                            float64
