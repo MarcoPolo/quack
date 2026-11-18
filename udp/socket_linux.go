@@ -17,7 +17,7 @@ import (
 )
 
 const groBufferSize = 64 << 10
-const maxGSOSegments = batchSize
+const maxGSOPayload = 65507
 
 type multiHeader struct {
 	header unix.Msghdr
@@ -29,9 +29,6 @@ type linuxSocket struct {
 	raw                            syscall.RawConn
 	to                             unix.RawSockaddrAny
 	toLen                          uint32
-	gsoTo                          unix.Sockaddr
-	gsoTo4                         unix.SockaddrInet4
-	gsoTo6                         unix.SockaddrInet6
 	sendBatch, recvBatch, gso, gro bool
 	ipv6                           bool
 	sendVec                        [batchSize]unix.Iovec
@@ -41,7 +38,6 @@ type linuxSocket struct {
 	from                           [batchSize]unix.RawSockaddrAny
 	oob                            [batchSize][96]byte
 	groData                        [batchSize][]byte
-	gsoData                        [65507]byte
 	cursor, queued, offset         int
 }
 
@@ -114,8 +110,6 @@ func (s *linuxSocket) setPeer(peer netip.AddrPort) error {
 		addr.Scope_id = zone
 		networkPort(&addr.Port, peer.Port())
 		s.toLen = unix.SizeofSockaddrInet6
-		s.gsoTo6 = unix.SockaddrInet6{Port: int(peer.Port()), Addr: ip, ZoneId: zone}
-		s.gsoTo = &s.gsoTo6
 	} else {
 		if !peer.Addr().Is4() {
 			return unix.EAFNOSUPPORT
@@ -126,8 +120,6 @@ func (s *linuxSocket) setPeer(peer netip.AddrPort) error {
 		addr.Addr = ip
 		networkPort(&addr.Port, peer.Port())
 		s.toLen = unix.SizeofSockaddrInet4
-		s.gsoTo4 = unix.SockaddrInet4{Port: int(peer.Port()), Addr: ip}
-		s.gsoTo = &s.gsoTo4
 	}
 	return nil
 }
@@ -161,7 +153,7 @@ func (s *linuxSocket) send(out []quic.Datagram) error {
 	for len(out) > 0 {
 		size := len(out[0].Data)
 		n := 1
-		for n < min(len(out), maxGSOSegments, len(s.gsoData)/size) && len(out[n].Data) == size {
+		for n < min(len(out), batchSize, maxGSOPayload/size) && len(out[n].Data) == size {
 			n++
 		}
 		if s.gso && n > 1 && s.conn.RemoteAddr() == nil {
@@ -201,18 +193,30 @@ func (s *linuxSocket) sendGSO(out []quic.Datagram, size int) error {
 	h.Level = unix.IPPROTO_UDP
 	h.Type = unix.UDP_SEGMENT
 	binary.NativeEndian.PutUint16(oob[unix.CmsgLen(0):], uint16(size))
+	// Gather equal-size datagrams into one UDP_SEGMENT message.
 	for i, d := range out {
-		copy(s.gsoData[i*size:], d.Data)
+		s.sendVec[i].Base = &d.Data[0]
+		s.sendVec[i].SetLen(len(d.Data))
 	}
-	var op error
+	msg := unix.Msghdr{
+		Name: (*byte)(unsafe.Pointer(&s.to)), Namelen: s.toLen,
+		Iov: &s.sendVec[0], Control: &oob[0],
+	}
+	msg.SetIovlen(len(out))
+	msg.SetControllen(unix.CmsgSpace(2))
+	var op syscall.Errno
 	err := s.raw.Write(func(fd uintptr) bool {
-		_, op = unix.SendmsgN(int(fd), s.gsoData[:len(out)*size], oob[:unix.CmsgSpace(2)], s.gsoTo, unix.MSG_DONTWAIT)
+		_, _, op = unix.Syscall(unix.SYS_SENDMSG, fd, uintptr(unsafe.Pointer(&msg)), unix.MSG_DONTWAIT)
+		runtime.KeepAlive(s)
 		return op != unix.EAGAIN && op != unix.EINTR
 	})
 	if err != nil {
 		return err
 	}
-	return op
+	if op != 0 {
+		return op
+	}
+	return nil
 }
 func (s *linuxSocket) sendMessages(out []quic.Datagram) (int, error) {
 	for i, d := range out {
