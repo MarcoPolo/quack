@@ -353,7 +353,10 @@ func (c *Conn) NextTimeout() Time {
 		}
 		// Only application ACKs can be delayed.
 		s := &c.spaces[2]
-		if !s.discarded && s.tx.aead != nil && s.ackCount != 0 && !s.ack {
+		// An ACK blocked by amplification must wait for receive credit or
+		// path validation. An expired ACK deadline would prevent UDP reads.
+		if !s.discarded && s.tx.aead != nil && s.ackCount != 0 && !s.ack &&
+			(c.validated || !c.server || c.sentBytes+c.MaxUDPPayloadSize() <= 3*c.receivedBytes) {
 			deadline = min(deadline, s.ackAt)
 		}
 	}
