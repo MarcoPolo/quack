@@ -4,8 +4,8 @@ import "encoding/binary"
 
 // Receive processes a batch. Datagram storage may be reused immediately.
 func (c *Conn) Receive(now Time, batch []Datagram) error {
-	if c.err != nil {
-		return c.err
+	if c.close.state >= Draining {
+		return nil
 	}
 	c.setTime(now)
 	for _, d := range batch {
@@ -17,7 +17,11 @@ func (c *Conn) Receive(now Time, batch []Datagram) error {
 			n, err := c.receivePacket(b)
 			if err != nil {
 				c.err = err
+				c.startClose(0xa, false, "")
 				return err
+			}
+			if c.close.state >= Draining {
+				return nil
 			}
 			if n <= 0 {
 				break
@@ -84,7 +88,7 @@ func (c *Conn) receivePacket(b []byte) (int, error) {
 		expected = s.recv.a[s.recv.n-1].end
 	}
 	pn := decodePN(expected, truncated, uint(n*8))
-	if pn < s.oldestPN || s.recv.contains(pn) {
+	if c.close.state == Active && (pn < s.oldestPN || s.recv.contains(pn)) {
 		return end, nil
 	}
 	h := p[:off+n]
@@ -107,6 +111,23 @@ func (c *Conn) receivePacket(b []byte) (int, error) {
 	}
 	if (i == 2 && p[0]&0x18 != 0) || (i != 2 && p[0]&0x0c != 0) {
 		return end, ErrProtocol
+	}
+	if c.close.state == Closing {
+		// Authenticate first, then respond at a limited rate. Peers in closing
+		// state can retransmit the exact same packet.
+		c.queueClose()
+		r := reader{b: data}
+		for len(r.b) != 0 && !r.bad {
+			t := r.v()
+			if t == 0 {
+				continue
+			}
+			if t == 0x1c || t == 0x1d {
+				c.receiveClose(i, t, &r)
+			}
+			break
+		}
+		return end, nil
 	}
 	if update {
 		if !c.confirmed || pn < expected {
@@ -172,7 +193,7 @@ func equalCID(a, b []byte) bool {
 // Send writes datagrams into entries with at least MaxUDPPayloadSize capacity.
 // The resulting Data slices are valid until the caller reuses the buffers.
 func (c *Conn) Send(now Time, out []Datagram) int {
-	if c.err != nil {
+	if c.close.state >= Draining || c.close.state == Active && c.err != nil {
 		return 0
 	}
 	c.setTime(now)
@@ -230,11 +251,15 @@ func (c *Conn) sendPacket(i int, b []byte) int {
 	}
 	off := len(b)
 	var body segment
-	probing := c.probe > 0 && c.probeSpace == i
-	if !s.ackDeferred && (probing && s.active < len(s.sent) || c.inFlight+cap(b) <= c.cwnd && s.active < len(s.sent)-2) {
+	closing := c.close.state == Closing
+	if closing && c.close.pending&(1<<i) == 0 {
+		return 0
+	}
+	probing := !closing && c.probe > 0 && c.probeSpace == i
+	if !closing && !s.ackDeferred && (probing && s.active < len(s.sent) || c.inFlight+cap(b) <= c.cwnd && s.active < len(s.sent)-2) {
 		body = c.nextSegment(i, probing, uint64(cap(b)-off-4-16))
 	}
-	if !s.ack && body.kind == 0 {
+	if !closing && !s.ack && body.kind == 0 {
 		return 0
 	}
 	pn := s.next
@@ -244,8 +269,13 @@ func (c *Conn) sendPacket(i int, b []byte) int {
 	}
 	*s.previous(pn) = packetHistory{time: c.now, rttKnown: c.srtt != 0}
 	b = binary.BigEndian.AppendUint32(b, uint32(pn))
-	b = c.appendSegment(i, b, body)
-	if s.ack {
+	if closing {
+		b = c.appendClose(i, b)
+		c.close.pending &^= 1 << i
+	} else {
+		b = c.appendSegment(i, b, body)
+	}
+	if !closing && s.ack {
 		var scratch [136]byte
 		ack := appendAck(scratch[:0], &s.recv)
 		if len(b)+len(ack)+16 <= cap(b) {
@@ -255,7 +285,7 @@ func (c *Conn) sendPacket(i int, b []byte) int {
 			s.ackDeferred = true
 		}
 	}
-	if i == 0 && (!c.server || body.kind != 0) {
+	if i == 0 && (!c.server || body.kind != 0 || closing) {
 		for len(b) < minInitialSize-16 {
 			b = append(b, 0)
 		}

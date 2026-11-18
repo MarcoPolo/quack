@@ -1,0 +1,263 @@
+package quic
+
+import (
+	"encoding/binary"
+	"iter"
+	"net/netip"
+)
+
+const endpointCIDLen = 12
+const endpointBatch = 32
+
+type AddressedDatagram struct {
+	Datagram
+	Addr netip.AddrPort
+}
+
+type initialRoute struct {
+	id     [20]byte
+	length uint8
+	addr   netip.AddrPort
+}
+
+type endpointConn struct {
+	conn  *Conn
+	route initialRoute
+}
+
+// Endpoint owns the routing state for one server listener. Its caller
+// serializes all calls to Endpoint and to its connections.
+type Endpoint struct {
+	config   Config
+	slots    []endpointConn
+	free     []int
+	initials map[initialRoute]int
+	cursor   int
+	versions [endpointBatch]struct {
+		data   [51]byte
+		length int
+		addr   netip.AddrPort
+	}
+	versionCount int
+}
+
+// NewEndpoint makes a bounded listener. maxConnections includes closing
+// and draining connections whose CIDs are still registered.
+func NewEndpoint(cfg Config, maxConnections int) (*Endpoint, error) {
+	if cfg.TLS == nil || cfg.Random == nil || maxConnections < 1 || maxConnections > 65535 ||
+		(cfg.MaxUDPPayloadSize != 0 && (cfg.MaxUDPPayloadSize < minInitialSize || cfg.MaxUDPPayloadSize > MaxDatagramSize)) {
+		return nil, ErrProtocol
+	}
+	e := &Endpoint{
+		config:   cfg,
+		slots:    make([]endpointConn, maxConnections),
+		free:     make([]int, maxConnections),
+		initials: make(map[initialRoute]int, maxConnections),
+	}
+	for i := range e.free {
+		e.free[i] = maxConnections - 1 - i
+	}
+	return e, nil
+}
+
+func (e *Endpoint) Connections() iter.Seq[*Conn] {
+	return func(yield func(*Conn) bool) {
+		for _, slot := range e.slots {
+			if slot.conn != nil && !yield(slot.conn) {
+				return
+			}
+		}
+	}
+}
+
+func (e *Endpoint) route(id []byte, addr netip.AddrPort) *Conn {
+	if len(id) != endpointCIDLen {
+		return nil
+	}
+	i := int(binary.BigEndian.Uint16(id)) - 1
+	if i < 0 || i >= len(e.slots) {
+		return nil
+	}
+	slot := &e.slots[i]
+	if slot.conn != nil && slot.route.addr == addr && equalCID(id, slot.conn.LocalID()) {
+		return slot.conn
+	}
+	return nil
+}
+
+func (e *Endpoint) destination(d AddressedDatagram) (*Conn, initialRoute, bool) {
+	b := d.Data
+	if len(b) == 0 {
+		return nil, initialRoute{}, false
+	}
+	if b[0]&0x80 == 0 {
+		if len(b) >= 1+endpointCIDLen {
+			return e.route(b[1:1+endpointCIDLen], d.Addr), initialRoute{}, false
+		}
+		return nil, initialRoute{}, false
+	}
+	_, dst, _, ok := longHeaderIDs(b)
+	if !ok || binary.BigEndian.Uint32(b[1:5]) != 1 {
+		return nil, initialRoute{}, false
+	}
+	if c := e.route(dst, d.Addr); c != nil {
+		return c, initialRoute{}, false
+	}
+	// Only an Initial can use the original client's destination CID.
+	if len(b) < minInitialSize || b[0]&0xf0 != 0xc0 || len(dst) < 8 {
+		return nil, initialRoute{}, false
+	}
+	key := initialRoute{length: uint8(len(dst)), addr: d.Addr}
+	copy(key.id[:], dst)
+	if i, ok := e.initials[key]; ok {
+		return e.slots[i].conn, key, false
+	}
+	return nil, key, true
+}
+
+// Receive routes whole datagrams and batches adjacent packets for a
+// connection. Invalid packets and per-connection errors are isolated.
+func (e *Endpoint) Receive(now Time, in []AddressedDatagram) {
+	var batch [endpointBatch]Datagram
+	var current *Conn
+	n := 0
+	flush := func() {
+		if n != 0 {
+			current.Receive(now, batch[:n])
+			n = 0
+		}
+	}
+	for _, d := range in {
+		c, key, initial := e.destination(d)
+		if c != current || n == len(batch) {
+			flush()
+		}
+		current = c
+		switch {
+		case c != nil:
+			batch[n] = d.Datagram
+			n++
+		case initial:
+			e.accept(now, d, key)
+		default:
+			e.negotiate(d)
+		}
+	}
+	flush()
+}
+
+func (e *Endpoint) accept(now Time, d AddressedDatagram, key initialRoute) {
+	if len(e.free) == 0 || !d.Addr.IsValid() {
+		return
+	}
+	i := e.free[len(e.free)-1]
+	c, err := newServer(e.config, d.Data, i+1)
+	if err != nil {
+		return
+	}
+	if err := c.Receive(now, []Datagram{d.Datagram}); err != nil || c.spaces[0].recv.n == 0 {
+		c.Close()
+		return
+	}
+	e.free = e.free[:len(e.free)-1]
+	e.slots[i] = endpointConn{c, key}
+	e.initials[key] = i
+}
+
+func (e *Endpoint) negotiate(d AddressedDatagram) {
+	b := d.Data
+	if len(b) < minInitialSize || b[0]&0x80 == 0 || e.versionCount == len(e.versions) {
+		return
+	}
+	if version := binary.BigEndian.Uint32(b[1:5]); version == 0 || version == 1 {
+		return
+	}
+	_, dst, src, ok := longHeaderIDs(b)
+	if !ok || !d.Addr.IsValid() {
+		return
+	}
+	v := &e.versions[e.versionCount]
+	if _, err := e.config.Random.Read(v.data[:1]); err != nil {
+		return
+	}
+	v.data[0] |= 0x80
+	out := append(v.data[:1], 0, 0, 0, 0, byte(len(src)))
+	out = append(out, src...)
+	out = append(out, byte(len(dst)))
+	out = append(out, dst...)
+	out = binary.BigEndian.AppendUint32(out, 1)
+	v.length, v.addr = len(out), d.Addr
+	e.versionCount++
+}
+
+// Send fills caller-owned buffers and associates each packet with its peer.
+// Supply the configured maximum payload capacity for every entry.
+func (e *Endpoint) Send(now Time, out []AddressedDatagram) int {
+	n := 0
+	for n < min(e.versionCount, len(out)) {
+		v := &e.versions[n]
+		if cap(out[n].Data) < v.length {
+			break
+		}
+		out[n].Data = append(out[n].Data[:0], v.data[:v.length]...)
+		out[n].Addr = v.addr
+		n++
+	}
+	if n != 0 {
+		copy(e.versions[:], e.versions[n:e.versionCount])
+		e.versionCount -= n
+	}
+	var batch [endpointBatch]Datagram
+	for visited := 0; visited < len(e.slots) && n < len(out); visited++ {
+		slot := &e.slots[e.cursor]
+		e.cursor = (e.cursor + 1) % len(e.slots)
+		if slot.conn == nil {
+			continue
+		}
+		b := batch[:min(len(batch), len(out)-n)]
+		for i := range b {
+			b[i] = out[n+i].Datagram
+		}
+		k := slot.conn.Send(now, b)
+		for i := range k {
+			out[n+i] = AddressedDatagram{b[i], slot.route.addr}
+		}
+		n += k
+	}
+	return n
+}
+
+func (e *Endpoint) NextTimeout() Time {
+	t := Never
+	for c := range e.Connections() {
+		t = min(t, c.NextTimeout())
+	}
+	return t
+}
+
+func (e *Endpoint) HandleTimeout(now Time) {
+	for i, slot := range e.slots {
+		if slot.conn == nil {
+			continue
+		}
+		slot.conn.HandleTimeout(now)
+		if slot.conn.State() == Closed {
+			delete(e.initials, slot.route)
+			e.slots[i] = endpointConn{}
+			e.free = append(e.free, i)
+		}
+	}
+}
+
+// Close disposes of all connections immediately.
+func (e *Endpoint) Close() {
+	for i, slot := range e.slots {
+		if slot.conn != nil {
+			slot.conn.Close()
+			e.slots[i] = endpointConn{}
+			e.free = append(e.free, i)
+		}
+	}
+	clear(e.initials)
+	e.versionCount = 0
+}

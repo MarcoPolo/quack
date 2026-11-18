@@ -248,7 +248,10 @@ func (c *Conn) ptoPeriod(i int) Time {
 	return period
 }
 func (c *Conn) deadline() (Time, int, bool) {
-	if c.err != nil || !c.started {
+	if c.close.state == Closing || c.close.state == Draining {
+		return c.close.until, -1, false
+	}
+	if c.close.state == Closed || c.err != nil || !c.started {
 		return Never, 0, false
 	}
 	loss, pto := Never, Never
@@ -302,7 +305,10 @@ func (c *Conn) HandleTimeout(now Time) {
 		return
 	}
 	if i < 0 {
-		c.err = ErrIdle
+		if c.close.state == Active {
+			c.err = ErrIdle
+		}
+		c.Close()
 		return
 	}
 	if loss {

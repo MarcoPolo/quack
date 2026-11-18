@@ -14,7 +14,11 @@ func (c *Conn) frames(i int, data []byte) (bool, error) {
 			}
 			continue
 		case typ == 0x1c || typ == 0x1d:
-			return false, ErrProtocol
+			c.receiveClose(i, typ, &r)
+			if r.bad {
+				return false, ErrProtocol
+			}
+			return false, nil
 		case typ == 1:
 		case typ == 6:
 			offset := r.v()

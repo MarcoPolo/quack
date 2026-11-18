@@ -101,6 +101,7 @@ type stream struct {
 	opened, finish, finSent, finReceived bool
 }
 type Conn struct {
+	close                                                    closeState
 	streamCursor                                             int
 	recvTotal, consumed, localData, streamWindow, connWindow uint64
 	advertiseData                                            bool
@@ -134,11 +135,15 @@ type Conn struct {
 	udpPayload, peerPayload                                  int
 }
 
-func NewClient(cfg Config) (*Conn, error) { return newConn(cfg, nil, nil, false) }
+func NewClient(cfg Config) (*Conn, error) { return newConn(cfg, nil, nil, false, 0) }
 
 // NewServer reads the connection IDs from the first Initial. The caller
 // still needs to pass that datagram to Receive.
 func NewServer(cfg Config, initial []byte) (*Conn, error) {
+	return newServer(cfg, initial, 0)
+}
+
+func newServer(cfg Config, initial []byte, slot int) (*Conn, error) {
 	if len(initial) < minInitialSize || initial[0]&0xf0 != 0xc0 {
 		return nil, ErrProtocol
 	}
@@ -146,10 +151,10 @@ func NewServer(cfg Config, initial []byte) (*Conn, error) {
 	if !ok || len(dst) < 8 {
 		return nil, ErrProtocol
 	}
-	return newConn(cfg, dst, src, true)
+	return newConn(cfg, dst, src, true, slot)
 }
 
-func newConn(cfg Config, dst, src []byte, server bool) (*Conn, error) {
+func newConn(cfg Config, dst, src []byte, server bool, slot int) (*Conn, error) {
 	if cfg.TLS == nil || cfg.Random == nil || cfg.InitialMaxData > maxStreams*streamLimit || cfg.InitialMaxStreamData > streamLimit {
 		return nil, ErrProtocol
 	}
@@ -170,7 +175,13 @@ func newConn(cfg Config, dst, src []byte, server bool) (*Conn, error) {
 	}
 	c.localData = c.connWindow
 
-	if _, err := io.ReadFull(cfg.Random, c.local[:c.localLen]); err != nil {
+	var prefix int
+	if slot != 0 {
+		c.localLen = endpointCIDLen
+		binary.BigEndian.PutUint16(c.local[:2], uint16(slot))
+		prefix = 2
+	}
+	if _, err := io.ReadFull(cfg.Random, c.local[prefix:c.localLen]); err != nil {
 		return nil, err
 	}
 	if !server {
@@ -394,7 +405,7 @@ func (c *Conn) Confirmed() bool { return c.confirmed }
 func (c *Conn) Err() error      { return c.err }
 func (c *Conn) LocalID() []byte { return c.local[:c.localLen:c.localLen] }
 func (c *Conn) OpenStream() (uint64, error) {
-	if c.server || !c.ready {
+	if c.server || !c.ready || c.close.state != Active {
 		return 0, ErrStream
 	}
 	for i := range c.streams {
@@ -425,7 +436,7 @@ func (c *Conn) streamFor(id uint64) *stream {
 func (c *Conn) StreamOpen(id uint64) bool { s := c.streamFor(id); return s != nil && s.opened }
 func (c *Conn) Write(id uint64, p []byte, fin bool) (int, error) {
 	s := c.streamFor(id)
-	if s == nil || !s.opened || s.finish || len(p) > len(s.out)-int(s.write) {
+	if c.close.state != Active || s == nil || !s.opened || s.finish || len(p) > len(s.out)-int(s.write) {
 		return 0, ErrStream
 	}
 	n := copy(s.out[s.write:], p)
@@ -435,7 +446,7 @@ func (c *Conn) Write(id uint64, p []byte, fin bool) (int, error) {
 }
 func (c *Conn) Read(id uint64, p []byte) (int, bool) {
 	s := c.streamFor(id)
-	if s == nil || !s.opened {
+	if c.close.state != Active || s == nil || !s.opened {
 		return 0, false
 	}
 	end := s.recv.contiguous()
@@ -459,6 +470,13 @@ func longHeader(b []byte) (int, []byte, []byte, bool) {
 	if len(b) < 7 || binary.BigEndian.Uint32(b[1:5]) != 1 {
 		return 0, nil, nil, false
 	}
+	return longHeaderIDs(b)
+}
+
+func longHeaderIDs(b []byte) (int, []byte, []byte, bool) {
+	if len(b) < 7 {
+		return 0, nil, nil, false
+	}
 	r := reader{b: b[5:]}
 	n := r.take(1)[0]
 	if n > 20 {
@@ -474,10 +492,17 @@ func longHeader(b []byte) (int, []byte, []byte, bool) {
 }
 
 // Close releases the TLS handshake driver, including on an abandoned handshake.
-func (c *Conn) Close() error { return c.tls.Close() }
+func (c *Conn) Close() error {
+	c.close.state = Closed
+	return c.tls.Close()
+}
 
 // Pending reports whether this connection has outstanding send work.
 func (c *Conn) Pending() bool {
+	if c.close.state != Active {
+		return c.close.state == Closing && c.close.pending != 0
+	}
+
 	if c.inFlight != 0 || c.handshakeDone || c.advertiseData {
 		return true
 	}
