@@ -12,6 +12,7 @@ func TestSteadyStateAllocs(t *testing.T) {
 			newPeer := func() *Conn {
 				c := &Conn{
 					ready: true, confirmed: true, validated: true, peerData: streamLimit, peerStream: streamLimit,
+					scratch:  make([]byte, DatagramSize),
 					peerBidi: 1, cwnd: 10 * DatagramSize, ssthresh: 1 << 30, recoveryStart: -1, cubicEpoch: -1,
 					idlePeriod: 30e9, idleAt: 30e9, streamWindow: streamLimit, connWindow: streamLimit, localData: streamLimit,
 				}

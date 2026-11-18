@@ -116,14 +116,14 @@ func (c *Conn) grow(p *sentPacket) {
 		c.cwnd += p.size
 		return
 	}
-	w := float64(c.cwnd) / DatagramSize
+	w := float64(c.cwnd) / float64(c.MaxUDPPayloadSize())
 	if c.cubicEpoch < 0 {
 		c.cubicEpoch = c.now
 		c.cubicOrigin = max(w, c.cubicMax)
 		c.cubicK = math.Cbrt((c.cubicOrigin - w) / 0.4)
 		c.renoWindow = w
 	}
-	acked := float64(p.size) / DatagramSize
+	acked := float64(p.size) / float64(c.MaxUDPPayloadSize())
 	alpha := 3 * 0.3 / 1.7
 	if c.renoWindow >= c.cubicPrior {
 		alpha = 1
@@ -132,7 +132,7 @@ func (c *Conn) grow(p *sentPacket) {
 	t := float64(c.now-c.cubicEpoch)/1e9 - c.cubicK
 	cubic := c.cubicOrigin + 0.4*t*t*t
 	if cubic < c.renoWindow {
-		c.cwnd = max(c.cwnd, int(c.renoWindow*DatagramSize))
+		c.cwnd = max(c.cwnd, int(c.renoWindow*float64(c.MaxUDPPayloadSize())))
 		return
 	}
 	t += float64(c.srtt) / 1e9
@@ -146,13 +146,13 @@ func (c *Conn) reduce(p *sentPacket) {
 	if p.time <= c.recoveryStart {
 		return
 	}
-	w := float64(c.cwnd) / DatagramSize
+	w := float64(c.cwnd) / float64(c.MaxUDPPayloadSize())
 	if w < c.cubicMax {
 		c.cubicMax = w * 0.85
 	} else {
 		c.cubicMax = w
 	}
-	c.cwnd = max(2*DatagramSize, c.cwnd*7/10)
+	c.cwnd = max(2*c.MaxUDPPayloadSize(), c.cwnd*7/10)
 	c.ssthresh = c.cwnd
 	c.recoveryStart = c.now
 	c.cubicEpoch = -1
@@ -226,7 +226,7 @@ func (c *Conn) persistentCongestion(s *space) {
 			first = p.time
 			haveFirst = true
 		} else if p.time-first > threshold {
-			c.cwnd = 2 * DatagramSize
+			c.cwnd = 2 * c.MaxUDPPayloadSize()
 			c.cubicEpoch = -1
 			c.cubicCredit = 0
 			c.minRTT = 0

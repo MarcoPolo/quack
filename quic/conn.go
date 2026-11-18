@@ -14,7 +14,13 @@ import (
 type Time int64
 
 const Never Time = 1<<63 - 1
-const DatagramSize = 1200
+
+// DatagramSize is the default maximum UDP payload.
+const DatagramSize = 1452
+const minInitialSize = 1200
+
+// MaxDatagramSize bounds supported configured payloads, including jumbo frames.
+const MaxDatagramSize = 9000
 const streamLimit = 8 << 20
 const maxStreams = 8
 const cryptoLimit = 32 << 10
@@ -27,6 +33,8 @@ type Datagram struct{ Data []byte }
 
 type Config struct {
 	TLS *tls.Config
+	// MaxUDPPayloadSize defaults to DatagramSize.
+	MaxUDPPayloadSize int
 	// Random supplies connection IDs and all TLS randomness.
 	Random io.Reader
 	// WallTime supplies certificate verification time when TLS.Time is nil.
@@ -71,7 +79,7 @@ type space struct {
 	phaseStart                                          uint64
 	rx, tx                                              packetKey
 	recv                                                ranges
-	ack                                                 bool
+	ack, ackDeferred                                    bool
 	next, largestAck                                    uint64 // largest acknowledged plus one
 	sent                                                [512]sentPacket
 	retry                                               [512]segment
@@ -122,7 +130,8 @@ type Conn struct {
 	probeSpace                                               int
 	now                                                      Time
 	err                                                      error
-	scratch                                                  [DatagramSize + 256]byte
+	scratch                                                  []byte
+	udpPayload, peerPayload                                  int
 }
 
 func NewClient(cfg Config) (*Conn, error) { return newConn(cfg, nil, nil, false) }
@@ -130,7 +139,7 @@ func NewClient(cfg Config) (*Conn, error) { return newConn(cfg, nil, nil, false)
 // NewServer reads the connection IDs from the first Initial. The caller
 // still needs to pass that datagram to Receive.
 func NewServer(cfg Config, initial []byte) (*Conn, error) {
-	if len(initial) < DatagramSize || initial[0]&0xf0 != 0xc0 {
+	if len(initial) < minInitialSize || initial[0]&0xf0 != 0xc0 {
 		return nil, ErrProtocol
 	}
 	_, dst, src, ok := longHeader(initial)
@@ -144,7 +153,14 @@ func newConn(cfg Config, dst, src []byte, server bool) (*Conn, error) {
 	if cfg.TLS == nil || cfg.Random == nil || cfg.InitialMaxData > maxStreams*streamLimit || cfg.InitialMaxStreamData > streamLimit {
 		return nil, ErrProtocol
 	}
-	c := &Conn{server: server, localLen: 8, cwnd: 10 * DatagramSize, ssthresh: 1 << 30, recoveryStart: -1, cubicEpoch: -1, ackExponent: 3, maxAckDelay: 25e6, idlePeriod: 30e9, idleAt: 30e9, appLimitedSince: -1}
+	if cfg.MaxUDPPayloadSize == 0 {
+		cfg.MaxUDPPayloadSize = DatagramSize
+	}
+	if cfg.MaxUDPPayloadSize < minInitialSize || cfg.MaxUDPPayloadSize > MaxDatagramSize {
+		return nil, ErrProtocol
+	}
+	c := &Conn{udpPayload: cfg.MaxUDPPayloadSize, peerPayload: MaxDatagramSize,
+		scratch: make([]byte, cfg.MaxUDPPayloadSize), server: server, localLen: 8, cwnd: min(10*cfg.MaxUDPPayloadSize, max(14720, 2*cfg.MaxUDPPayloadSize)), ssthresh: 1 << 30, recoveryStart: -1, cubicEpoch: -1, ackExponent: 3, maxAckDelay: 25e6, idlePeriod: 30e9, idleAt: 30e9, appLimitedSince: -1}
 	c.streamWindow, c.connWindow = cfg.InitialMaxStreamData, cfg.InitialMaxData
 	if c.streamWindow == 0 {
 		c.streamWindow = streamLimit
@@ -214,7 +230,7 @@ func (c *Conn) parameters() []byte {
 	p = append(p, 15, byte(c.localLen))
 	p = append(p, c.local[:c.localLen]...)
 	for _, param := range [...]struct{ id, value uint64 }{
-		{1, 30000}, {3, DatagramSize}, {4, c.connWindow}, {5, c.streamWindow}, {6, c.streamWindow},
+		{1, 30000}, {3, uint64(c.udpPayload)}, {4, c.connWindow}, {5, c.streamWindow}, {6, c.streamWindow},
 		{8, maxStreams}, {9, 0}, {10, 3}, {11, 0}, {14, 2},
 	} {
 		var buf [8]byte
@@ -247,7 +263,7 @@ func (c *Conn) peerParameters(p []byte) error {
 			if !bytes.Equal(data, c.remote[:c.remoteLen]) {
 				return ErrProtocol
 			}
-		case 1, 4, 5, 6, 8, 10, 11:
+		case 1, 3, 4, 5, 6, 8, 10, 11:
 			v := reader{b: data}
 			n := v.v()
 			if v.bad || len(v.b) != 0 {
@@ -258,6 +274,11 @@ func (c *Conn) peerParameters(p []byte) error {
 				if n != 0 && n < 30000 {
 					c.idlePeriod = Time(n) * 1e6
 				}
+			case 3:
+				if n < minInitialSize {
+					return ErrProtocol
+				}
+				c.peerPayload = int(min(n, MaxDatagramSize))
 			case 4:
 				c.peerData = n
 			case 5:
@@ -359,6 +380,15 @@ func (c *Conn) tlsEvents() error {
 		}
 	}
 }
+
+// MaxUDPPayloadSize returns the current outgoing payload limit.
+func (c *Conn) MaxUDPPayloadSize() int {
+	if c.udpPayload == 0 {
+		return DatagramSize
+	}
+	return min(c.udpPayload, c.peerPayload)
+}
+
 func (c *Conn) Ready() bool     { return c.ready }
 func (c *Conn) Confirmed() bool { return c.confirmed }
 func (c *Conn) Err() error      { return c.err }

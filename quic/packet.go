@@ -9,6 +9,9 @@ func (c *Conn) Receive(now Time, batch []Datagram) error {
 	}
 	c.setTime(now)
 	for _, d := range batch {
+		if c.udpPayload != 0 && len(d.Data) > c.udpPayload || c.server && len(d.Data) < minInitialSize && len(d.Data) > 0 && d.Data[0]&0xb0 == 0x80 {
+			continue
+		}
 		c.receivedBytes += len(d.Data)
 		for b := d.Data; len(b) > 0; {
 			n, err := c.receivePacket(b)
@@ -166,23 +169,24 @@ func equalCID(a, b []byte) bool {
 	return true
 }
 
-// Send writes datagrams into entries with at least DatagramSize capacity.
+// Send writes datagrams into entries with at least MaxUDPPayloadSize capacity.
 // The resulting Data slices are valid until the caller reuses the buffers.
 func (c *Conn) Send(now Time, out []Datagram) int {
 	if c.err != nil {
 		return 0
 	}
 	c.setTime(now)
+	limit := c.MaxUDPPayloadSize()
 	for j := range out {
-		if cap(out[j].Data) < DatagramSize {
+		if cap(out[j].Data) < limit {
 			return j
 		}
-		if c.server && !c.validated && c.sentBytes+DatagramSize > 3*c.receivedBytes {
+		if c.server && !c.validated && c.sentBytes+limit > 3*c.receivedBytes {
 			return j
 		}
 		written := false
 		for i := range c.spaces {
-			if n := c.sendPacket(i, out[j].Data[:0]); n > 0 {
+			if n := c.sendPacket(i, out[j].Data[:0:limit]); n > 0 {
 				out[j].Data = out[j].Data[:n]
 				c.sentBytes += n
 				written = true
@@ -201,14 +205,6 @@ func (c *Conn) Send(now Time, out []Datagram) int {
 func (c *Conn) sendPacket(i int, b []byte) int {
 	s := &c.spaces[i]
 	if s.discarded || s.tx.aead == nil {
-		return 0
-	}
-	var body segment
-	probing := c.probe > 0 && c.probeSpace == i
-	if probing && s.active < len(s.sent) || c.inFlight+DatagramSize <= c.cwnd && s.active < len(s.sent)-2 {
-		body = c.nextSegment(i, probing)
-	}
-	if !s.ack && body.kind == 0 {
 		return 0
 	}
 	if i != 2 {
@@ -233,6 +229,14 @@ func (c *Conn) sendPacket(i int, b []byte) int {
 		b = append(b, c.remote[:c.remoteLen]...)
 	}
 	off := len(b)
+	var body segment
+	probing := c.probe > 0 && c.probeSpace == i
+	if !s.ackDeferred && (probing && s.active < len(s.sent) || c.inFlight+cap(b) <= c.cwnd && s.active < len(s.sent)-2) {
+		body = c.nextSegment(i, probing, uint64(cap(b)-off-4-16))
+	}
+	if !s.ack && body.kind == 0 {
+		return 0
+	}
 	pn := s.next
 	s.next++
 	if s.next > uint64(len(s.history)) {
@@ -240,13 +244,19 @@ func (c *Conn) sendPacket(i int, b []byte) int {
 	}
 	*s.previous(pn) = packetHistory{time: c.now, rttKnown: c.srtt != 0}
 	b = binary.BigEndian.AppendUint32(b, uint32(pn))
-	if s.ack {
-		b = appendAck(b, &s.recv)
-		s.ack = false
-	}
 	b = c.appendSegment(i, b, body)
+	if s.ack {
+		var scratch [136]byte
+		ack := appendAck(scratch[:0], &s.recv)
+		if len(b)+len(ack)+16 <= cap(b) {
+			b = append(b, ack...)
+			s.ack, s.ackDeferred = false, false
+		} else {
+			s.ackDeferred = true
+		}
+	}
 	if i == 0 && (!c.server || body.kind != 0) {
-		for len(b) < DatagramSize-16 {
+		for len(b) < minInitialSize-16 {
 			b = append(b, 0)
 		}
 	}
@@ -304,14 +314,17 @@ func appendAck(b []byte, s *ranges) []byte {
 	}
 	return b
 }
-func (c *Conn) nextSegment(i int, probing bool) segment {
+func (c *Conn) nextSegment(i int, probing bool, budget uint64) segment {
 	s := &c.spaces[i]
 	if s.retries > 0 {
 		s.retries--
 		return s.retry[s.retries]
 	}
 	if s.cryptoSent < s.cryptoWrite {
-		n := min(950, s.cryptoWrite-s.cryptoSent)
+		if i != 2 {
+			budget = min(budget, minInitialSize-64)
+		}
+		n := min(budget-11, s.cryptoWrite-s.cryptoSent)
 		p := segment{kind: 6, offset: s.cryptoSent, length: uint16(n)}
 		s.cryptoSent += n
 		return p
@@ -339,7 +352,7 @@ func (c *Conn) nextSegment(i int, probing bool) segment {
 				continue
 			}
 			limit := min(t.write, max(c.peerStream, t.peerLimit))
-			n := min(950, limit-t.sent, c.peerData-c.dataSent)
+			n := min(budget-19, limit-t.sent, c.peerData-c.dataSent)
 			fin := t.finish && t.sent+n == t.write
 			if n == 0 && !fin {
 				continue

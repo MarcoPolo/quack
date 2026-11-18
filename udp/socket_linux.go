@@ -36,7 +36,7 @@ type linuxSocket struct {
 	from                           [batchSize]unix.RawSockaddrAny
 	oob                            [batchSize][32]byte
 	groData                        [batchSize][]byte
-	gsoData                        [maxGSOSegments * quic.DatagramSize]byte
+	gsoData                        [65507]byte
 	cursor, queued, offset         int
 }
 
@@ -130,7 +130,7 @@ func (s *linuxSocket) send(out []quic.Datagram) error {
 	for len(out) > 0 {
 		size := len(out[0].Data)
 		n := 1
-		for n < min(len(out), maxGSOSegments) && len(out[n].Data) == size {
+		for n < min(len(out), maxGSOSegments, len(s.gsoData)/size) && len(out[n].Data) == size {
 			n++
 		}
 		if s.gso && n > 1 {

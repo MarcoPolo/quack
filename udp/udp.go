@@ -17,7 +17,7 @@ import (
 )
 
 const batchSize = 32
-const receiveSize = 2048
+const receiveSize = quic.MaxDatagramSize
 
 type batch struct {
 	packets   [batchSize]quic.Datagram
@@ -27,7 +27,7 @@ type batch struct {
 
 func (b *batch) reset() {
 	for i := range b.packets {
-		b.packets[i].Data = b.storage[i][:0:quic.DatagramSize]
+		b.packets[i].Data = b.storage[i][:0]
 	}
 }
 func (b *batch) filter(n int, peer netip.AddrPort) []quic.Datagram {
