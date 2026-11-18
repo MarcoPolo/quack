@@ -146,6 +146,96 @@ func TestEarlyDataAcceptanceAndReplay(t *testing.T) {
 	}
 }
 
+func TestEarlyDataReplayFitsOneRTTBudget(t *testing.T) {
+	client, server := featureConfigs(t)
+	client.EnableSessions, client.AllowEarlyData = true, true
+	server.EnableSessions, server.AllowEarlyData = true, true
+	client.TLS.ClientSessionCache = tls.NewLRUClientSessionCache(1)
+	server.TLS.SetSessionTicketKeys([][32]byte{{0xfe}})
+	client.StreamSlots, server.StreamSlots = 40, 40
+	client.MaxStreamBytes, server.MaxStreamBytes = 4096, 4096
+
+	oneRTTBytes := 0
+	earlyPackets := 0
+	observe := func(p *corePair, loseEarly bool) {
+		p.drop = func(fromClient bool, d Datagram) bool {
+			if !fromClient {
+				return false
+			}
+			if d.Data[0]&0x80 == 0 {
+				// Exclude the short header and the four-byte packet number,
+				// as the runner does when counting protected payload bytes.
+				oneRTTBytes += len(d.Data) - 1 - p.client.remoteLen - 4
+			} else if loseEarly && packetKind(d.Data[0], Version1) == 1 {
+				earlyPackets++
+				return earlyPackets >= 26 && earlyPackets <= 28
+			}
+			return false
+		}
+	}
+	request := append(append([]byte("GET /"), bytes.Repeat([]byte("a"), 250)...), '\r', '\n')
+	transfer := func(p *corePair, streams int) {
+		t.Helper()
+		for j := range streams {
+			id, err := p.client.OpenStream()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if id != uint64(j)*4 {
+				t.Fatalf("stream ID %d, want %d", id, j*4)
+			}
+			if n, err := p.client.Write(id, request, true); n != len(request) || err != nil {
+				t.Fatalf("queued %d request bytes: %v", n, err)
+			}
+		}
+		if p.client.EarlyReady() {
+			// Deliver the server's first Initial ACK before its Handshake
+			// flight, leaving time to send more early data with the new credit.
+			p.sendClient()
+			p.prepare()
+			p.now += 100000
+			if p.endpoint.Send(p.now, p.addressed[:1]) != 1 {
+				t.Fatal("missing server Initial")
+			}
+			if err := p.client.Receive(p.now, []Datagram{p.addressed[0].Datagram}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		finishFeatureHandshake(p)
+		for j := range streams {
+			id := uint64(j) * 4
+			var got [257]byte
+			if n, fin := p.server.Read(id, got[:]); !fin || !bytes.Equal(got[:n], request) {
+				t.Fatalf("stream %d got %d request bytes, FIN=%t", id, n, fin)
+			}
+			var response [32]byte
+			if n, err := p.server.Write(id, response[:], true); n != len(response) || err != nil {
+				t.Fatalf("queued %d response bytes: %v", n, err)
+			}
+		}
+		finishFeatureHandshake(p)
+	}
+
+	first := newFeaturePair(t, client, server)
+	observe(first, false)
+	finishFeatureHandshake(first)
+	transfer(first, 1)
+
+	resumed := newFeaturePair(t, client, server)
+	if !resumed.client.EarlyReady() {
+		t.Fatal("resumed client has no early data keys")
+	}
+	observe(resumed, true)
+	transfer(resumed, 39)
+	if earlyPackets != 39 || !resumed.server.SessionInfo().EarlyData {
+		t.Fatalf("sent %d early packets, server accepted=%t", earlyPackets, resumed.server.SessionInfo().EarlyData)
+	}
+	if oneRTTBytes > 5000 {
+		t.Fatalf("client sent %d bytes of 1-RTT payload across both connections, want at most 5000", oneRTTBytes)
+	}
+	t.Logf("client sent %d bytes of 1-RTT payload across both connections", oneRTTBytes)
+}
+
 func TestInitiatedKeyUpdateRequiresNewPhaseAck(t *testing.T) {
 	p := newCorePair(t, true, DatagramSize, DatagramSize)
 	// Discovery already elicited 1-RTT ACKs. Start the test at a fresh epoch boundary.

@@ -577,6 +577,12 @@ func (c *Conn) tlsEvents() error {
 				}
 			} else {
 				c.early = packetKey{}
+				initial := &c.spaces[0]
+				if initial.largestAck > initial.historyFloor {
+					// An acknowledged client Initial was padded to the base
+					// size. Start discovery at the ceiling on confirmation.
+					c.beginPMTUSearch()
+				}
 			}
 		case tls.QUICErrorEvent:
 			return e.Err
