@@ -44,7 +44,7 @@ The harness counts instructions per isolated role, including its TLS handshake g
 
 ## Interoperability status
 
-Run `interop/run-local.sh` on Linux with the local peers described in [INTEROP.md](INTEROP.md). The table reflects the post-DPLPMTUD loopback run. All 73 supported cells passed. Official quic-interop-runner verification using Docker and the ns-3 network simulator remains outstanding.
+Run `interop/run-local.sh` on Linux with the local peers described in [INTEROP.md](INTEROP.md). All 73 applicable local cases passed with bounded stream windows. The official Docker runner verified port rebinding, address rebinding, and handshake corruption against the m-quic self-pair.
 
 | client → server | handshake | transfer | multiplexing | chacha20 | retry | resumption | zerortt | keyupdate | v2 | http3 | close | transfer-lossy |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -58,4 +58,4 @@ Run `interop/run-local.sh` on Linux with the local peers described in [INTEROP.m
 
 The v2 column covers a compatible v1-to-v2 switch between our endpoints and direct v2 in both quic-go fixture directions.
 
-The [runner endpoint](run_endpoint.sh) uses the simulator base image and its `/certs`, `/www`, `/downloads`, and `/logs` mounts. Build it with `docker build -t marco-quic:local .` in an environment with Docker. [QUIC Interop Runner endpoint contract](https://github.com/quic-interop/quic-interop-runner/blob/master/quic.md)
+The [runner endpoint](run_endpoint.sh) uses the simulator base image and its `/certs`, `/www`, `/downloads`, and `/logs` mounts. Build it with `sudo docker build -t m-quic:local .` in an environment with Docker. [QUIC Interop Runner endpoint contract](https://github.com/quic-interop/quic-interop-runner/blob/master/quic.md)

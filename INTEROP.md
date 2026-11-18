@@ -26,6 +26,21 @@ The runner mounts `/logs` and sets `SSLKEYLOGFILE=/logs/keys.log` in both roles.
 
 `✓` denotes success, `?` denotes unsupported, and `✕` denotes failure. The test abbreviations are H (handshake), DC (data transfer and clean close), LR (long RTT), C20 (ChaCha20), M (multiplexing), S (Retry), R (resumption), Z (0-RTT), 3 (HTTP/3), B (blackhole), U (key update), E (ECN), A (anti-amplification), L1 (handshake loss), L2 (transfer loss), C1 (handshake corruption), C2 (transfer corruption), 6 (IPv6), V2 (compatible v2 negotiation), BP (port rebinding), BA (address rebinding), and CM (active migration). G measures goodput and C measures goodput with competing TCP CUBIC traffic. The runner expresses the two measurements as the mean and sample standard deviation of five runs in kbps.
 
+
+### Targeted verification
+
+The official self-pair ran `rebind-port,rebind-addr,handshakecorruption` against the image listed above.
+
+|        |           m-quic          |
+| :----: | :-----------------------: |
+| m-quic | ✓(BP,BA,C1)<br>?()<br>✕() |
+
+Both rebinding tests verified downloaded files and matching path challenge and response tokens. The port test observed five peer ports at one IP. The address test observed five peer IPs. The corruption test verified 50 handshakes after the PTO change.
+
+The earlier Quinn v2 failure is reproducible from the baseline packet capture. Quinn's Client Initial uses v1 and its ClientHello lacks the `version_information` transport parameter. The server stays on v1, the file transfer completes, and the Quinn endpoint exits with code 0. The runner expects the server to switch to v2, so it scores the case as a failure. Unsupported cases require a 127 exit, which this Quinn image does not emit for `v2`.
+
+The in-memory packet simulator compared SHA-256 digests of sparse files of 52,428,800 and 1,073,741,824 bytes. Run `go test -count=1 -run TestSparseFileTransfer -v ./internal/sim` for the 50 MiB case and set `MQUIC_LARGE_TRANSFER=1` for the 1 GiB case. The default CLI configuration also downloaded both sizes over IPv4 loopback and passed byte-for-byte comparison. The local interop script passed all 73 applicable cells at the tested revision.
+
 ## Run locally
 
 Use Linux with Go, Bash, Python 3, OpenSSL, iproute2 (`ss`), GNU coreutils and ripgrep. The runner expects the following binaries under `INTEROP_PEERS`, which defaults to `/workspace/interop-peers`.
