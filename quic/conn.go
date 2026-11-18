@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"iter"
 	"time"
 )
 
@@ -22,7 +23,11 @@ const minInitialSize = 1200
 // MaxDatagramSize bounds supported configured payloads, including jumbo frames.
 const MaxDatagramSize = 9000
 const streamLimit = 8 << 20
-const maxStreams = 8
+
+// MaxConcurrentStreams is the connection's bounded number of active bidirectional streams.
+const MaxConcurrentStreams = 8
+const maxStreamCount = 1 << 60
+const maxOffset = 1<<62 - 1
 const cryptoLimit = 32 << 10
 
 var ErrProtocol = errors.New("quic: protocol or capacity error")
@@ -94,15 +99,19 @@ type stream struct {
 	advertiseLimit                       bool
 	id                                   uint64
 	in, out                              []byte
-	recv                                 ranges
+	recv, acked                          ranges
 	read, write, sent                    uint64
 	final                                uint64
 	peerLimit                            uint64
 	opened, finish, finSent, finReceived bool
+	finAcked, finRead                    bool
 }
 type Conn struct {
 	close                                                    closeState
 	streamCursor                                             int
+	nextBidi, localBidi, blockedAt                           uint64
+	advertiseBidi, advertiseBlocked                          bool
+	retired                                                  ranges
 	recvTotal, consumed, localData, streamWindow, connWindow uint64
 	advertiseData                                            bool
 	started, peerValidated                                   bool
@@ -116,7 +125,7 @@ type Conn struct {
 	localLen, remoteLen, originalLen                         int
 	gotRemote                                                bool
 	spaces                                                   [3]space
-	streams                                                  [maxStreams]stream
+	streams                                                  [MaxConcurrentStreams]stream
 	peerData, peerStream, peerBidi, dataSent                 uint64
 	receivedBytes, sentBytes                                 int
 	inFlight, cwnd, ssthresh                                 int
@@ -155,7 +164,7 @@ func newServer(cfg Config, initial []byte, slot int) (*Conn, error) {
 }
 
 func newConn(cfg Config, dst, src []byte, server bool, slot int) (*Conn, error) {
-	if cfg.TLS == nil || cfg.Random == nil || cfg.InitialMaxData > maxStreams*streamLimit || cfg.InitialMaxStreamData > streamLimit {
+	if cfg.TLS == nil || cfg.Random == nil || cfg.InitialMaxData > MaxConcurrentStreams*streamLimit || cfg.InitialMaxStreamData > streamLimit {
 		return nil, ErrProtocol
 	}
 	if cfg.MaxUDPPayloadSize == 0 {
@@ -171,9 +180,12 @@ func newConn(cfg Config, dst, src []byte, server bool, slot int) (*Conn, error) 
 		c.streamWindow = streamLimit
 	}
 	if c.connWindow == 0 {
-		c.connWindow = maxStreams * streamLimit
+		c.connWindow = MaxConcurrentStreams * streamLimit
 	}
 	c.localData = c.connWindow
+	if server {
+		c.localBidi = MaxConcurrentStreams
+	}
 
 	var prefix int
 	if slot != 0 {
@@ -242,7 +254,7 @@ func (c *Conn) parameters() []byte {
 	p = append(p, c.local[:c.localLen]...)
 	for _, param := range [...]struct{ id, value uint64 }{
 		{1, 30000}, {3, uint64(c.udpPayload)}, {4, c.connWindow}, {5, c.streamWindow}, {6, c.streamWindow},
-		{8, maxStreams}, {9, 0}, {10, 3}, {11, 0}, {14, 2},
+		{8, c.localBidi}, {9, 0}, {10, 3}, {11, 0}, {14, 2},
 	} {
 		var buf [8]byte
 		v := varint(buf[:0], param.value)
@@ -301,6 +313,9 @@ func (c *Conn) peerParameters(p []byte) error {
 					c.peerStream = n
 				}
 			case 8:
+				if n > maxStreamCount {
+					return ErrProtocol
+				}
 				c.peerBidi = n
 			case 10:
 				if n > 20 {
@@ -404,36 +419,103 @@ func (c *Conn) Ready() bool     { return c.ready }
 func (c *Conn) Confirmed() bool { return c.confirmed }
 func (c *Conn) Err() error      { return c.err }
 func (c *Conn) LocalID() []byte { return c.local[:c.localLen:c.localLen] }
+
+// OpenStream opens the next client-initiated bidirectional stream.
 func (c *Conn) OpenStream() (uint64, error) {
 	if c.server || !c.ready || c.close.state != Active {
 		return 0, ErrStream
 	}
+	if c.nextBidi >= c.peerBidi {
+		if c.blockedAt != c.peerBidi+1 {
+			c.blockedAt = c.peerBidi + 1
+			c.advertiseBlocked = true
+		}
+		return 0, ErrStream
+	}
+	id := c.nextBidi * 4
+	if c.initStream(id) == nil {
+		return 0, ErrStream
+	}
+	c.nextBidi++
+	return id, nil
+}
+
+func (c *Conn) initStream(id uint64) *stream {
 	for i := range c.streams {
-		if uint64(i) >= c.peerBidi {
-			break
-		}
 		s := &c.streams[i]
-		if !s.opened {
-			c.initStream(s, uint64(i)*4)
-			return s.id, nil
+		if s.opened {
+			continue
+		}
+		if s.in == nil {
+			s.in = make([]byte, streamLimit)
+			s.out = make([]byte, streamLimit)
+		}
+		s.id, s.opened, s.localLimit = id, true, c.streamWindow
+		return s
+	}
+	return nil
+}
+
+func (c *Conn) streamFor(id uint64) *stream {
+	for i := range c.streams {
+		s := &c.streams[i]
+		if s.opened && s.id == id {
+			return s
 		}
 	}
-	return 0, ErrStream
+	return nil
 }
-func (c *Conn) initStream(s *stream, id uint64) {
-	s.id = id
-	s.opened = true
-	s.localLimit = c.streamWindow
-	s.in = make([]byte, streamLimit)
-	s.out = make([]byte, streamLimit)
-}
-func (c *Conn) streamFor(id uint64) *stream {
-	if id%4 != 0 || id/4 >= maxStreams {
-		return nil
+
+func (c *Conn) StreamOpen(id uint64) bool { return c.close.state == Active && c.streamFor(id) != nil }
+
+// Streams enumerates the IDs of currently active streams. The caller can
+// read and write those streams and must serialize other connection calls.
+func (c *Conn) Streams() iter.Seq[uint64] {
+	return func(yield func(uint64) bool) {
+		if c.close.state == Active {
+			for i := range c.streams {
+				s := &c.streams[i]
+				if s.opened && !yield(s.id) {
+					return
+				}
+			}
+		}
 	}
-	return &c.streams[id/4]
 }
-func (c *Conn) StreamOpen(id uint64) bool { s := c.streamFor(id); return s != nil && s.opened }
+
+func (c *Conn) retireStream(s *stream) {
+	if !s.finRead || !s.finAcked || s.acked.contiguous() != s.write {
+		return
+	}
+	c.retired.add(s.id/4, s.id/4+1)
+	if c.server && c.localBidi < maxStreamCount {
+		c.localBidi++
+		c.advertiseBidi = true
+	}
+	// A PTO can leave duplicate sends or queued retransmissions behind.
+	// Remove their references before making the slot available again.
+	space := &c.spaces[2]
+	for i := range space.sent[:space.active] {
+		p := &space.sent[i]
+		if c.refersTo(&p.body, s) {
+			p.body = segment{kind: 1}
+		}
+	}
+	n := 0
+	for _, p := range space.retry[:space.retries] {
+		if !c.refersTo(&p, s) {
+			space.retry[n] = p
+			n++
+		}
+	}
+	space.retries = n
+	*s = stream{in: s.in, out: s.out}
+}
+
+func (c *Conn) refersTo(p *segment, s *stream) bool {
+	return (p.kind == 8 || p.kind == 0x11) && &c.streams[p.stream] == s
+}
+
 func (c *Conn) Write(id uint64, p []byte, fin bool) (int, error) {
 	s := c.streamFor(id)
 	if c.close.state != Active || s == nil || !s.opened || s.finish || len(p) > len(s.out)-int(s.write) {
@@ -458,12 +540,17 @@ func (c *Conn) Read(id uint64, p []byte) (int, bool) {
 			s.localLimit = min(streamLimit, s.read+c.streamWindow)
 			s.advertiseLimit = true
 		}
-		if c.localData < maxStreams*streamLimit && c.consumed+c.connWindow/2 >= c.localData {
-			c.localData = min(maxStreams*streamLimit, c.consumed+c.connWindow)
+		if c.localData < maxOffset && c.consumed+c.connWindow/2 >= c.localData {
+			c.localData = min(maxOffset, c.consumed+c.connWindow)
 			c.advertiseData = true
 		}
 	}
-	return n, s.finReceived && s.read == s.final
+	fin := s.finReceived && s.read == s.final
+	if fin {
+		s.finRead = true
+		c.retireStream(s)
+	}
+	return n, fin
 }
 
 func longHeader(b []byte) (int, []byte, []byte, bool) {
@@ -503,7 +590,7 @@ func (c *Conn) Pending() bool {
 		return c.close.state == Closing && c.close.pending != 0
 	}
 
-	if c.inFlight != 0 || c.handshakeDone || c.advertiseData {
+	if c.inFlight != 0 || c.handshakeDone || c.advertiseData || c.advertiseBidi || c.advertiseBlocked {
 		return true
 	}
 	for i := range c.spaces {

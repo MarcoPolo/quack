@@ -44,6 +44,15 @@ func (c *Conn) acknowledge(i int, r *reader, ecn bool) error {
 			}
 			c.inFlight -= p.size
 			c.grow(p)
+			if p.body.kind == 8 {
+				b := p.body
+				stream := &c.streams[b.stream]
+				if !stream.acked.add(b.offset, b.offset+uint64(b.length)) {
+					return ErrProtocol
+				}
+				stream.finAcked = stream.finAcked || b.fin
+				c.retireStream(stream)
+			}
 			p.size = 0
 			acked = true
 		}

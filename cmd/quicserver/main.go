@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/tls"
 	"flag"
 	"log"
@@ -9,8 +10,10 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"github.com/marco/quic/hq"
+	"github.com/marco/quic/quic"
 	"github.com/marco/quic/udp"
 )
 
@@ -43,16 +46,12 @@ func main() {
 	defer stop()
 	cfg := &tls.Config{Certificates: []tls.Certificate{cert}, NextProtos: []string{hq.ALPN}}
 	log.Printf("serving hq-interop on %s", sock.LocalAddr())
-	for ctx.Err() == nil {
-		err := udp.ServeOne(ctx, sock, cfg, root.FS(), nil)
-		if err != nil && ctx.Err() == nil {
-			if *once {
-				log.Fatal(err)
-			}
-			log.Print(err)
-		}
-		if *once {
-			return
-		}
+	if *once {
+		err = udp.ServeOne(ctx, sock, cfg, root.FS(), nil)
+	} else {
+		err = udp.Serve(ctx, sock, quic.Config{TLS: cfg, Random: rand.Reader, WallTime: time.Now()}, root.FS())
+	}
+	if err != nil && ctx.Err() == nil {
+		log.Fatal(err)
 	}
 }

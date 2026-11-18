@@ -31,6 +31,9 @@ type linuxSocket struct {
 	toLen                          uint32
 	gsoTo                          unix.Sockaddr
 	sendBatch, recvBatch, gso, gro bool
+	ipv6                           bool
+	sendVec                        [batchSize]unix.Iovec
+	sendHeaders                    [batchSize]multiHeader
 	vec                            [batchSize]unix.Iovec
 	messages                       [batchSize]multiHeader
 	from                           [batchSize]unix.RawSockaddrAny
@@ -60,34 +63,9 @@ func newSocket(conn *net.UDPConn, peer netip.AddrPort) (*linuxSocket, error) {
 	}); err != nil || !familyKnown {
 		return s, nil
 	}
-	if ipv6 {
-		var zone uint32
-		if name := peer.Addr().Zone(); name != "" {
-			nic, err := net.InterfaceByName(name)
-			if err != nil {
-				return nil, err
-			}
-			zone = uint32(nic.Index)
-		}
-		ip := peer.Addr().As16()
-		addr := (*unix.RawSockaddrInet6)(unsafe.Pointer(&s.to))
-		addr.Family = unix.AF_INET6
-		addr.Addr = ip
-		addr.Scope_id = zone
-		networkPort(&addr.Port, peer.Port())
-		s.toLen = unix.SizeofSockaddrInet6
-		s.gsoTo = &unix.SockaddrInet6{Port: int(peer.Port()), Addr: ip, ZoneId: zone}
-	} else {
-		if !peer.Addr().Is4() {
-			return s, nil
-		}
-		ip := peer.Addr().As4()
-		addr := (*unix.RawSockaddrInet4)(unsafe.Pointer(&s.to))
-		addr.Family = unix.AF_INET
-		addr.Addr = ip
-		networkPort(&addr.Port, peer.Port())
-		s.toLen = unix.SizeofSockaddrInet4
-		s.gsoTo = &unix.SockaddrInet4{Port: int(peer.Port()), Addr: ip}
+	s.ipv6 = ipv6
+	if err := s.setPeer(peer); err != nil {
+		return nil, err
 	}
 	s.raw = raw
 	raw.Control(func(fd uintptr) {
@@ -101,6 +79,43 @@ func newSocket(conn *net.UDPConn, peer netip.AddrPort) (*linuxSocket, error) {
 	}
 	return s, nil
 }
+func (s *linuxSocket) setPeer(peer netip.AddrPort) error {
+	if !peer.IsValid() || s.peer == peer && s.toLen != 0 {
+		return nil
+	}
+	s.peer = peer
+	if s.ipv6 {
+		var zone uint32
+		if name := peer.Addr().Zone(); name != "" {
+			nic, err := net.InterfaceByName(name)
+			if err != nil {
+				return err
+			}
+			zone = uint32(nic.Index)
+		}
+		ip := peer.Addr().As16()
+		addr := (*unix.RawSockaddrInet6)(unsafe.Pointer(&s.to))
+		addr.Family = unix.AF_INET6
+		addr.Addr = ip
+		addr.Scope_id = zone
+		networkPort(&addr.Port, peer.Port())
+		s.toLen = unix.SizeofSockaddrInet6
+		s.gsoTo = &unix.SockaddrInet6{Port: int(peer.Port()), Addr: ip, ZoneId: zone}
+	} else {
+		if !peer.Addr().Is4() {
+			return nil
+		}
+		ip := peer.Addr().As4()
+		addr := (*unix.RawSockaddrInet4)(unsafe.Pointer(&s.to))
+		addr.Family = unix.AF_INET
+		addr.Addr = ip
+		networkPort(&addr.Port, peer.Port())
+		s.toLen = unix.SizeofSockaddrInet4
+		s.gsoTo = &unix.SockaddrInet4{Port: int(peer.Port()), Addr: ip}
+	}
+	return nil
+}
+
 func networkPort(dst *uint16, port uint16) {
 	binary.BigEndian.PutUint16((*[2]byte)(unsafe.Pointer(dst))[:], port)
 }
@@ -179,11 +194,11 @@ func (s *linuxSocket) sendGSO(out []quic.Datagram, size int) error {
 }
 func (s *linuxSocket) sendMessages(out []quic.Datagram) (int, error) {
 	for i, d := range out {
-		s.vec[i].Base = &d.Data[0]
-		s.vec[i].SetLen(len(d.Data))
-		h := unix.Msghdr{Name: (*byte)(unsafe.Pointer(&s.to)), Namelen: s.toLen, Iov: &s.vec[i]}
+		s.sendVec[i].Base = &d.Data[0]
+		s.sendVec[i].SetLen(len(d.Data))
+		h := unix.Msghdr{Name: (*byte)(unsafe.Pointer(&s.to)), Namelen: s.toLen, Iov: &s.sendVec[i]}
 		h.SetIovlen(1)
-		s.messages[i] = multiHeader{header: h}
+		s.sendHeaders[i] = multiHeader{header: h}
 	}
 	return s.mmsg(false, len(out))
 }
@@ -274,14 +289,16 @@ func (s *linuxSocket) unpack(in *batch) int {
 func (s *linuxSocket) mmsg(read bool, count int) (int, error) {
 	wait := s.raw.Write
 	op := uintptr(unix.SYS_SENDMMSG)
+	messages := &s.sendHeaders[0]
 	if read {
 		wait = s.raw.Read
 		op = unix.SYS_RECVMMSG
+		messages = &s.messages[0]
 	}
 	var n uintptr
 	var errno syscall.Errno
 	err := wait(func(fd uintptr) bool {
-		n, _, errno = unix.Syscall6(op, fd, uintptr(unsafe.Pointer(&s.messages[0])), uintptr(count), unix.MSG_DONTWAIT, 0, 0)
+		n, _, errno = unix.Syscall6(op, fd, uintptr(unsafe.Pointer(messages)), uintptr(count), unix.MSG_DONTWAIT, 0, 0)
 		runtime.KeepAlive(s)
 		return errno != unix.EAGAIN && errno != unix.EINTR
 	})

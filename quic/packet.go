@@ -346,9 +346,12 @@ func appendAck(b []byte, s *ranges) []byte {
 }
 func (c *Conn) nextSegment(i int, probing bool, budget uint64) segment {
 	s := &c.spaces[i]
-	if s.retries > 0 {
+	for s.retries > 0 {
 		s.retries--
-		return s.retry[s.retries]
+		p := s.retry[s.retries]
+		if p.kind != 0x16 || p.offset == c.peerBidi {
+			return p
+		}
 	}
 	if s.cryptoSent < s.cryptoWrite {
 		if i != 2 {
@@ -363,6 +366,14 @@ func (c *Conn) nextSegment(i int, probing bool, budget uint64) segment {
 		if c.handshakeDone {
 			c.handshakeDone = false
 			return segment{kind: 0x1e}
+		}
+		if c.advertiseBidi {
+			c.advertiseBidi = false
+			return segment{kind: 0x12, offset: c.localBidi}
+		}
+		if c.advertiseBlocked {
+			c.advertiseBlocked = false
+			return segment{kind: 0x16, offset: c.peerBidi}
 		}
 		if c.advertiseData {
 			c.advertiseData = false
@@ -430,7 +441,7 @@ func (c *Conn) appendSegment(i int, b []byte, p segment) []byte {
 		b = varint(b, p.offset)
 		b = varint(b, uint64(p.length))
 		return append(b, s.out[p.offset:p.offset+uint64(p.length)]...)
-	case 0x10:
+	case 0x10, 0x12, 0x16:
 		return varint(append(b, p.kind), p.offset)
 	case 0x11:
 		b = varint(append(b, p.kind), c.streams[p.stream].id)

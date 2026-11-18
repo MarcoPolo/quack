@@ -56,14 +56,20 @@ func (c *Conn) frames(i int, data []byte) (bool, error) {
 			p := r.take(n)
 			s := c.streamFor(id)
 			end := offset + uint64(len(p))
-			if r.bad || s == nil || end > streamLimit {
+			if r.bad || id%4 != 0 || end > streamLimit {
 				return false, ErrProtocol
 			}
-			if !s.opened {
-				if !c.server || end > c.streamWindow {
+			if s == nil {
+				if c.retired.contains(id / 4) {
+					break
+				}
+				if !c.server || id/4 >= c.localBidi || end > c.streamWindow {
 					return false, ErrProtocol
 				}
-				c.initStream(s, id)
+				s = c.initStream(id)
+				if s == nil {
+					return false, ErrProtocol
+				}
 			}
 			delta := max(end, s.recvHigh) - s.recvHigh
 			if end > s.localLimit || delta > c.localData-c.recvTotal {
@@ -93,13 +99,27 @@ func (c *Conn) frames(i int, data []byte) (bool, error) {
 		case typ == 0x11:
 			id := r.v()
 			n := r.v()
-			if c.streamFor(id) != nil {
-				s := c.streamFor(id)
+			if s := c.streamFor(id); s != nil {
 				s.peerLimit = max(s.peerLimit, n)
 			}
 		case typ == 0x12:
-			c.peerBidi = max(c.peerBidi, r.v())
-		case typ == 0x13 || typ == 0x14 || typ == 0x16 || typ == 0x17:
+			n := r.v()
+			if n > maxStreamCount {
+				return false, ErrProtocol
+			}
+			if !c.server && n > c.peerBidi {
+				c.peerBidi = n
+				c.advertiseBlocked = false
+			}
+		case typ == 0x16:
+			n := r.v()
+			if n > c.localBidi {
+				return false, ErrProtocol
+			}
+			if n < c.localBidi {
+				c.advertiseBidi = true
+			}
+		case typ == 0x13 || typ == 0x14 || typ == 0x17:
 			r.v()
 		case typ == 0x15:
 			r.v()

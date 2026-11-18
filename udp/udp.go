@@ -7,7 +7,6 @@ import (
 	"crypto/tls"
 	"errors"
 	"io"
-	"io/fs"
 	"net"
 	"net/netip"
 	"time"
@@ -88,23 +87,13 @@ func FetchMany(ctx context.Context, sock *net.UDPConn, peer netip.AddrPort, cfg 
 	}
 	responses := make([]response, len(requests))
 	var buf [32 << 10]byte
-	requested := false
+	requested := 0
 	remaining := len(requests)
 	return run(ctx, sock, peer, c, func() (bool, error) {
 		if !c.Confirmed() {
 			return false, nil
 		}
-		if !requested {
-			for i, request := range requests {
-				id, err := hq.Request(c, request.Path)
-				if err != nil {
-					return false, err
-				}
-				responses[i].id = id
-			}
-			requested = true
-		}
-		for i := range responses {
+		for i := range responses[:requested] {
 			r := &responses[i]
 			if r.finished {
 				continue
@@ -128,53 +117,21 @@ func FetchMany(ctx context.Context, sock *net.UDPConn, peer netip.AddrPort, cfg 
 				}
 			}
 		}
+		for requested < len(requests) {
+			id, err := hq.Request(c, requests[requested].Path)
+			if errors.Is(err, quic.ErrStream) {
+				break
+			}
+			if err != nil {
+				return false, err
+			}
+			responses[requested].id = id
+			requested++
+		}
 		return remaining == 0, nil
-	}, obs, false)
+	}, obs)
 }
 
-// ServeOne serves a single peer on sock. The socket remains owned by the caller.
-func ServeOne(ctx context.Context, sock *net.UDPConn, tlsConfig *tls.Config, files fs.FS, obs Observer) error {
-	var first [receiveSize]byte
-	for {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if err := sock.SetReadDeadline(readDeadline(ctx, time.Now().Add(100*time.Millisecond))); err != nil {
-			return err
-		}
-		n, peer, err := sock.ReadFromUDPAddrPort(first[:])
-		if isTimeout(err) {
-			continue
-		}
-		if err != nil {
-			return err
-		}
-		peer = unmap(peer)
-		cfg := quic.Config{TLS: tlsConfig, Random: rand.Reader, WallTime: time.Now()}
-		if obs != nil {
-			obs.Begin(Receive)
-		}
-		c, err := quic.NewServer(cfg, first[:n])
-		if err == nil {
-			err = c.Receive(0, []quic.Datagram{{Data: first[:n]}})
-		}
-		if obs != nil {
-			obs.End(Receive)
-		}
-		if err != nil {
-			if c != nil {
-				c.Close()
-			}
-			continue
-		}
-		defer c.Close()
-		r := hq.Responder{Files: files}
-		return run(ctx, sock, peer, c, func() (bool, error) {
-			err := r.Step(c)
-			return r.Complete(c) && !c.Pending(), err
-		}, obs, true)
-	}
-}
 func unmap(p netip.AddrPort) netip.AddrPort { return netip.AddrPortFrom(p.Addr().Unmap(), p.Port()) }
 func readDeadline(ctx context.Context, t time.Time) time.Time {
 	if d, ok := ctx.Deadline(); ok && d.Before(t) {
@@ -184,7 +141,7 @@ func readDeadline(ctx context.Context, t time.Time) time.Time {
 }
 func isTimeout(err error) bool { var e net.Error; return errors.As(err, &e) && e.Timeout() }
 
-func run(ctx context.Context, sock *net.UDPConn, peer netip.AddrPort, c *quic.Conn, app func() (bool, error), obs Observer, server bool) error {
+func run(ctx context.Context, sock *net.UDPConn, peer netip.AddrPort, c *quic.Conn, app func() (bool, error), obs Observer) error {
 	start := time.Now()
 	var in, out batch
 	established := false
@@ -198,7 +155,7 @@ func run(ctx context.Context, sock *net.UDPConn, peer netip.AddrPort, c *quic.Co
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if obs != nil && !established && !server && c.Confirmed() {
+		if obs != nil && !established && c.Confirmed() {
 			obs.Established()
 			established = true
 		}
@@ -233,14 +190,17 @@ func run(ctx context.Context, sock *net.UDPConn, peer netip.AddrPort, c *quic.Co
 				break
 			}
 		}
-		if obs != nil && !established && server && c.Confirmed() {
-			obs.Established()
-			established = true
-		}
 		if c.Err() != nil {
 			return c.Err()
 		}
 		if done {
+			c.CloseWithError(now, 0, "")
+			out.reset()
+			if n := c.Send(now, out.packets[:]); n != 0 {
+				if err := wire.send(out.packets[:n]); err != nil {
+					return err
+				}
+			}
 			return nil
 		}
 		wake := time.Now().Add(100 * time.Millisecond)

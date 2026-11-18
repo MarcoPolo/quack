@@ -12,6 +12,11 @@ type plainSocket struct {
 	peer netip.AddrPort
 }
 
+func (s *plainSocket) setPeer(peer netip.AddrPort) error {
+	s.peer = peer
+	return nil
+}
+
 func (s *plainSocket) send(out []quic.Datagram) error {
 	for _, d := range out {
 		if _, err := s.conn.WriteToUDPAddrPort(d.Data, s.peer); err != nil {

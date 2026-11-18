@@ -156,6 +156,7 @@ func (p *Pair) Download(payload, dst []byte) error {
 	}
 	r := hq.Responder{Files: fstest.MapFS{"file": &fstest.MapFile{Data: payload}}}
 	n := 0
+	finished := false
 	for i := 0; i < 10000; i++ {
 		if err := p.step(); err != nil {
 			return err
@@ -165,7 +166,8 @@ func (p *Pair) Download(payload, dst []byte) error {
 		}
 		read, fin := p.Client.Read(id, dst[n:])
 		n += read
-		if fin && !p.Client.Pending() && !p.Server.Pending() {
+		finished = finished || fin
+		if finished && !p.Client.Pending() && !p.Server.Pending() {
 			if n != len(payload) || !bytes.Equal(payload, dst) {
 				return errors.New("wrong response bytes")
 			}

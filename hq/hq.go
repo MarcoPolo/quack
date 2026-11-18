@@ -27,24 +27,49 @@ func Request(c *quic.Conn, path string) (uint64, error) {
 	return id, err
 }
 
+type requestState struct {
+	id           uint64
+	data         [MaxRequest]byte
+	n            int
+	active, done bool
+}
+
 type Responder struct {
 	Files    fs.FS
-	requests [8][MaxRequest]byte
-	n        [8]int
-	done     [8]bool
+	requests [quic.MaxConcurrentStreams]requestState
+	served   bool
 }
 
 func (r *Responder) Step(c *quic.Conn) error {
-	for i := range r.done {
-		id := uint64(i) * 4
-		if r.done[i] || !c.StreamOpen(id) {
+	for i := range r.requests {
+		s := &r.requests[i]
+		if s.active && !c.StreamOpen(s.id) {
+			*s = requestState{}
+		}
+	}
+	for id := range c.Streams() {
+		var state, free *requestState
+		for i := range r.requests {
+			s := &r.requests[i]
+			if s.active && s.id == id {
+				state = s
+				break
+			}
+			if !s.active {
+				free = s
+			}
+		}
+		if state == nil {
+			state = free
+			state.id, state.active = id, true
+		}
+		if state.done {
 			continue
 		}
-		s := r.requests[i][:]
-		n, fin := c.Read(id, s[r.n[i]:])
-		r.n[i] += n
-		s = s[:r.n[i]]
-		if !fin && !bytes.HasSuffix(s, []byte("\r\n")) {
+		n, fin := c.Read(id, state.data[state.n:])
+		state.n += n
+		s := state.data[:state.n]
+		if !fin {
 			if len(s) == MaxRequest {
 				return ErrRequest
 			}
@@ -64,17 +89,19 @@ func (r *Responder) Step(c *quic.Conn) error {
 		if _, err = c.Write(id, data, true); err != nil {
 			return err
 		}
-		r.done[i] = true
+		state.done, r.served = true, true
 	}
 	return nil
 }
-func (r *Responder) Complete(c *quic.Conn) bool {
-	haveResponse := false
-	for i, done := range r.done {
-		if c.StreamOpen(uint64(i)*4) && !done {
+
+func (r *Responder) Complete() bool {
+	if !r.served {
+		return false
+	}
+	for _, s := range r.requests {
+		if s.active && !s.done {
 			return false
 		}
-		haveResponse = haveResponse || done
 	}
-	return haveResponse
+	return true
 }
