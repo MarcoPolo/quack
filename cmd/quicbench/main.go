@@ -24,6 +24,7 @@ import (
 	"testing/fstest"
 	"time"
 
+	"origin.cursor.com/marcopolo/m-quic/internal/callgrind"
 	"origin.cursor.com/marcopolo/m-quic/internal/perfcount"
 	"origin.cursor.com/marcopolo/m-quic/internal/testutil"
 	"origin.cursor.com/marcopolo/m-quic/quic"
@@ -42,7 +43,7 @@ type meter struct {
 func (m *meter) begin() {
 	switch m.mode {
 	case "callgrind":
-		callgrindRequest(callgrindBase + 4)
+		callgrind.Request(callgrindBase + 4)
 	case "perf":
 		perfSignal("begin")
 	case "time":
@@ -52,8 +53,8 @@ func (m *meter) begin() {
 func (m *meter) end() {
 	switch m.mode {
 	case "callgrind":
-		callgrindRequest(callgrindBase)
-		callgrindRequest(callgrindBase + 5)
+		callgrind.Request(callgrindBase)
+		callgrind.Request(callgrindBase + 5)
 	case "perf":
 		perfSignal("end")
 	case "time":
@@ -339,7 +340,7 @@ func main() {
 		log.Fatal("n must be positive")
 	}
 	if *mode == "auto" {
-		if _, err := exec.LookPath("valgrind"); err == nil && callgrindSupported {
+		if _, err := exec.LookPath("valgrind"); err == nil && callgrind.Supported {
 			*mode = "callgrind"
 		} else {
 			*mode = "time"
@@ -351,7 +352,7 @@ func main() {
 			log.Fatal(err)
 		}
 	case "callgrind":
-		if !callgrindSupported {
+		if !callgrind.Supported {
 			log.Fatal("Callgrind client requests require amd64")
 		}
 	case "time":
