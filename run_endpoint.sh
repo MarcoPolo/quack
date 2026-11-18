@@ -33,7 +33,6 @@ case "${ROLE:-}" in
         fi
         flags=(-insecure -out-dir /downloads -timeout 120s)
         case "$testcase" in
-            transfer) flags+=(-small-window);;
             multiconnect) flags+=(-multiconnect -timeout 285s);;
             chacha20) flags+=(-chacha20);;
             resumption|zerortt) flags+=(-session "$testcase");;
