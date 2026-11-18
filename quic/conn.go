@@ -69,8 +69,10 @@ type Config struct {
 	// MaxStreamBytes bounds each stream's send and receive buffers.
 	// Zero retains the default of 1 MiB.
 	MaxStreamBytes int
-	// Zero uses the full bounded receive capacity.
+	// Zero initial windows use the configured maximum.
 	InitialMaxData, InitialMaxStreamData uint64
+	// Zero maxima use the full bounded receive capacity.
+	MaxData, MaxStreamData uint64
 }
 
 func (cfg Config) streamCapacity() int {
@@ -85,7 +87,23 @@ func (cfg Config) validStreamLimits() bool {
 		return false
 	}
 	capacity, slots := uint64(cfg.streamCapacity()), uint64(cfg.streamSlots())
-	return capacity <= maxOffset/slots && cfg.InitialMaxData <= capacity*slots && cfg.InitialMaxStreamData <= capacity
+	if capacity > maxOffset/slots {
+		return false
+	}
+	connMax, streamMax := cfg.receiveMaxima()
+	return connMax <= capacity*slots && streamMax <= capacity &&
+		cfg.InitialMaxData <= connMax && cfg.InitialMaxStreamData <= streamMax
+}
+
+func (cfg Config) receiveMaxima() (conn, stream uint64) {
+	conn, stream = cfg.MaxData, cfg.MaxStreamData
+	if stream == 0 {
+		stream = uint64(cfg.streamCapacity())
+	}
+	if conn == 0 {
+		conn = uint64(cfg.streamSlots()) * uint64(cfg.streamCapacity())
+	}
+	return
 }
 
 type segment struct {
@@ -137,6 +155,8 @@ type space struct {
 }
 type stream struct {
 	recvHigh, localLimit                 uint64
+	window                               uint64
+	windowUpdate                         receiveWindowUpdate
 	advertiseLimit                       bool
 	id                                   uint64
 	in, out                              []byte
@@ -163,6 +183,8 @@ type Conn struct {
 	retired                                                  ranges
 	recvTotal, consumed, localData, streamWindow, connWindow uint64
 	streamCapacity                                           uint64
+	maxConnWindow, maxStreamWindow, currentConnWindow        uint64
+	connWindowUpdate                                         receiveWindowUpdate
 	advertiseData                                            bool
 	started, peerValidated                                   bool
 	lastSend, appLimitedSince                                Time
@@ -253,13 +275,15 @@ func newConn(cfg Config, dst, src []byte, server bool, slot int, original []byte
 		c.streams = make([]stream, slots)
 	}
 	c.streamCapacity = uint64(cfg.streamCapacity())
+	c.maxConnWindow, c.maxStreamWindow = cfg.receiveMaxima()
 	c.streamWindow, c.connWindow = cfg.InitialMaxStreamData, cfg.InitialMaxData
 	if c.streamWindow == 0 {
-		c.streamWindow = c.streamCapacity
+		c.streamWindow = c.maxStreamWindow
 	}
 	if c.connWindow == 0 {
-		c.connWindow = uint64(len(c.streams)) * c.streamCapacity
+		c.connWindow = c.maxConnWindow
 	}
+	c.currentConnWindow = c.connWindow
 	c.localData = c.connWindow
 	if server {
 		c.localBidi = uint64(len(c.streams))
@@ -598,7 +622,7 @@ func (c *Conn) initStream(id uint64) *stream {
 			s.in = make([]byte, c.streamCapacity)
 			s.out = make([]byte, c.streamCapacity)
 		}
-		s.id, s.opened, s.localLimit = id, true, c.streamWindow
+		s.id, s.opened, s.localLimit, s.window = id, true, c.streamWindow, c.streamWindow
 		return s
 	}
 	return nil
@@ -711,12 +735,14 @@ func (c *Conn) Read(id uint64, p []byte) (int, bool) {
 	s.read += uint64(n)
 	if n > 0 {
 		c.consumed += uint64(n)
-		if s.localLimit < maxOffset && s.read+c.streamWindow/2 >= s.localLimit {
-			s.localLimit = min(maxOffset, s.read+c.streamWindow)
+		if s.localLimit < maxOffset && s.read+s.window/2 >= s.localLimit {
+			s.window = s.windowUpdate.grow(c.now, c.srtt, s.window, c.maxStreamWindow)
+			s.localLimit = min(maxOffset, s.read+s.window)
 			s.advertiseLimit = true
 		}
-		if c.localData < maxOffset && c.consumed+c.connWindow/2 >= c.localData {
-			c.localData = min(maxOffset, c.consumed+c.connWindow)
+		if c.localData < maxOffset && c.consumed+c.currentConnWindow/2 >= c.localData {
+			c.currentConnWindow = c.connWindowUpdate.grow(c.now, c.srtt, c.currentConnWindow, c.maxConnWindow)
+			c.localData = min(maxOffset, c.consumed+c.currentConnWindow)
 			c.advertiseData = true
 		}
 	}
