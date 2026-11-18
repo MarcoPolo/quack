@@ -16,7 +16,7 @@ import (
 
 // Serve runs a multi-connection listener until ctx is canceled or the
 // socket fails. The socket remains owned by the caller.
-func Serve(ctx context.Context, sock *net.UDPConn, cfg quic.Config, files fs.FS) error {
+func Serve(ctx context.Context, sock net.PacketConn, cfg quic.Config, files fs.FS) error {
 	return ServeWithEvents(ctx, sock, cfg, files, nil)
 }
 
@@ -33,28 +33,28 @@ type ServerEvent struct {
 	PeerClose             *quic.PeerClose
 }
 
-func ServeWithEvents(ctx context.Context, sock *net.UDPConn, cfg quic.Config, files fs.FS, report func(ServerEvent)) error {
+func ServeWithEvents(ctx context.Context, sock net.PacketConn, cfg quic.Config, files fs.FS, report func(ServerEvent)) error {
 	return serve(ctx, sock, cfg, files, 64, nil, false, report)
 }
 
 // ServeOne is the single-transfer entry point for the CLI's -once mode and benchmarks.
-func ServeOne(ctx context.Context, sock *net.UDPConn, tlsConfig *tls.Config, files fs.FS, obs Observer) error {
+func ServeOne(ctx context.Context, sock net.PacketConn, tlsConfig *tls.Config, files fs.FS, obs Observer) error {
 	cfg := quic.Config{TLS: tlsConfig, Random: rand.Reader, WallTime: time.Now()}
 	return ServeOneWithConfig(ctx, sock, cfg, files, obs, nil)
 }
 
 // ServeOneWithConfig serves one connection with explicit transport settings.
-func ServeOneWithConfig(ctx context.Context, sock *net.UDPConn, cfg quic.Config, files fs.FS, obs Observer, report func(ServerEvent)) error {
+func ServeOneWithConfig(ctx context.Context, sock net.PacketConn, cfg quic.Config, files fs.FS, obs Observer, report func(ServerEvent)) error {
 	return serve(ctx, sock, cfg, files, 1, obs, true, report)
 }
 
-func serve(ctx context.Context, sock *net.UDPConn, cfg quic.Config, files fs.FS, capacity int, obs Observer, once bool, report func(ServerEvent)) error {
+func serve(ctx context.Context, sock net.PacketConn, cfg quic.Config, files fs.FS, capacity int, obs Observer, once bool, report func(ServerEvent)) error {
 	endpoint, err := quic.NewEndpoint(cfg, capacity)
 	if err != nil {
 		return err
 	}
 	defer endpoint.Close()
-	wire, err := newSocket(sock, netip.AddrPort{})
+	wire, err := newPacketSocket(sock, netip.AddrPort{})
 	if err != nil {
 		return err
 	}
@@ -105,7 +105,7 @@ func serve(ctx context.Context, sock *net.UDPConn, cfg quic.Config, files fs.FS,
 			confirmed = confirmed || c.Confirmed()
 			entry, seen := apps[c]
 			if !seen && cfg.PathUDPPayloadLimit == 0 {
-				if err := c.SetPathUDPPayloadLimit(routeUDPPayload(sock, endpoint.PeerAddress(c))); err != nil {
+				if err := c.SetPathUDPPayloadLimit(packetRouteUDPPayload(sock, endpoint.PeerAddress(c))); err != nil {
 					if once {
 						return err
 					}

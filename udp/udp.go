@@ -69,7 +69,7 @@ type Request struct {
 	Complete func() error
 }
 
-func Fetch(ctx context.Context, sock *net.UDPConn, peer netip.AddrPort, tlsConfig *tls.Config, path string, dst io.Writer, obs Observer) error {
+func Fetch(ctx context.Context, sock net.PacketConn, peer netip.AddrPort, tlsConfig *tls.Config, path string, dst io.Writer, obs Observer) error {
 	return FetchMany(ctx, sock, peer, quic.Config{TLS: tlsConfig, Random: rand.Reader, WallTime: time.Now()}, []Request{{Path: path, Destination: dst}}, obs)
 }
 
@@ -92,11 +92,11 @@ type FetchOptions struct {
 }
 
 // FetchMany opens one bidirectional stream per request on the same connection.
-func FetchMany(ctx context.Context, sock *net.UDPConn, peer netip.AddrPort, cfg quic.Config, requests []Request, obs Observer) error {
+func FetchMany(ctx context.Context, sock net.PacketConn, peer netip.AddrPort, cfg quic.Config, requests []Request, obs Observer) error {
 	return FetchManyWithOptions(ctx, sock, peer, cfg, requests, obs, FetchOptions{})
 }
 
-func FetchManyWithOptions(ctx context.Context, sock *net.UDPConn, peer netip.AddrPort, cfg quic.Config, requests []Request, obs Observer, options FetchOptions) error {
+func FetchManyWithOptions(ctx context.Context, sock net.PacketConn, peer netip.AddrPort, cfg quic.Config, requests []Request, obs Observer, options FetchOptions) error {
 	if len(requests) == 0 {
 		return hq.ErrRequest
 	}
@@ -128,7 +128,7 @@ func FetchManyWithOptions(ctx context.Context, sock *net.UDPConn, peer netip.Add
 		}()
 	}
 	if cfg.PathUDPPayloadLimit == 0 {
-		if err := c.SetPathUDPPayloadLimit(routeUDPPayload(sock, unmap(peer))); err != nil {
+		if err := c.SetPathUDPPayloadLimit(packetRouteUDPPayload(sock, unmap(peer))); err != nil {
 			return err
 		}
 	}
@@ -217,12 +217,12 @@ func isTimeout(err error) bool {
 	return err != nil && errors.As(err, &e) && e.Timeout()
 }
 
-func run(ctx context.Context, sock *net.UDPConn, peer netip.AddrPort, c *quic.Conn, app func() (bool, error), obs Observer, waitForPeerClose bool) error {
+func run(ctx context.Context, sock net.PacketConn, peer netip.AddrPort, c *quic.Conn, app func() (bool, error), obs Observer, waitForPeerClose bool) error {
 	start := time.Now()
 	var in, out batch
 	established, completed := false, false
 	peer = unmap(peer)
-	wire, err := newSocket(sock, peer)
+	wire, err := newPacketSocket(sock, peer)
 	if err != nil {
 		return err
 	}
