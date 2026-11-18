@@ -104,15 +104,15 @@ func (e *Endpoint) destination(d AddressedDatagram) (*Conn, initialRoute, bool) 
 		return nil, initialRoute{}, false
 	}
 	_, dst, _, ok := longHeaderIDs(b)
-	if !ok || binary.BigEndian.Uint32(b[1:5]) != 1 {
+	if !ok || !supportsVersion(binary.BigEndian.Uint32(b[1:5]), e.config.EnableVersion2) {
 		return nil, initialRoute{}, false
 	}
 	if c := e.route(dst, d.Addr); c != nil {
 		return c, initialRoute{}, false
 	}
 	// Initials and 0-RTT packets can still target the client's first DCID.
-	kind := b[0] & 0xf0
-	if (kind != 0xc0 && kind != 0xd0) || len(dst) < 8 {
+	kind := packetKind(b[0], binary.BigEndian.Uint32(b[1:5]))
+	if (kind != 0 && kind != 1) || len(dst) < 8 {
 		return nil, initialRoute{}, false
 	}
 	key := initialRoute{length: uint8(len(dst)), addr: d.Addr}
@@ -120,7 +120,7 @@ func (e *Endpoint) destination(d AddressedDatagram) (*Conn, initialRoute, bool) 
 	if i, ok := e.initials[key]; ok {
 		return e.slots[i].conn, key, false
 	}
-	if kind != 0xc0 || len(b) < minInitialSize {
+	if kind != 0 || len(b) < minInitialSize {
 		return nil, initialRoute{}, false
 	}
 	return nil, key, true
@@ -174,7 +174,7 @@ func (e *Endpoint) accept(now Time, d AddressedDatagram, key initialRoute) {
 			e.queueRetry(now, d, dst, src)
 			return
 		}
-		original = e.validateRetry(now, d.Addr, dst, src, token)
+		original = e.validateRetry(now, d.Addr, dst, src, token, binary.BigEndian.Uint32(d.Data[1:5]))
 		if original == nil {
 			return
 		}
@@ -197,7 +197,7 @@ func (e *Endpoint) negotiate(d AddressedDatagram) {
 	if len(b) < minInitialSize || b[0]&0x80 == 0 || e.statelessCount == len(e.stateless) {
 		return
 	}
-	if version := binary.BigEndian.Uint32(b[1:5]); version == 0 || version == 1 {
+	if version := binary.BigEndian.Uint32(b[1:5]); version == 0 || supportsVersion(version, e.config.EnableVersion2) {
 		return
 	}
 	_, dst, src, ok := longHeaderIDs(b)
@@ -213,7 +213,10 @@ func (e *Endpoint) negotiate(d AddressedDatagram) {
 	out = append(out, src...)
 	out = append(out, byte(len(dst)))
 	out = append(out, dst...)
-	out = binary.BigEndian.AppendUint32(out, 1)
+	out = binary.BigEndian.AppendUint32(out, Version1)
+	if e.config.EnableVersion2 {
+		out = binary.BigEndian.AppendUint32(out, Version2)
+	}
 	v.length, v.addr = len(out), d.Addr
 	e.statelessCount++
 }

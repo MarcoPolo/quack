@@ -95,3 +95,68 @@ func (c *Conn) rewindEarly() {
 		c.streams[i].finSent = false
 	}
 }
+
+// Version 1 tickets predate the version marker. Only v2 tickets carry it.
+var v2Ticket = []byte("quic-v2 session ticket\x00")
+
+func (c *Conn) ticketExtra() [][]byte {
+	extra := [][]byte{c.localLimits().encode()}
+	if c.Version() == Version2 {
+		extra = append(extra, bytes.Clone(v2Ticket))
+	}
+	return extra
+}
+
+type versionedSessionCache struct {
+	tls.ClientSessionCache
+	conn *Conn
+}
+
+func (s versionedSessionCache) Get(key string) (*tls.ClientSessionState, bool) {
+	if s.conn.versions.original == Version2 {
+		key = "quic-v2\x00" + key
+	}
+	return s.ClientSessionCache.Get(key)
+}
+
+func (s versionedSessionCache) Put(key string, state *tls.ClientSessionState) {
+	version := s.conn.Version()
+	if state == nil {
+		// TLS uses nil to invalidate the ticket it looked up.
+		version = s.conn.versions.original
+	}
+	if version == Version2 {
+		key = "quic-v2\x00" + key
+	}
+	s.ClientSessionCache.Put(key, state)
+}
+
+func (c *Conn) configureVersionedSessions(cfg *tls.Config) {
+	if !c.server {
+		if cfg.ClientSessionCache != nil && c.versions.enabled {
+			cfg.ClientSessionCache = versionedSessionCache{cfg.ClientSessionCache, c}
+		}
+		return
+	}
+	unwrap := cfg.UnwrapSession
+	if unwrap == nil {
+		unwrap = cfg.DecryptTicket
+	}
+	cfg.UnwrapSession = func(identity []byte, state tls.ConnectionState) (*tls.SessionState, error) {
+		ticket, err := unwrap(identity, state)
+		if err != nil || ticket == nil {
+			return ticket, err
+		}
+		version := Version1
+		for _, extra := range ticket.Extra {
+			if bytes.Equal(extra, v2Ticket) {
+				version = Version2
+				break
+			}
+		}
+		if version != c.versions.original {
+			return nil, nil
+		}
+		return ticket, nil
+	}
+}

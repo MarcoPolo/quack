@@ -38,7 +38,11 @@ var ErrStream = errors.New("quic: unavailable stream")
 type Datagram struct{ Data []byte }
 
 type Config struct {
-	TLS *tls.Config
+	// EnableVersion2 advertises v2 and lets servers prefer it over v1.
+	EnableVersion2 bool
+	// StartVersion2 starts a client directly in v2 (requires EnableVersion2).
+	StartVersion2 bool
+	TLS           *tls.Config
 	// RequireRetry makes an Endpoint validate new paths with a Retry token.
 	RequireRetry bool
 	// EnableSessions enables TLS tickets. Configure a client session cache and
@@ -117,6 +121,7 @@ type stream struct {
 	finAcked, finRead                    bool
 }
 type Conn struct {
+	versions                                                 versionState
 	close                                                    closeState
 	keyUpdatePing                                            bool
 	sessions, allowEarly, earlyRejected                      bool
@@ -164,7 +169,16 @@ type Conn struct {
 	udpPayload, peerPayload                                  int
 }
 
-func NewClient(cfg Config) (*Conn, error) { return newConn(cfg, nil, nil, false, 0, nil) }
+func NewClient(cfg Config) (*Conn, error) {
+	version := Version1
+	if cfg.StartVersion2 {
+		if !cfg.EnableVersion2 {
+			return nil, ErrProtocol
+		}
+		version = Version2
+	}
+	return newConn(cfg, nil, nil, false, 0, nil, version)
+}
 
 // NewServer reads the connection IDs from the first Initial. The caller
 // still needs to pass that datagram to Receive.
@@ -173,17 +187,21 @@ func NewServer(cfg Config, initial []byte) (*Conn, error) {
 }
 
 func newServer(cfg Config, initial []byte, slot int, original []byte) (*Conn, error) {
-	if len(initial) < minInitialSize || initial[0]&0xf0 != 0xc0 {
+	if len(initial) < minInitialSize {
+		return nil, ErrProtocol
+	}
+	version := binary.BigEndian.Uint32(initial[1:5])
+	if !supportsVersion(version, cfg.EnableVersion2) || initial[0]&0xc0 != 0xc0 || packetKind(initial[0], version) != 0 {
 		return nil, ErrProtocol
 	}
 	_, dst, src, ok := longHeader(initial)
 	if !ok || len(dst) < 8 {
 		return nil, ErrProtocol
 	}
-	return newConn(cfg, dst, src, true, slot, original)
+	return newConn(cfg, dst, src, true, slot, original, version)
 }
 
-func newConn(cfg Config, dst, src []byte, server bool, slot int, original []byte) (*Conn, error) {
+func newConn(cfg Config, dst, src []byte, server bool, slot int, original []byte, version uint32) (*Conn, error) {
 	if cfg.TLS == nil || cfg.Random == nil || cfg.StreamSlots < 0 || cfg.StreamSlots > maxStreamSlots || cfg.InitialMaxData > uint64(cfg.streamSlots()*streamLimit) || cfg.InitialMaxStreamData > streamLimit {
 		return nil, ErrProtocol
 	}
@@ -195,6 +213,7 @@ func newConn(cfg Config, dst, src []byte, server bool, slot int, original []byte
 	}
 	c := &Conn{udpPayload: cfg.MaxUDPPayloadSize, peerPayload: MaxDatagramSize,
 		scratch: make([]byte, cfg.MaxUDPPayloadSize), server: server, localLen: 8, cwnd: initialCwnd(cfg.MaxUDPPayloadSize), ssthresh: 1 << 30, recoveryStart: -1, cubicEpoch: -1, ackExponent: 3, maxAckDelay: 25e6, idlePeriod: 30e9, idleAt: 30e9, appLimitedSince: -1}
+	c.versions = versionState{original: version, current: version, enabled: cfg.EnableVersion2}
 	c.sessions, c.allowEarly = cfg.EnableSessions, cfg.EnableSessions && cfg.AllowEarlyData
 	if slots := cfg.streamSlots(); slots <= len(c.inlineStreams) {
 		c.streams = c.inlineStreams[:slots]
@@ -240,14 +259,7 @@ func newConn(cfg Config, dst, src []byte, server bool, slot int, original []byte
 	}
 	c.remoteLen = copy(c.remote[:], src)
 	c.gotRemote = server
-	clientKey, serverKey := initialSecrets(dst)
-	if server {
-		clientKey, serverKey = serverKey, clientKey
-	}
-	if err := c.spaces[0].tx.init(tls.TLS_AES_128_GCM_SHA256, clientKey); err != nil {
-		return nil, err
-	}
-	if err := c.spaces[0].rx.init(tls.TLS_AES_128_GCM_SHA256, serverKey); err != nil {
+	if err := c.setInitialKeys(version); err != nil {
 		return nil, err
 	}
 	t := cfg.TLS.Clone()
@@ -257,6 +269,11 @@ func newConn(cfg Config, dst, src []byte, server bool, slot int, original []byte
 		t.Time = func() time.Time { return wall.Add(time.Duration(c.now)) }
 	}
 	t.MinVersion = tls.VersionTLS13
+	if c.sessions {
+		c.configureVersionedSessions(t)
+	} else if cfg.EnableVersion2 {
+		t.ClientSessionCache = nil
+	}
 	t.SessionTicketsDisabled = t.SessionTicketsDisabled || !c.sessions
 	tc := &tls.QUICConfig{TLSConfig: t, EnableSessionEvents: c.sessions}
 	if server {
@@ -264,7 +281,9 @@ func newConn(cfg Config, dst, src []byte, server bool, slot int, original []byte
 	} else {
 		c.tls = tls.QUICClient(tc)
 	}
-	c.tls.SetTransportParameters(c.parameters())
+	if !server || !cfg.EnableVersion2 {
+		c.tls.SetTransportParameters(c.parameters())
+	}
 	if err := c.tls.Start(context.Background()); err != nil {
 		c.tls.Close()
 		return nil, err
@@ -298,7 +317,8 @@ func (c *Conn) parameters() []byte {
 		p = varint(p, uint64(len(v)))
 		p = append(p, v...)
 	}
-	return append(p, 12, 0)
+	p = append(p, 12, 0)
+	return c.appendVersionInformation(p)
 }
 func (c *Conn) peerParameters(p []byte) error {
 	r := reader{b: p}
@@ -314,6 +334,12 @@ func (c *Conn) peerParameters(p []byte) error {
 			seen |= bit
 		}
 		switch id {
+		case versionInformation:
+			if c.versions.enabled {
+				if err := c.peerVersionInformation(data); err != nil {
+					return err
+				}
+			}
 		case 0:
 			if c.server || !bytes.Equal(data, c.original[:c.originalLen]) {
 				return ErrProtocol
@@ -370,6 +396,9 @@ func (c *Conn) peerParameters(p []byte) error {
 			}
 		}
 	}
+	if c.versions.current == Version2 && seen&(1<<versionInformation) == 0 {
+		return errVersionNegotiation
+	}
 	if r.bad || seen&(1<<15) == 0 || (!c.server && (seen&1 == 0 || (seen&(1<<16) != 0) != (c.retryLen != 0))) {
 		return ErrProtocol
 	}
@@ -399,7 +428,7 @@ func (c *Conn) tlsEvents() error {
 		case tls.QUICSetReadSecret, tls.QUICSetWriteSecret:
 			if e.Level == tls.QUICEncryptionLevelEarly {
 				if c.allowEarly {
-					if err := c.early.init(e.Suite, e.Data); err != nil {
+					if err := c.early.initVersion(e.Suite, e.Data, c.versions.original); err != nil {
 						return err
 					}
 				}
@@ -413,7 +442,7 @@ func (c *Conn) tlsEvents() error {
 			if e.Kind == tls.QUICSetWriteSecret {
 				key = &c.spaces[i].tx
 			}
-			if err := key.init(e.Suite, e.Data); err != nil {
+			if err := key.initVersion(e.Suite, e.Data, c.versions.current); err != nil {
 				return err
 			}
 			if i == 2 {
@@ -464,7 +493,7 @@ func (c *Conn) tlsEvents() error {
 				c.discard(1)
 				c.earlyUntil = c.now + 3*c.ptoPeriod(2)
 				if c.sessions {
-					opts := tls.QUICSessionTicketOptions{EarlyData: c.allowEarly, Extra: [][]byte{c.localLimits().encode()}}
+					opts := tls.QUICSessionTicketOptions{EarlyData: c.allowEarly, Extra: c.ticketExtra()}
 					if err := c.tls.SendSessionTicket(opts); err != nil {
 						return err
 					}
@@ -475,7 +504,10 @@ func (c *Conn) tlsEvents() error {
 		case tls.QUICErrorEvent:
 			return e.Err
 		case tls.QUICTransportParametersRequired:
-			return ErrProtocol
+			if !c.server || !c.versions.enabled {
+				return ErrProtocol
+			}
+			c.tls.SetTransportParameters(c.parameters())
 		}
 	}
 }
@@ -637,7 +669,7 @@ func (c *Conn) Read(id uint64, p []byte) (int, bool) {
 }
 
 func longHeader(b []byte) (int, []byte, []byte, bool) {
-	if len(b) < 7 || binary.BigEndian.Uint32(b[1:5]) != 1 {
+	if len(b) < 7 || !supportsVersion(binary.BigEndian.Uint32(b[1:5]), true) {
 		return 0, nil, nil, false
 	}
 	return longHeaderIDs(b)

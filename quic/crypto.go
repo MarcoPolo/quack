@@ -15,12 +15,13 @@ import (
 )
 
 type packetKey struct {
-	secret [48]byte
-	suite  uint16
-	aead   cipher.AEAD
-	hp     cipher.Block
-	chacha [32]byte
-	iv     [12]byte
+	version uint32
+	secret  [48]byte
+	suite   uint16
+	aead    cipher.AEAD
+	hp      cipher.Block
+	chacha  [32]byte
+	iv      [12]byte
 	// Interface calls require addressable scratch. Keeping it with the key
 	// also keeps it off the per-packet allocation path.
 	nonce [12]byte
@@ -40,7 +41,11 @@ func expand(h func() hash.Hash, secret []byte, label string, n int) []byte {
 	return out
 }
 func (k *packetKey) init(suite uint16, secret []byte) error {
-	k.suite = suite
+	return k.initVersion(suite, secret, Version1)
+}
+
+func (k *packetKey) initVersion(suite uint16, secret []byte, version uint32) error {
+	k.suite, k.version = suite, version
 	copy(k.secret[:], secret)
 	h := sha256.New
 	n := 16
@@ -51,9 +56,10 @@ func (k *packetKey) init(suite uint16, secret []byte) error {
 	if suite == tls.TLS_CHACHA20_POLY1305_SHA256 {
 		n = 32
 	}
-	key := expand(h, secret, "quic key", n)
-	hp := expand(h, secret, "quic hp", n)
-	copy(k.iv[:], expand(h, secret, "quic iv", 12))
+	prefix := keyLabelPrefix(version)
+	key := expand(h, secret, prefix+" key", n)
+	hp := expand(h, secret, prefix+" hp", n)
+	copy(k.iv[:], expand(h, secret, prefix+" iv", 12))
 	if suite == tls.TLS_CHACHA20_POLY1305_SHA256 {
 		copy(k.chacha[:], hp)
 		var err error
@@ -90,8 +96,11 @@ func (k *packetKey) packetNonce(pn uint64) []byte {
 	binary.BigEndian.PutUint64(k.nonce[4:], binary.BigEndian.Uint64(k.iv[4:])^pn)
 	return k.nonce[:]
 }
-func initialSecrets(cid []byte) (client, server []byte) {
+func initialSecretsVersion(cid []byte, version uint32) (client, server []byte) {
 	salt := []byte{0x38, 0x76, 0x2c, 0xf7, 0xf5, 0x59, 0x34, 0xb3, 0x4d, 0x17, 0x9a, 0xe6, 0xa4, 0xc8, 0x0c, 0xad, 0xcc, 0xbb, 0x7f, 0x0a}
+	if version == Version2 {
+		salt = []byte{0x0d, 0xed, 0xe3, 0xde, 0xf7, 0x00, 0xa6, 0xdb, 0x81, 0x93, 0x81, 0xbe, 0x6e, 0x26, 0x9d, 0xcb, 0xf9, 0xbd, 0x2e, 0xd9}
+	}
 	secret, err := hkdf.Extract(sha256.New, cid, salt)
 	if err != nil {
 		panic(err)
@@ -117,7 +126,7 @@ func (k *packetKey) next(dst *packetKey) error {
 		h = sha512.New384
 		n = 48
 	}
-	if err := dst.init(k.suite, expand(h, k.secret[:n], "quic ku", n)); err != nil {
+	if err := dst.initVersion(k.suite, expand(h, k.secret[:n], keyLabelPrefix(k.version)+" ku", n), k.version); err != nil {
 		return err
 	}
 	// Header protection remains constant across 1-RTT key phases.

@@ -9,7 +9,7 @@ func (c *Conn) Receive(now Time, batch []Datagram) error {
 	}
 	c.setTime(now)
 	for _, d := range batch {
-		if c.udpPayload != 0 && len(d.Data) > c.udpPayload || c.server && len(d.Data) < minInitialSize && len(d.Data) > 0 && d.Data[0]&0xb0 == 0x80 {
+		if c.udpPayload != 0 && len(d.Data) > c.udpPayload || c.server && len(d.Data) < minInitialSize && len(d.Data) >= 5 && d.Data[0]&0x80 != 0 && packetKind(d.Data[0], binary.BigEndian.Uint32(d.Data[1:5])) == 0 {
 			continue
 		}
 		c.receivedBytes += len(d.Data)
@@ -17,7 +17,11 @@ func (c *Conn) Receive(now Time, batch []Datagram) error {
 			n, err := c.receivePacket(b)
 			if err != nil {
 				c.err = err
-				c.startClose(0xa, false, "")
+				code := uint64(0xa)
+				if err == errVersionNegotiation {
+					code = 0x11
+				}
+				c.startClose(code, false, "")
 				return err
 			}
 			if c.close.state >= Draining {
@@ -35,6 +39,7 @@ func (c *Conn) receivePacket(b []byte) (int, error) {
 	i, off, end := 2, 1+c.localLen, len(b)
 	var src []byte
 	early := false
+	version := c.versions.current
 	if b[0]&0x80 != 0 {
 		var dst []byte
 		var ok bool
@@ -42,15 +47,19 @@ func (c *Conn) receivePacket(b []byte) (int, error) {
 		if !ok {
 			return 0, nil
 		}
-		switch b[0] & 0x30 {
+		version = binary.BigEndian.Uint32(b[1:5])
+		switch packetKind(b[0], version) {
 		case 0:
 			i = 0
-		case 0x10:
+		case 1:
 			early = true
-		case 0x20:
+		case 2:
 			i = 1
-		case 0x30:
-			return 0, c.receiveRetry(b, dst, src, off)
+		case 3:
+			if version == c.versions.original && version == c.versions.current {
+				return 0, c.receiveRetry(b, dst, src, off)
+			}
+			return 0, nil
 		default:
 			return 0, nil
 		}
@@ -72,8 +81,17 @@ func (c *Conn) receivePacket(b []byte) (int, error) {
 	}
 	s := &c.spaces[i]
 	key := &s.rx
+	if i == 0 && version != c.versions.current {
+		var err error
+		key, err = c.alternateInitialKey(version)
+		if err != nil || key == nil {
+			return end, err
+		}
+	} else if !early && version != c.versions.current {
+		return end, nil
+	}
 	if early {
-		if !c.server {
+		if !c.server || version != c.versions.original {
 			return end, nil
 		}
 		key = &c.early
@@ -153,6 +171,13 @@ func (c *Conn) receivePacket(b []byte) (int, error) {
 	if i != 2 && c.gotRemote && !equalCID(src, c.remote[:c.remoteLen]) {
 		return end, nil
 	}
+	if !c.server && i == 0 && version != c.versions.current {
+		if err := c.setInitialKeys(version); err != nil {
+			return end, err
+		}
+		c.versions.current = version
+		c.versions.alternateRX = packetKey{}
+	}
 	if !c.gotRemote && i == 0 {
 		c.remoteLen = copy(c.remote[:], src)
 		c.gotRemote = true
@@ -161,6 +186,7 @@ func (c *Conn) receivePacket(b []byte) (int, error) {
 		c.validated = true
 		c.peerValidated = true
 		c.discard(0)
+		c.versions.alternateRX = packetKey{}
 	}
 	c.resetIdle()
 	c.sentSinceReceive = false
@@ -239,13 +265,15 @@ func (c *Conn) sendPacket(i int, b []byte) int {
 		return 0
 	}
 	if i != 2 || early {
-		first := byte(0xc3)
+		kind, version := byte(0), c.versions.current
 		if i == 1 {
-			first = 0xe3
+			kind = 2
 		} else if early {
-			first = 0xd3
+			kind, version = 1, c.versions.original
 		}
-		b = append(b, first, 0, 0, 0, 1, byte(c.remoteLen))
+		b = append(b, longFirst(kind, 3, version))
+		b = binary.BigEndian.AppendUint32(b, version)
+		b = append(b, byte(c.remoteLen))
 		b = append(b, c.remote[:c.remoteLen]...)
 		b = append(b, byte(c.localLen))
 		b = append(b, c.local[:c.localLen]...)
@@ -340,6 +368,7 @@ func (c *Conn) sendPacket(i int, b []byte) int {
 	}
 	if !c.server && i == 1 {
 		c.discard(0)
+		c.versions.alternateRX = packetKey{}
 	}
 	if early {
 		c.session.EarlyData = true

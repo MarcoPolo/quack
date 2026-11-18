@@ -81,8 +81,8 @@ func TestRetryAuthenticatesCIDAndAddress(t *testing.T) {
 	_, dst, src, _ := longHeader(retry)
 	otherPeer := netip.MustParseAddrPort("127.0.0.1:23457")
 	token := p.client.retryToken[:p.client.retryTokenLen]
-	if p.endpoint.validateRetry(p.now, otherPeer, src, dst, token) != nil ||
-		p.endpoint.validateRetry(p.now+retryLifetime+1, p.peer, src, dst, token) != nil {
+	if p.endpoint.validateRetry(p.now, otherPeer, src, dst, token, Version1) != nil ||
+		p.endpoint.validateRetry(p.now+retryLifetime+1, p.peer, src, dst, token, Version1) != nil {
 		t.Fatal("Retry token accepted for the wrong path or after expiry")
 	}
 	finishFeatureHandshake(p)

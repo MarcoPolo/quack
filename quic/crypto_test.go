@@ -26,15 +26,33 @@ func expectHex(t *testing.T, name string, got []byte, want string) {
 
 // RFC 9001, Appendices A.1 and A.2.
 func TestInitialVector(t *testing.T) {
-	client, server := initialSecrets(hexBytes(t, "8394c8f03e515708"))
-	expectHex(t, "client secret", client, "c00cf151ca5be075ed0ebfb5c80323c42d6b7db67881289af4008f1f6c357aea")
-	expectHex(t, "server secret", server, "3c199828fd139efd216c155ad844cc81fb82fa8d7446fa7d78be803acdda951b")
+	checkClientInitialVector(t, Version1,
+		"c00cf151ca5be075ed0ebfb5c80323c42d6b7db67881289af4008f1f6c357aea",
+		"3c199828fd139efd216c155ad844cc81fb82fa8d7446fa7d78be803acdda951b",
+		"fa044b2f42a3fd3b46fb255c", "c300000001088394c8f03e5157080000449e00000002",
+		"437b9aec36", "73fa0210cb4a5a17dc10b9dc98e5cc359ba1c20fe7c0e93a9e1dcb473c37e097")
+}
+
+// RFC 9369, Appendices A.1 and A.2.
+func TestV2ClientInitialVector(t *testing.T) {
+	checkClientInitialVector(t, Version2,
+		"14ec9d6eb9fd7af83bf5a668bc17a7e283766aade7ecd0891f70f9ff7f4bf47b",
+		"0263db1782731bf4588e7e4d93b7463907cb8cd8200b5da55a8bd488eafc37c1",
+		"91f73e2351d8fa91660e909f", "d36b3343cf088394c8f03e5157080000449e00000002",
+		"94a0c95e80", "b0b766fe7e762577072d3365cc4f9635809210cba301a67f8457f5e6fdac5c68")
+}
+
+func checkClientInitialVector(t *testing.T, version uint32, clientSecret, serverSecret, iv, headerHex, maskHex, digestHex string) {
+	t.Helper()
+	client, server := initialSecretsVersion(hexBytes(t, "8394c8f03e515708"), version)
+	expectHex(t, "client secret", client, clientSecret)
+	expectHex(t, "server secret", server, serverSecret)
 	var k packetKey
-	if err := k.init(tls.TLS_AES_128_GCM_SHA256, client); err != nil {
+	if err := k.initVersion(tls.TLS_AES_128_GCM_SHA256, client, version); err != nil {
 		t.Fatal(err)
 	}
-	expectHex(t, "client IV", k.iv[:], "fa044b2f42a3fd3b46fb255c")
-	header := hexBytes(t, "c300000001088394c8f03e5157080000449e00000002")
+	expectHex(t, "client IV", k.iv[:], iv)
+	header := hexBytes(t, headerHex)
 	payload := make([]byte, 1162)
 	copy(payload, hexBytes(t, `
 		060040f1010000ed0303ebf8fa56f129 39b9584a3896472ec40bb863cfd3e868
@@ -49,13 +67,13 @@ func TestInitialVector(t *testing.T) {
 	packet := k.aead.Seal(bytes.Clone(header), k.packetNonce(2), payload, header)
 	sample := packet[len(header) : len(header)+16]
 	mask := k.headerMask(sample)
-	expectHex(t, "header mask", mask[:5], "437b9aec36")
+	expectHex(t, "header mask", mask[:5], maskHex)
 	packet[0] ^= mask[0] & 0xf
 	for i := range 4 {
 		packet[len(header)-4+i] ^= mask[1+i]
 	}
 	digest := sha256.Sum256(packet)
-	expectHex(t, "protected Initial SHA-256", digest[:], "73fa0210cb4a5a17dc10b9dc98e5cc359ba1c20fe7c0e93a9e1dcb473c37e097")
+	expectHex(t, "protected Initial SHA-256", digest[:], digestHex)
 	mask = k.headerMask(sample)
 	packet[0] ^= mask[0] & 0xf
 	for i := range 4 {
@@ -69,15 +87,27 @@ func TestInitialVector(t *testing.T) {
 
 // RFC 9001, Appendix A.5.
 func TestChaChaVector(t *testing.T) {
+	checkChaChaVector(t, Version1, "1223504755036d556342ee9361d253421a826c9ecdf3c7148684b36b714881f9",
+		"aefefe7d03", "4cfe4189655e5cd55c41f69080575d7999c25a5bfb")
+}
+
+// RFC 9369, Appendix A.5.
+func TestV2ChaChaVector(t *testing.T) {
+	checkChaChaVector(t, Version2, "c69374c49e3d2a9466fa689e49d476db5d0dfbc87d32ceeaa6343fd0ae4c7d88",
+		"97580e32bf", "5558b1c60ae7b6b932bc27d786f4bc2bb20f2162ba")
+}
+
+func checkChaChaVector(t *testing.T, version uint32, updated, maskHex, packetHex string) {
+	t.Helper()
 	var k, next packetKey
 	secret := hexBytes(t, "9ac312a7f877468ebe69422748ad00a15443f18203a07d6060f688f30f21632b")
-	if err := k.init(tls.TLS_CHACHA20_POLY1305_SHA256, secret); err != nil {
+	if err := k.initVersion(tls.TLS_CHACHA20_POLY1305_SHA256, secret, version); err != nil {
 		t.Fatal(err)
 	}
 	if err := k.next(&next); err != nil {
 		t.Fatal(err)
 	}
-	expectHex(t, "updated secret", next.secret[:32], "1223504755036d556342ee9361d253421a826c9ecdf3c7148684b36b714881f9")
+	expectHex(t, "updated secret", next.secret[:32], updated)
 	pn := decodePN(654360560, 49140, 24)
 	if pn != 654360564 {
 		t.Fatalf("decoded packet number %d", pn)
@@ -85,12 +115,12 @@ func TestChaChaVector(t *testing.T) {
 	header := hexBytes(t, "4200bff4")
 	packet := k.aead.Seal(bytes.Clone(header), k.packetNonce(pn), []byte{1}, header)
 	mask := k.headerMask(packet[5:])
-	expectHex(t, "header mask", mask[:5], "aefefe7d03")
+	expectHex(t, "header mask", mask[:5], maskHex)
 	packet[0] ^= mask[0] & 0x1f
 	for i := range 3 {
 		packet[1+i] ^= mask[1+i]
 	}
-	expectHex(t, "protected packet", packet, "4cfe4189655e5cd55c41f69080575d7999c25a5bfb")
+	expectHex(t, "protected packet", packet, packetHex)
 }
 func TestVarintVectors(t *testing.T) {
 	for _, v := range []struct {
