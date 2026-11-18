@@ -5,28 +5,28 @@ The harness reports the median and minimum for each role and phase. Download tot
 
 ## Bounded stream windows
 
-Measured on November 18, 2026 at `517d28c72ff2b84ea8a3cc77edb8880e91f0a2ba`. The transport and HQ endpoints used their default 1 MiB stream rings. The 10 MiB workload kept the existing 1,452-byte UDP payload cap. The targeted Docker interoperability runner was active on the host during measurement.
+Measured on November 18, 2026 at `290c403fb6c34e2263698fc6ad25561a4b4d8d2c`. The transport and HQ endpoints used their default 1 MiB stream rings. The 10 MiB workload kept the existing 1,452-byte UDP payload cap. The targeted Docker interoperability runner was active on the host during measurement.
 
 ### `go run ./cmd/quicbench -counter=auto -n 15`
 
 ```text
 counter=callgrind iterations=15 unit=instructions download_bytes=1048576
 path	scenario	side	median	min	median_instructions_per_byte
-memory	handshake	client	3203902	3199122	-
-memory	handshake	server	2698876	2692643	-
-memory	download	client	4427934	4426961	4.223
-memory	download	server	4400471	4347247	4.197
-memory	download	total	8830878	8774369	8.422
-loopback	handshake	client	3388426	3332924	-
-loopback	handshake	server	3018666	2939207	-
-loopback	download	client	5413490	5291291	5.163
-loopback	download	server	5488198	5361415	5.234
-loopback	download	total	10888923	10728049	10.384
-loopback-jumbo	handshake	client	3420706	3339738	-
-loopback-jumbo	handshake	server	3003313	2912298	-
-loopback-jumbo	download	client	3836668	3674986	3.659
-loopback-jumbo	download	server	3860143	3652280	3.681
-loopback-jumbo	download	total	7840127	7423432	7.477
+memory	handshake	client	3201308	3196216	-
+memory	handshake	server	2699301	2692847	-
+memory	download	client	4482551	4427206	4.275
+memory	download	server	4349760	4347908	4.148
+memory	download	total	8850015	8777089	8.440
+loopback	handshake	client	3393307	3347264	-
+loopback	handshake	server	3001875	2933651	-
+loopback	download	client	5400613	5344664	5.150
+loopback	download	server	5548317	5389367	5.291
+loopback	download	total	10924749	10738005	10.419
+loopback-jumbo	handshake	client	3403489	3337495	-
+loopback-jumbo	handshake	server	3025259	2932042	-
+loopback-jumbo	download	client	3828153	3750175	3.651
+loopback-jumbo	download	server	4154396	3670948	3.962
+loopback-jumbo	download	total	8010248	7499101	7.639
 memory_ip_mtu=1500 memory_udp_ceiling=1452
 path	side	max_handshake_datagram	max_download_datagram	final_plpmtu
 memory	client	1200	1452	1452
@@ -40,8 +40,8 @@ loopback-jumbo	server	1200	9000	9000
 ### `bench/transfer10m.sh`
 
 ```text
-date: 2026-11-18T09:12:13-08:00
-commit: 517d28c72ff2b84ea8a3cc77edb8880e91f0a2ba
+date: 2026-11-18T09:19:00-08:00
+commit: 290c403fb6c34e2263698fc6ad25561a4b4d8d2c
 Go: go version go1.27.3 linux/amd64
 quic-go: github.com/quic-go/quic-go v0.65.0
 kernel: Linux 6.12.113+
@@ -57,115 +57,115 @@ net.core.rmem_max=212992
 net.core.wmem_default=212992
 net.core.wmem_max=212992
 payload_bytes=10485760 replicas=15 warmups=2 fixture_fs=tmpfs sha256=aecf3c2ab8aca74852bca07b54136cecb3fdafdc35540068ed952c0b89538e0d
-m-quic->m-quic native start: 09:12:13 up  2:43,  0 users,  load average: 3.95, 3.46, 3.31
-m-quic->m-quic native end: 09:12:13 up  2:43,  0 users,  load average: 3.95, 3.46, 3.31
+m-quic->m-quic native start: 09:19:00 up  2:50,  0 users,  load average: 4.27, 3.53, 3.33
+m-quic->m-quic native end: 09:19:00 up  2:50,  0 users,  load average: 4.09, 3.51, 3.33
 m-quic->m-quic SHA-256 verified
-quic-go->quic-go native start: 09:12:14 up  2:43,  0 users,  load average: 3.95, 3.46, 3.31
-quic-go->quic-go native end: 09:12:14 up  2:43,  0 users,  load average: 3.95, 3.46, 3.31
+quic-go->quic-go native start: 09:19:00 up  2:50,  0 users,  load average: 4.09, 3.51, 3.33
+quic-go->quic-go native end: 09:19:01 up  2:50,  0 users,  load average: 4.09, 3.51, 3.33
 quic-go->quic-go SHA-256 verified
-m-quic->quic-go native start: 09:12:14 up  2:43,  0 users,  load average: 3.95, 3.46, 3.31
-m-quic->quic-go native end: 09:12:16 up  2:43,  0 users,  load average: 3.87, 3.45, 3.31
+m-quic->quic-go native start: 09:19:01 up  2:50,  0 users,  load average: 4.09, 3.51, 3.33
+m-quic->quic-go native end: 09:19:03 up  2:50,  0 users,  load average: 4.09, 3.51, 3.33
 m-quic->quic-go SHA-256 verified
-quic-go->m-quic native start: 09:12:16 up  2:43,  0 users,  load average: 3.87, 3.45, 3.31
-quic-go->m-quic native end: 09:12:18 up  2:43,  0 users,  load average: 3.87, 3.45, 3.31
+quic-go->m-quic native start: 09:19:03 up  2:50,  0 users,  load average: 4.09, 3.51, 3.33
+quic-go->m-quic native end: 09:19:05 up  2:50,  0 users,  load average: 4.09, 3.51, 3.33
 quic-go->m-quic SHA-256 verified
 Callgrind workers: GOMAXPROCS=1 GODEBUG appends asyncpreemptoff=1
-m-quic->m-quic Callgrind client start: 09:12:18 up  2:43,  0 users,  load average: 3.87, 3.45, 3.31
-m-quic->m-quic Callgrind client end: 09:12:19 up  2:43,  0 users,  load average: 3.87, 3.45, 3.31
-m-quic->m-quic Callgrind server start: 09:12:19 up  2:43,  0 users,  load average: 3.87, 3.45, 3.31
-m-quic->m-quic Callgrind server end: 09:12:21 up  2:43,  0 users,  load average: 3.88, 3.46, 3.32
-quic-go->quic-go Callgrind client start: 09:12:21 up  2:43,  0 users,  load average: 3.88, 3.46, 3.32
-quic-go->quic-go Callgrind client end: 09:12:22 up  2:43,  0 users,  load average: 3.88, 3.46, 3.32
-quic-go->quic-go Callgrind server start: 09:12:22 up  2:43,  0 users,  load average: 3.88, 3.46, 3.32
-quic-go->quic-go Callgrind server end: 09:12:24 up  2:43,  0 users,  load average: 3.88, 3.46, 3.32
-m-quic->quic-go Callgrind client start: 09:12:24 up  2:43,  0 users,  load average: 3.88, 3.46, 3.32
-m-quic->quic-go Callgrind client end: 09:12:25 up  2:43,  0 users,  load average: 3.81, 3.46, 3.31
-m-quic->quic-go Callgrind server start: 09:12:25 up  2:43,  0 users,  load average: 3.81, 3.46, 3.31
-m-quic->quic-go Callgrind server end: 09:12:27 up  2:43,  0 users,  load average: 3.81, 3.46, 3.31
-quic-go->m-quic Callgrind client start: 09:12:27 up  2:43,  0 users,  load average: 3.81, 3.46, 3.31
-quic-go->m-quic Callgrind client end: 09:12:29 up  2:43,  0 users,  load average: 3.81, 3.46, 3.31
-quic-go->m-quic Callgrind server start: 09:12:29 up  2:43,  0 users,  load average: 3.81, 3.46, 3.31
-quic-go->m-quic Callgrind server end: 09:12:30 up  2:43,  0 users,  load average: 3.83, 3.47, 3.32
+m-quic->m-quic Callgrind client start: 09:19:05 up  2:50,  0 users,  load average: 4.09, 3.51, 3.33
+m-quic->m-quic Callgrind client end: 09:19:06 up  2:50,  0 users,  load average: 4.08, 3.52, 3.33
+m-quic->m-quic Callgrind server start: 09:19:06 up  2:50,  0 users,  load average: 4.08, 3.52, 3.33
+m-quic->m-quic Callgrind server end: 09:19:08 up  2:50,  0 users,  load average: 4.08, 3.52, 3.33
+quic-go->quic-go Callgrind client start: 09:19:08 up  2:50,  0 users,  load average: 4.08, 3.52, 3.33
+quic-go->quic-go Callgrind client end: 09:19:10 up  2:50,  0 users,  load average: 4.08, 3.52, 3.33
+quic-go->quic-go Callgrind server start: 09:19:10 up  2:50,  0 users,  load average: 4.08, 3.52, 3.33
+quic-go->quic-go Callgrind server end: 09:19:12 up  2:50,  0 users,  load average: 4.39, 3.59, 3.35
+m-quic->quic-go Callgrind client start: 09:19:12 up  2:50,  0 users,  load average: 4.39, 3.59, 3.35
+m-quic->quic-go Callgrind client end: 09:19:13 up  2:50,  0 users,  load average: 4.39, 3.59, 3.35
+m-quic->quic-go Callgrind server start: 09:19:13 up  2:50,  0 users,  load average: 4.39, 3.59, 3.35
+m-quic->quic-go Callgrind server end: 09:19:15 up  2:50,  0 users,  load average: 4.39, 3.59, 3.35
+quic-go->m-quic Callgrind client start: 09:19:15 up  2:50,  0 users,  load average: 4.39, 3.59, 3.35
+quic-go->m-quic Callgrind client end: 09:19:17 up  2:50,  0 users,  load average: 4.52, 3.63, 3.37
+quic-go->m-quic Callgrind server start: 09:19:17 up  2:50,  0 users,  load average: 4.52, 3.63, 3.37
+quic-go->m-quic Callgrind server end: 09:19:18 up  2:50,  0 users,  load average: 4.52, 3.63, 3.37
 
 Native timings and wall goodput (TSV)
 pair	wall_ms_median	wall_ms_min	wall_ms_max	transfer_ms_median	transfer_ms_min	transfer_ms_max	MiB/s_median	MiB/s_min	MiB/s_max	Mbit/s_median	Mbit/s_min	Mbit/s_max
-m-quic->m-quic	14.185	12.138	18.950	12.263	10.468	16.712	704.985	527.693	823.863	5913.843	4426.613	6911.061
-quic-go->quic-go	20.422	15.526	31.761	18.802	14.125	30.391	489.659	314.855	644.098	4107.561	2641.197	5403.087
-m-quic->quic-go	17.078	15.844	19.951	15.295	14.321	18.115	585.547	501.238	631.139	4911.926	4204.689	5294.381
-quic-go->m-quic	19.215	15.572	25.456	17.687	14.067	23.698	520.419	392.828	642.168	4365.591	3295.283	5386.892
+m-quic->m-quic	15.229	12.844	26.152	13.366	11.390	24.453	656.653	382.380	778.567	5508.408	3207.640	6531.090
+quic-go->quic-go	21.260	17.524	46.230	19.563	16.014	44.721	470.362	216.308	570.652	3945.681	1814.519	4786.976
+m-quic->quic-go	19.102	16.298	28.023	16.912	14.666	25.390	523.507	356.844	613.586	4391.496	2993.423	5147.131
+quic-go->m-quic	18.272	16.208	31.884	16.747	14.671	30.261	547.296	313.640	616.966	4591.048	2631.004	5175.486
 
 Native timings and wall goodput (human)
 pair              wall_ms_median  wall_ms_min  wall_ms_max  transfer_ms_median  transfer_ms_min  transfer_ms_max  MiB/s_median  MiB/s_min  MiB/s_max  Mbit/s_median  Mbit/s_min  Mbit/s_max
-m-quic->m-quic    14.185          12.138       18.950       12.263              10.468           16.712           704.985       527.693    823.863    5913.843       4426.613    6911.061
-quic-go->quic-go  20.422          15.526       31.761       18.802              14.125           30.391           489.659       314.855    644.098    4107.561       2641.197    5403.087
-m-quic->quic-go   17.078          15.844       19.951       15.295              14.321           18.115           585.547       501.238    631.139    4911.926       4204.689    5294.381
-quic-go->m-quic   19.215          15.572       25.456       17.687              14.067           23.698           520.419       392.828    642.168    4365.591       3295.283    5386.892
+m-quic->m-quic    15.229          12.844       26.152       13.366              11.390           24.453           656.653       382.380    778.567    5508.408       3207.640    6531.090
+quic-go->quic-go  21.260          17.524       46.230       19.563              16.014           44.721           470.362       216.308    570.652    3945.681       1814.519    4786.976
+m-quic->quic-go   19.102          16.298       28.023       16.912              14.666           25.390           523.507       356.844    613.586    4391.496       2993.423    5147.131
+quic-go->m-quic   18.272          16.208       31.884       16.747              14.671           30.261           547.296       313.640    616.966    4591.048       2631.004    5175.486
 
 Native resource medians (TSV)
 pair	side	cpu_ms	mallocs	allocated_bytes
-m-quic->m-quic	client	13.982	2567.0	5530544.0
-m-quic->m-quic	server	17.070	2339.0	5560384.0
-quic-go->quic-go	client	30.669	27775.0	2597704.0
-quic-go->quic-go	server	30.624	13810.0	2047728.0
-m-quic->quic-go	client	14.455	2663.0	5539808.0
-m-quic->quic-go	server	28.248	12982.0	1528472.0
-quic-go->m-quic	client	31.384	26331.0	2166784.0
-quic-go->m-quic	server	20.769	2469.0	5569296.0
+m-quic->m-quic	client	15.070	2322.0	5521192.0
+m-quic->m-quic	server	18.522	2405.0	5562800.0
+quic-go->quic-go	client	32.055	27265.0	2111560.0
+quic-go->quic-go	server	30.612	13783.0	1959096.0
+m-quic->quic-go	client	16.188	2726.0	5542192.0
+m-quic->quic-go	server	31.451	12980.0	1466328.0
+quic-go->m-quic	client	31.514	25721.0	1584144.0
+quic-go->m-quic	server	21.081	2381.0	5568344.0
 
 Native resource medians (human)
 pair              side    cpu_ms  mallocs  allocated_bytes
-m-quic->m-quic    client  13.982  2567.0   5530544.0
-m-quic->m-quic    server  17.070  2339.0   5560384.0
-quic-go->quic-go  client  30.669  27775.0  2597704.0
-quic-go->quic-go  server  30.624  13810.0  2047728.0
-m-quic->quic-go   client  14.455  2663.0   5539808.0
-m-quic->quic-go   server  28.248  12982.0  1528472.0
-quic-go->m-quic   client  31.384  26331.0  2166784.0
-quic-go->m-quic   server  20.769  2469.0   5569296.0
+m-quic->m-quic    client  15.070  2322.0   5521192.0
+m-quic->m-quic    server  18.522  2405.0   5562800.0
+quic-go->quic-go  client  32.055  27265.0  2111560.0
+quic-go->quic-go  server  30.612  13783.0  1959096.0
+m-quic->quic-go   client  16.188  2726.0   5542192.0
+m-quic->quic-go   server  31.451  12980.0  1466328.0
+quic-go->m-quic   client  31.514  25721.0  1584144.0
+quic-go->m-quic   server  21.081  2381.0   5568344.0
 
 UDP diagnostic (TSV)
 pair	side	mode_payload_B	max_payload_B	quic_go_gso_datagrams
 m-quic->m-quic	client	40	1452	-
 m-quic->m-quic	server	1441	1452	-
-quic-go->quic-go	client	34	1441	256
-quic-go->quic-go	server	1435	1435	8106
+quic-go->quic-go	client	34	1441	264
+quic-go->quic-go	server	1441	1441	7833
 m-quic->quic-go	client	32	1452	-
-m-quic->quic-go	server	1441	1441	7840
-quic-go->m-quic	client	38	1441	259
+m-quic->quic-go	server	1441	1441	7992
+quic-go->m-quic	client	38	1441	236
 quic-go->m-quic	server	1441	1452	-
 
 UDP diagnostic (human)
 pair              side    mode_payload_B  max_payload_B  quic_go_gso_datagrams
 m-quic->m-quic    client  40              1452           -
 m-quic->m-quic    server  1441            1452           -
-quic-go->quic-go  client  34              1441           256
-quic-go->quic-go  server  1435            1435           8106
+quic-go->quic-go  client  34              1441           264
+quic-go->quic-go  server  1441            1441           7833
 m-quic->quic-go   client  32              1452           -
-m-quic->quic-go   server  1441            1441           7840
-quic-go->m-quic   client  38              1441           259
+m-quic->quic-go   server  1441            1441           7992
+quic-go->m-quic   client  38              1441           236
 quic-go->m-quic   server  1441            1452           -
 
 Callgrind (TSV)
 pair	side	whole_Ir	whole_Ir/B	window_Ir	window_Ir/B
-m-quic->m-quic	client	73222275	6.983	46347414	4.420
-m-quic->m-quic	server	78797536	7.515	53099956	5.064
-quic-go->quic-go	client	111991428	10.680	86182708	8.219
-quic-go->quic-go	server	112204173	10.701	87408033	8.336
-m-quic->quic-go	client	74671259	7.121	47709779	4.550
-m-quic->quic-go	server	111791873	10.661	86943053	8.292
-quic-go->m-quic	client	109353434	10.429	83615929	7.974
-quic-go->m-quic	server	82147791	7.834	56444505	5.383
+m-quic->m-quic	client	73408215	7.001	46497673	4.434
+m-quic->m-quic	server	83435627	7.957	57634847	5.496
+quic-go->quic-go	client	114430682	10.913	88724051	8.461
+quic-go->quic-go	server	112296942	10.709	87491844	8.344
+m-quic->quic-go	client	74781471	7.132	47945443	4.572
+m-quic->quic-go	server	112758176	10.753	87816508	8.375
+quic-go->m-quic	client	109246245	10.419	83507645	7.964
+quic-go->m-quic	server	82131050	7.833	56465563	5.385
 
 Callgrind (human)
 pair              side    whole_Ir   whole_Ir/B  window_Ir  window_Ir/B
-m-quic->m-quic    client  73222275   6.983       46347414   4.420
-m-quic->m-quic    server  78797536   7.515       53099956   5.064
-quic-go->quic-go  client  111991428  10.680      86182708   8.219
-quic-go->quic-go  server  112204173  10.701      87408033   8.336
-m-quic->quic-go   client  74671259   7.121       47709779   4.550
-m-quic->quic-go   server  111791873  10.661      86943053   8.292
-quic-go->m-quic   client  109353434  10.429      83615929   7.974
-quic-go->m-quic   server  82147791   7.834       56444505   5.383
+m-quic->m-quic    client  73408215   7.001       46497673   4.434
+m-quic->m-quic    server  83435627   7.957       57634847   5.496
+quic-go->quic-go  client  114430682  10.913      88724051   8.461
+quic-go->quic-go  server  112296942  10.709      87491844   8.344
+m-quic->quic-go   client  74781471   7.132       47945443   4.572
+m-quic->quic-go   server  112758176  10.753      87816508   8.375
+quic-go->m-quic   client  109246245  10.419      83507645   7.964
+quic-go->m-quic   server  82131050   7.833       56465563   5.385
 ```
 
 ## Measurement boundaries
