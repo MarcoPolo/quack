@@ -1,0 +1,107 @@
+package quic
+
+import (
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/hkdf"
+	"crypto/sha256"
+	"crypto/sha512"
+	"crypto/tls"
+	"encoding/binary"
+	"hash"
+
+	"golang.org/x/crypto/chacha20"
+	"golang.org/x/crypto/chacha20poly1305"
+)
+
+type packetKey struct {
+	aead   cipher.AEAD
+	hp     cipher.Block
+	chacha [32]byte
+	iv     [12]byte
+	// Interface calls require addressable scratch. Keeping it with the key
+	// also keeps it off the per-packet allocation path.
+	nonce [12]byte
+	mask  [16]byte
+}
+
+func expand(h func() hash.Hash, secret []byte, label string, n int) []byte {
+	info := binary.BigEndian.AppendUint16(nil, uint16(n))
+	info = append(info, byte(len(label)+6))
+	info = append(info, "tls13 "...)
+	info = append(info, label...)
+	info = append(info, 0)
+	out, err := hkdf.Expand(h, secret, string(info), n)
+	if err != nil {
+		panic(err)
+	}
+	return out
+}
+func (k *packetKey) init(suite uint16, secret []byte) error {
+	h := sha256.New
+	n := 16
+	if suite == tls.TLS_AES_256_GCM_SHA384 {
+		h = sha512.New384
+		n = 32
+	}
+	if suite == tls.TLS_CHACHA20_POLY1305_SHA256 {
+		n = 32
+	}
+	key := expand(h, secret, "quic key", n)
+	hp := expand(h, secret, "quic hp", n)
+	copy(k.iv[:], expand(h, secret, "quic iv", 12))
+	if suite == tls.TLS_CHACHA20_POLY1305_SHA256 {
+		copy(k.chacha[:], hp)
+		var err error
+		k.aead, err = chacha20poly1305.New(key)
+		return err
+	}
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return err
+	}
+	k.aead, err = cipher.NewGCM(block)
+	if err != nil {
+		return err
+	}
+	k.hp, err = aes.NewCipher(hp)
+	return err
+}
+func (k *packetKey) headerMask(sample []byte) []byte {
+	if k.hp != nil {
+		k.hp.Encrypt(k.mask[:], sample)
+		return k.mask[:]
+	}
+	c, err := chacha20.NewUnauthenticatedCipher(k.chacha[:], sample[4:16])
+	if err != nil {
+		panic(err)
+	}
+	c.SetCounter(binary.LittleEndian.Uint32(sample))
+	clear(k.mask[:])
+	c.XORKeyStream(k.mask[:], k.mask[:])
+	return k.mask[:]
+}
+func (k *packetKey) packetNonce(pn uint64) []byte {
+	k.nonce = k.iv
+	binary.BigEndian.PutUint64(k.nonce[4:], binary.BigEndian.Uint64(k.iv[4:])^pn)
+	return k.nonce[:]
+}
+func initialSecrets(cid []byte) (client, server []byte) {
+	salt := []byte{0x38, 0x76, 0x2c, 0xf7, 0xf5, 0x59, 0x34, 0xb3, 0x4d, 0x17, 0x9a, 0xe6, 0xa4, 0xc8, 0x0c, 0xad, 0xcc, 0xbb, 0x7f, 0x0a}
+	secret, err := hkdf.Extract(sha256.New, cid, salt)
+	if err != nil {
+		panic(err)
+	}
+	return expand(sha256.New, secret, "client in", 32), expand(sha256.New, secret, "server in", 32)
+}
+func decodePN(expected, truncated uint64, bits uint) uint64 {
+	window := uint64(1) << bits
+	pn := (expected & ^(window - 1)) | truncated
+	if pn+window/2 <= expected && pn+window < 1<<62 {
+		return pn + window
+	}
+	if pn > expected+window/2 && pn >= window {
+		return pn - window
+	}
+	return pn
+}
