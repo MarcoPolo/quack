@@ -525,15 +525,28 @@ func (c *Conn) nextSegment(i int, probing bool, budget uint64) segment {
 		}
 	}
 	if probing {
-		var oldest *sentPacket
+		var oldest, next *sentPacket
 		for j := range s.sent[:s.active] {
 			p := &s.sent[j]
-			if p.size != 0 && p.body.kind != pmtuPing && (oldest == nil || p.pn < oldest.pn) {
+			if p.size == 0 || p.body.kind == pmtuPing {
+				continue
+			}
+			if oldest == nil {
 				oldest = p
 			}
+			if p.pn >= s.probeCursor {
+				next = p
+				break
+			}
 		}
-		if oldest != nil {
-			return fitSegment(c.trimStreamSegment(oldest.body), budget)
+		if next == nil {
+			next = oldest
+		}
+		if next != nil {
+			// Probe other outstanding offsets even when no ACK arrives to
+			// trigger loss detection for the rest of a fragmented flight.
+			s.probeCursor = next.pn + 1
+			return fitSegment(c.trimStreamSegment(next.body), budget)
 		}
 		return segment{kind: 1}
 	}

@@ -307,3 +307,16 @@ func TestPathValidationRetriesAndExpires(t *testing.T) {
 		t.Fatal("path validation timeout did not restore the previous path")
 	}
 }
+
+func TestPTOProbesOutstandingCryptoFragments(t *testing.T) {
+	c := &Conn{}
+	s := &c.spaces[0]
+	s.sent[0] = sentPacket{pn: 1, size: 1200, body: segment{kind: 6, length: 1125}}
+	s.sent[1] = sentPacket{pn: 2, size: 1200, body: segment{kind: 6, offset: 1125, length: 53}}
+	s.active = 2
+	for _, want := range []uint64{0, 1125, 0, 1125} {
+		if got := c.nextSegment(0, true, 1160); got.kind != 6 || got.offset != want {
+			t.Fatalf("PTO selected %+v, want CRYPTO at offset %d", got, want)
+		}
+	}
+}

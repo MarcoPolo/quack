@@ -129,6 +129,7 @@ type space struct {
 	sent                                                [512]sentPacket
 	retry                                               [512]segment
 	retries                                             int
+	probeCursor                                         uint64
 	cryptoIn, cryptoOut                                 [cryptoLimit]byte
 	cryptoRanges                                        ranges
 	cryptoRead, cryptoWrite, cryptoSent                 uint64
