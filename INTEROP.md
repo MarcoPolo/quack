@@ -113,3 +113,21 @@ quinn -> ours	pass	pass	pass	pass	pass	pass	pass	pass	peer unsupported	ours unsu
 ours -> quic-go	pass	pass	pass	pass	pass	pass	pass	pass	pass	ours unsupported	pass	pass
 quic-go -> ours	pass	pass	pass	pass	pass	pass	pass	pass	pass	ours unsupported	pass	pass
 ```
+
+## 2026-11-18 official runner trace triage
+
+Baseline `932b6ba`. Evidence lives under `/workspace/quic-logs/qir/evidence` in the directories named below. Packet numbers and CRYPTO offsets come from the saved pcaps decoded with the exported TLS secrets, supplemented by the quic-go client logs and qlogs.
+
+| Failure or diagnostic | Classification | Evidence | Fix commit |
+| --- | --- | --- | --- |
+| `srv-mquinn-v2` | PEER | The 286-byte ClientHello in the v1 Initial contains TLS extension `0x0039` (QUIC transport parameters) with no parameter `0x11` (Version Information). The server correctly used v1 and the client downloaded the file. The local Quinn build lacks v2 support in both roles. Existing self-pair tests exercise compatible v1-to-v2 negotiation and the quic-go fixture exercises direct v2 in both directions. | — |
+| `srv-mm-zerortt` | OURS | Of 6,949 bytes of client 1-RTT protected payload, 5,236 came from the four padded path MTU probes across the two connections. Server ACK ranges show early packet numbers 25–27 missing between the capture points. The client recovered their three 257-byte requests at 1-RTT. The simulator reproduces three early losses and reduces counted 1-RTT payload from 6,547 to 4,181 bytes, below the 5,000-byte runner limit. | `8ebd408` |
+| `srv-mqgo-zerortt` and the self-pair decryption warning | RUNNER-FLAKE (trace diagnostic) | Neither side's key log contains `CLIENT_EARLY_TRAFFIC_SECRET`. The quic-go case passed the file and payload checks with 10,467 early bytes and 662 1-RTT bytes. The server ACKed packet numbers 2–16, which the client trace and log identify as 0-RTT. The warning came from the missing capture secret. | — |
+| `srv-mqgo-amp` | RUNNER-FLAKE | Server-side frame 31 is the last captured frame and ends at CRYPTO offset 4,500. The client-side capture decodes the subsequent contiguous Handshake CRYPTO frames through offset 9,942. The client log independently confirms those offsets and the runner verified the downloaded file. | — |
+| `srv-mqgo-handshake` | RUNNER-FLAKE | Both pcaps lack QUIC datagrams. The server-side trace contains nine frames of neighbor discovery and ARP traffic. The client log and qlog record the QUIC handshake and the 1,024-byte response, and both endpoints exited successfully. | — |
+
+The official runner was left untouched. Local verification uses the socket matrix and the in-memory regression test.
+
+`go build ./...`, `go vet ./...`, `go test ./...`, `go test -race ./...`, and `go test -count=1 -run Alloc -v ./...` passed. `bash interop/run-local.sh` returned 73 passes, four peer-unsupported cells, and seven project-unsupported cells. The run logs are in `/tmp/quic-interop.Fz8dv0Y5`.
+
+Fresh `go run ./cmd/quicbench -counter=auto -n 15` runs used Callgrind. Median total download instructions per byte were 10.013 → 9.909 for loopback, 8.432 → 8.413 for memory, and 7.276 → 7.231 for jumbo loopback. The baseline was `932b6ba` and the after revision was `8ebd408`.
