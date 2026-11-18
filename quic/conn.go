@@ -396,7 +396,7 @@ func (c *Conn) peerParameters(p []byte) error {
 			}
 		}
 	}
-	if c.versions.current == Version2 && seen&(1<<versionInformation) == 0 {
+	if (c.versions.current == Version2 || c.versions.current != c.versions.original) && seen&(1<<versionInformation) == 0 {
 		return errVersionNegotiation
 	}
 	if r.bad || seen&(1<<15) == 0 || (!c.server && (seen&1 == 0 || (seen&(1<<16) != 0) != (c.retryLen != 0))) {

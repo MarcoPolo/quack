@@ -73,10 +73,17 @@ func TestVersionInformationValidation(t *testing.T) {
 			t.Errorf("accepted invalid client parameter %q: %v", data, err)
 		}
 	}
-	c := Conn{versions: versionState{original: Version1, current: Version2, enabled: true}}
-	if err := c.peerParameters(nil); err != errVersionNegotiation {
-		t.Fatalf("accepted missing v2 version information: %v", err)
+	for _, versions := range []versionState{
+		{original: Version1, current: Version2, enabled: true},
+		{original: Version2, current: Version1, enabled: true},
+		{original: Version2, current: Version2, enabled: true},
+	} {
+		c := Conn{versions: versions}
+		if err := c.peerParameters(nil); err != errVersionNegotiation {
+			t.Fatalf("accepted missing version information for %#x -> %#x: %v", versions.original, versions.current, err)
+		}
 	}
+	c := Conn{versions: versionState{original: Version1, current: Version2, enabled: true}}
 	if err := c.peerVersionInformation(binary.BigEndian.AppendUint32(nil, Version1)); err != errVersionNegotiation {
 		t.Fatalf("accepted a v1 parameter during v2 handshake: %v", err)
 	}
