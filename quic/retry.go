@@ -75,7 +75,7 @@ func retryMAC(key []byte, addr netip.AddrPort, dst, src, token []byte) []byte {
 }
 
 func (e *Endpoint) queueRetry(now Time, d AddressedDatagram, dst, src []byte) {
-	if e.versionCount == len(e.versions) {
+	if e.statelessCount == len(e.stateless) {
 		return
 	}
 	var random [1 + endpointCIDLen]byte
@@ -92,9 +92,9 @@ func (e *Endpoint) queueRetry(now Time, d AddressedDatagram, dst, src []byte) {
 	p = append(p, token...)
 	p = append(p, retryMAC(e.retryKey[:], d.Addr, retryID, src, token)...)
 	p = append(p, retryTag(dst, p)...)
-	v := &e.versions[e.versionCount]
+	v := &e.stateless[e.statelessCount]
 	v.length, v.addr = copy(v.data[:], p), d.Addr
-	e.versionCount++
+	e.statelessCount++
 }
 
 func (e *Endpoint) validateRetry(now Time, addr netip.AddrPort, dst, src, token []byte) []byte {

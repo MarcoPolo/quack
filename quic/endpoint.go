@@ -29,18 +29,18 @@ type endpointConn struct {
 // Endpoint owns the routing state for one server listener. Its caller
 // serializes all calls to Endpoint and to its connections.
 type Endpoint struct {
-	config   Config
-	slots    []endpointConn
-	free     []int
-	initials map[initialRoute]int
-	cursor   int
-	retryKey [32]byte
-	versions [endpointBatch]struct {
+	config    Config
+	slots     []endpointConn
+	free      []int
+	initials  map[initialRoute]int
+	cursor    int
+	retryKey  [32]byte
+	stateless [endpointBatch]struct {
 		data   [128]byte
 		length int
 		addr   netip.AddrPort
 	}
-	versionCount int
+	statelessCount int
 }
 
 // NewEndpoint makes a bounded listener. maxConnections includes closing
@@ -194,7 +194,7 @@ func (e *Endpoint) accept(now Time, d AddressedDatagram, key initialRoute) {
 
 func (e *Endpoint) negotiate(d AddressedDatagram) {
 	b := d.Data
-	if len(b) < minInitialSize || b[0]&0x80 == 0 || e.versionCount == len(e.versions) {
+	if len(b) < minInitialSize || b[0]&0x80 == 0 || e.statelessCount == len(e.stateless) {
 		return
 	}
 	if version := binary.BigEndian.Uint32(b[1:5]); version == 0 || version == 1 {
@@ -204,7 +204,7 @@ func (e *Endpoint) negotiate(d AddressedDatagram) {
 	if !ok || !d.Addr.IsValid() {
 		return
 	}
-	v := &e.versions[e.versionCount]
+	v := &e.stateless[e.statelessCount]
 	if _, err := io.ReadFull(e.config.Random, v.data[:1]); err != nil {
 		return
 	}
@@ -215,15 +215,15 @@ func (e *Endpoint) negotiate(d AddressedDatagram) {
 	out = append(out, dst...)
 	out = binary.BigEndian.AppendUint32(out, 1)
 	v.length, v.addr = len(out), d.Addr
-	e.versionCount++
+	e.statelessCount++
 }
 
 // Send fills caller-owned buffers and associates each packet with its peer.
 // Supply the configured maximum payload capacity for every entry.
 func (e *Endpoint) Send(now Time, out []AddressedDatagram) int {
 	n := 0
-	for n < min(e.versionCount, len(out)) {
-		v := &e.versions[n]
+	for n < min(e.statelessCount, len(out)) {
+		v := &e.stateless[n]
 		if cap(out[n].Data) < v.length {
 			break
 		}
@@ -232,8 +232,8 @@ func (e *Endpoint) Send(now Time, out []AddressedDatagram) int {
 		n++
 	}
 	if n != 0 {
-		copy(e.versions[:], e.versions[n:e.versionCount])
-		e.versionCount -= n
+		copy(e.stateless[:], e.stateless[n:e.statelessCount])
+		e.statelessCount -= n
 	}
 	var batch [endpointBatch]Datagram
 	for visited := 0; visited < len(e.slots) && n < len(out); visited++ {
@@ -287,5 +287,5 @@ func (e *Endpoint) Close() {
 		}
 	}
 	clear(e.initials)
-	e.versionCount = 0
+	e.statelessCount = 0
 }

@@ -16,6 +16,7 @@ func TestSteadyStateAllocs(t *testing.T) {
 					peerBidi: 1, cwnd: 10 * DatagramSize, ssthresh: 1 << 30, recoveryStart: -1, cubicEpoch: -1,
 					idlePeriod: 30e9, idleAt: 30e9, streamWindow: streamLimit, connWindow: streamLimit, localData: streamLimit,
 				}
+				c.streams = c.inlineStreams[:]
 				c.spaces[0].discarded = true
 				c.spaces[1].discarded = true
 				secret := make([]byte, 48)

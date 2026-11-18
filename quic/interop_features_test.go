@@ -221,3 +221,14 @@ func TestServerCloseRateLimitAndDrain(t *testing.T) {
 		t.Fatal("close deadlines retained the wire state")
 	}
 }
+
+func TestClosingFindsPeerCloseAfterAck(t *testing.T) {
+	p := newCorePair(t, true, DatagramSize, DatagramSize)
+	p.client.CloseWithError(p.now, 0, "")
+	deadline := p.client.NextTimeout()
+	// ACK for packet zero, followed by an application close with code zero.
+	p.client.findPeerClose(2, []byte{2, 0, 0, 0, 0, 0x1d, 0, 0})
+	if p.client.State() != Draining || p.client.Pending() || p.client.NextTimeout() != deadline {
+		t.Fatal("simultaneous close did not drain through the original closing deadline")
+	}
+}
