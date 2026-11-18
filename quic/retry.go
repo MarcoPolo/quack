@@ -41,7 +41,7 @@ func (c *Conn) receiveRetry(b, dst, src []byte, off int) error {
 	if err := s.rx.init(tls.TLS_AES_128_GCM_SHA256, server); err != nil {
 		return err
 	}
-	c.retryLen = copy(c.retryID, src)
+	c.retryLen = copy(c.retryID[:], src)
 	c.remoteLen = copy(c.remote[:], src)
 	c.retryTokenLen = copy(c.retryToken[:], body[off:])
 	for _, p := range s.sent[:s.active] {

@@ -1,0 +1,223 @@
+package quic
+
+import (
+	"bytes"
+	"crypto/tls"
+	"errors"
+	"math/rand"
+	"net/netip"
+	"testing"
+
+	"github.com/marco/quic/internal/testutil"
+)
+
+func newFeaturePair(t *testing.T, client, server Config) *corePair {
+	t.Helper()
+	p := &corePair{t: t, peer: netip.MustParseAddrPort("127.0.0.1:23456")}
+	var err error
+	p.endpoint, err = NewEndpoint(server, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(p.endpoint.Close)
+	p.client, err = NewClient(client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { p.client.Close() })
+	return p
+}
+
+func featureConfigs(t *testing.T) (Config, Config) {
+	t.Helper()
+	client, server, err := testutil.TLS()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return Config{TLS: client, Random: rand.New(rand.NewSource(11))},
+		Config{TLS: server, Random: rand.New(rand.NewSource(12))}
+}
+
+func finishFeatureHandshake(p *corePair) {
+	p.t.Helper()
+	for range 100 {
+		p.exchange()
+		for p.server = range p.endpoint.Connections() {
+		}
+		if p.server != nil && p.client.Confirmed() && p.server.Confirmed() &&
+			!p.client.Pending() && !p.server.Pending() {
+			return
+		}
+	}
+	p.t.Fatal("handshake did not settle")
+}
+
+func TestRetryAuthenticatesCIDAndAddress(t *testing.T) {
+	client, server := featureConfigs(t)
+	server.RequireRetry = true
+	p := newFeaturePair(t, client, server)
+	p.sendClient()
+	for range p.endpoint.Connections() {
+		t.Fatal("allocated a connection before validating the address")
+	}
+	p.prepare()
+	if n := p.endpoint.Send(p.now, p.addressed[:]); n == 0 {
+		t.Fatalf("sent %d datagrams, want a Retry", n)
+	}
+	pn := p.client.spaces[0].next
+	retry := p.addressed[0].Data
+	tag := retry[len(retry)-1]
+	retry[len(retry)-1] ^= 1
+	if err := p.client.Receive(p.now, []Datagram{{retry}}); err != nil || p.client.retryLen != 0 {
+		t.Fatalf("invalid Retry was acted upon: %v", err)
+	}
+	retry[len(retry)-1] = tag
+	if err := p.client.Receive(p.now, []Datagram{{retry}}); err != nil || p.client.retryLen == 0 {
+		t.Fatalf("valid Retry was ignored: %v", err)
+	}
+	if p.client.spaces[0].next != pn {
+		t.Fatal("Retry reset the Initial packet number")
+	}
+	_, dst, src, _ := longHeader(retry)
+	otherPeer := netip.MustParseAddrPort("127.0.0.1:23457")
+	token := p.client.retryToken[:p.client.retryTokenLen]
+	if p.endpoint.validateRetry(p.now, otherPeer, src, dst, token) != nil ||
+		p.endpoint.validateRetry(p.now+retryLifetime+1, p.peer, src, dst, token) != nil {
+		t.Fatal("Retry token accepted for the wrong path or after expiry")
+	}
+	finishFeatureHandshake(p)
+	if !p.server.validated || !bytes.Equal(p.server.initialDestination(), p.client.initialDestination()) {
+		t.Fatal("Retry did not validate the path and preserve its CID")
+	}
+}
+
+func TestEarlyDataAcceptanceAndReplay(t *testing.T) {
+	for _, reject := range []bool{false, true} {
+		name := "accept"
+		if reject {
+			name = "reject reduced credit"
+		}
+		t.Run(name, func(t *testing.T) {
+			client, server := featureConfigs(t)
+			client.EnableSessions, client.AllowEarlyData = true, true
+			server.EnableSessions, server.AllowEarlyData = true, true
+			client.TLS.ClientSessionCache = tls.NewLRUClientSessionCache(1)
+			server.TLS.SetSessionTicketKeys([][32]byte{{0xfe}})
+			first := newFeaturePair(t, client, server)
+			finishFeatureHandshake(first)
+			if _, ok := client.TLS.ClientSessionCache.Get("localhost"); !ok {
+				t.Fatal("TLS ticket was not stored")
+			}
+
+			if reject {
+				server.InitialMaxStreamData = 1000
+			}
+			p := newFeaturePair(t, client, server)
+			if !p.client.EarlyReady() || p.client.Ready() {
+				t.Fatal("resumed client could not queue a request before 1-RTT")
+			}
+			id, err := p.client.OpenStream()
+			if err != nil {
+				t.Fatal(err)
+			}
+			request := []byte("GET /early\r\n")
+			if _, err := p.client.Write(id, request, true); err != nil {
+				t.Fatal(err)
+			}
+			p.sendClient()
+			for p.server = range p.endpoint.Connections() {
+			}
+			if p.server == nil || p.server.Ready() || p.server.SessionInfo().EarlyData == reject {
+				t.Fatal("unexpected server early packet acceptance")
+			}
+			finishFeatureHandshake(p)
+			var out [32]byte
+			n, fin := p.server.Read(id, out[:])
+			if !fin || !bytes.Equal(request, out[:n]) {
+				t.Fatalf("server got %q, FIN=%t", out[:n], fin)
+			}
+			for _, c := range []*Conn{p.client, p.server} {
+				got := c.SessionInfo()
+				if !got.Resumed || got.EarlyData == reject {
+					t.Fatalf("incorrect session state: %+v", got)
+				}
+			}
+		})
+	}
+}
+
+func TestInitiatedKeyUpdateRequiresNewPhaseAck(t *testing.T) {
+	p := newCorePair(t, true, DatagramSize, DatagramSize)
+	if ok, err := p.client.UpdateKeys(); err != nil || ok {
+		t.Fatalf("allowed update before 1-RTT ACK: %t, %v", ok, err)
+	}
+	id, err := p.client.OpenStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.client.Write(id, []byte("before"), false); err != nil {
+		t.Fatal(err)
+	}
+	p.exchange()
+	if ok, err := p.client.UpdateKeys(); err != nil || !ok {
+		t.Fatalf("could not initiate update after ACK: %t, %v", ok, err)
+	}
+	if ok, err := p.client.UpdateKeys(); err != nil || ok {
+		t.Fatalf("allowed a second unacknowledged update: %t, %v", ok, err)
+	}
+	if _, err := p.client.Write(id, []byte(" after"), true); err != nil {
+		t.Fatal(err)
+	}
+	p.exchange()
+	if !p.client.KeyUpdateConfirmed() || !p.server.spaces[2].txPhase {
+		t.Fatal("peers did not confirm the new phase")
+	}
+	var out [32]byte
+	if n, fin := p.server.Read(id, out[:]); !fin || string(out[:n]) != "before after" {
+		t.Fatalf("key update interrupted the stream: %q, FIN=%t", out[:n], fin)
+	}
+}
+
+func TestServerCloseRateLimitAndDrain(t *testing.T) {
+	p := newCorePair(t, true, DatagramSize, DatagramSize)
+	p.server.CloseWithError(p.now, 0, "")
+	deadline := p.server.NextTimeout()
+	resend := p.server.close.again
+	p.prepare()
+	if n := p.server.Send(p.now, p.packets[:]); n != 1 {
+		t.Fatalf("initial close sent %d datagrams", n)
+	}
+	// Drop the first close, then provoke retransmission with an authenticated PING.
+	p.client.probe, p.client.probeSpace = 1, 2
+	p.prepare()
+	n := p.client.Send(p.now, p.packets[:])
+	if n == 0 {
+		t.Fatal("no authenticated packet to trigger retransmission")
+	}
+	probe := Datagram{Data: bytes.Clone(p.packets[0].Data)}
+	if err := p.server.Receive(resend-1, []Datagram{probe}); err != nil {
+		t.Fatal(err)
+	}
+	p.prepare()
+	if p.server.Send(resend-1, p.packets[:]) != 0 {
+		t.Fatal("closing responded before the rate limit permitted it")
+	}
+	if err := p.server.Receive(resend, []Datagram{probe}); err != nil {
+		t.Fatal(err)
+	}
+	p.now = resend
+	p.sendServer()
+	var peer *PeerClose
+	if p.client.State() != Draining || !errors.As(p.client.Err(), &peer) || peer.Code != 0 {
+		t.Fatalf("client did not drain on server NO_ERROR: %v", p.client.Err())
+	}
+	p.prepare()
+	if p.client.Send(p.now, p.packets[:]) != 0 {
+		t.Fatal("draining client sent a datagram")
+	}
+	p.server.HandleTimeout(deadline)
+	p.client.HandleTimeout(p.client.NextTimeout())
+	if p.server.State() != Closed || p.client.State() != Closed {
+		t.Fatal("close deadlines retained the wire state")
+	}
+}
