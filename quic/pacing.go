@@ -11,17 +11,18 @@ type pacer struct {
 }
 
 func (p *pacer) budget(now, srtt Time, cwnd, mtu int) int {
-	burst := pacingBurst(mtu)
 	rate := int64(cwnd) * 5
-	if int64(mtu)*4*int64(srtt) <= rate*int64(pacingQuantum) {
-		// The packet gap is below timer resolution. Let the
-		// congestion window and ACK clock regulate these sends.
+	if int64(min(mtu, DatagramSize))*4*int64(srtt) <= rate*int64(pacingQuantum) {
+		// Below a quantum per standard datagram, let the window and
+		// ACK clock regulate sends. Keep the rate threshold stable
+		// when PMTU discovery enables jumbo datagrams.
 		p.started, p.next = false, 0
 		return -1
 	}
 	if p.started && now < p.next {
 		return 0
 	}
+	burst := pacingBurst(mtu)
 	if !p.started {
 		p.credit = burst
 		p.started = true

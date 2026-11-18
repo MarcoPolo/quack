@@ -44,8 +44,10 @@ func TestPacingFastPath(t *testing.T) {
 	if got := p.budget(pacingQuantum, 60e6, cwnd, mtu); got != 0 {
 		t.Fatalf("credit before deadline = %d", got)
 	}
-	if got := p.budget(pacingQuantum, pacingQuantum, cwnd, mtu); got >= 0 || p.next != 0 {
-		t.Fatalf("fast path kept pacing, credit = %d, deadline = %d", got, p.next)
+	for _, mtu := range []int{DatagramSize, MaxDatagramSize} {
+		if got := p.budget(pacingQuantum, 20e6, cwnd, mtu); got >= 0 || p.next != 0 {
+			t.Fatalf("fast path with MTU %d kept pacing, credit = %d, deadline = %d", mtu, got, p.next)
+		}
 	}
 	if got := p.budget(2*pacingQuantum, 60e6, cwnd, mtu); got != cwnd {
 		t.Fatalf("credit after returning to a slow path = %d, want %d", got, cwnd)
