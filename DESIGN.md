@@ -1,4 +1,4 @@
-# QUIC v1 transport design
+# QUIC transport design
 
 ## Packages
 
@@ -104,7 +104,7 @@ func (e *Endpoint) Close()
 
 The server advertises a 12-byte CID with a two-byte connection slot index and a ten-byte random suffix. Incoming 1-RTT and long headers addressed to that CID use one indexed lookup, a full CID comparison, and a source address comparison. A fixed-size key containing the original DCID and source address indexes Initial aliases. The alias map is consulted only on Initials with no matching server-issued CID. Valid-looking Initials can cause temporary connection construction. The endpoint registers the slot and alias only after the Initial authenticates and its frames parse successfully.
 
-Unsupported nonzero versions from long headers with a datagram of at least 1,200 bytes can generate a Version Negotiation response advertising v1. The endpoint bounds the response queue to 32 and reverses the incoming CIDs. The client currently starts only v1 and has no version restart path. The source-address check pins the first path. When Retry is enabled, the endpoint issues a stateless token bound to the source address, both connection IDs and a ten-second lifetime. It admits the new connection after validating the token and authenticating the Initial. The client verifies the Retry integrity tag, preserves the original DCID and packet number progression, and restarts Initial protection and recovery using the Retry SCID. Stateless reset, migration, NAT rebinding, and routing for additional active CIDs remain future extensions.
+Unsupported nonzero versions from long headers with a datagram of at least 1,200 bytes can generate a Version Negotiation response advertising the enabled versions. The endpoint bounds the response queue to 32 and reverses the incoming CIDs. Both roles opt into v2 through `Config.EnableVersion2` and authenticate Version Information in the TLS handshake. A client normally starts in v1, and a v2-enabled server can switch the same connection to v2. Clients can start directly in v2 with `Config.StartVersion2`. Restart after incompatible Version Negotiation remains unimplemented. The source-address check pins the first path. When Retry is enabled, the endpoint issues a stateless token bound to the source address, both connection IDs, the original QUIC version and a ten-second lifetime. It admits the new connection after validating the token and authenticating the Initial. The client verifies the Retry integrity tag, preserves the original DCID and packet number progression, and restarts Initial protection and recovery using the Retry SCID. Stateless reset, migration, NAT rebinding, and routing for additional active CIDs remain future extensions.
 
 Linux `udp.Serve` runs one endpoint with a bound of 64 connections on the listener. `ServeOne` uses the same endpoint loop with a single slot and stops after a completed transfer. The adapter groups outgoing batches by peer, uses `sendmmsg` and `recvmmsg`, and can combine equal-sized sends with UDP GSO and split UDP GRO receives. Send and receive message storage is separate so pending GRO slices survive an intervening send. Ordinary UDP provides a fallback. The hq responder and filesystem operations run in the socket owner, so slow filesystem reads can delay other connections.
 
@@ -114,7 +114,7 @@ Linux `udp.Serve` runs one endpoint with a bound of 64 connections on the listen
 
 ## Memory layout and recovery
 
-Sizes below are from `unsafe.Sizeof` on Go 1.27.3 linux/amd64. They exclude separately allocated backing storage, TLS objects, and AEAD state.
+The pre-v2 sizes below are from `unsafe.Sizeof` on Go 1.27.3 linux/amd64. They exclude separately allocated backing storage, TLS objects, and AEAD state.
 
 | Type | Bytes | Contents |
 | --- | ---: | --- |
@@ -156,4 +156,4 @@ RFC vectors exercise protected Initial packets, ChaCha20 headers and payloads, k
 
 ## Interop coverage
 
-The loopback runner exercises the HQ workloads with quicly, Quinn and quic-go in both directions. [INTEROP.md](INTEROP.md) records the exact results, peer patches and differences from the Docker and ns-3 runner. Compatible QUIC v2 negotiation, ECN path handling, rebinding, migration and HTTP/3 remain outside the verified feature set.
+The loopback runner exercises the HQ workloads with quicly, Quinn and quic-go in both directions. [INTEROP.md](INTEROP.md) records the exact results, peer patches and differences from the Docker and ns-3 runner. ECN path handling, rebinding, migration and HTTP/3 remain outside the verified feature set.

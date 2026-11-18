@@ -17,6 +17,30 @@ The harness reports the median and minimum for each role and phase. Download tot
 
 ## Recorded run
 
+Measured commit `1fb8bb6d894e01de02a39d34adbbba2947ad1d05` on 2026-11-18 UTC. Go 1.27.3 linux/amd64, Valgrind 3.24.0, and Linux 6.12.113+. The hardware PMU probe returned ENOENT and auto mode used Callgrind.
+
+```sh
+go run ./cmd/quicbench -counter=auto -n 15
+```
+
+```text
+perf unavailable: perf_event_open(PERF_COUNT_HW_INSTRUCTIONS): no such file or directory
+counter=callgrind iterations=15 unit=instructions download_bytes=1048576
+path	scenario	side	median	min	median_instructions_per_byte
+memory	handshake	client	3255615	3247463	-
+memory	handshake	server	2807006	2799304	-
+memory	download	client	4476229	4452477	4.269
+memory	download	server	4361793	4331211	4.160
+memory	download	total	8849924	8814208	8.440
+loopback	handshake	client	3467190	3393072	-
+loopback	handshake	server	3027755	2957402	-
+loopback	download	client	5315013	5245076	5.069
+loopback	download	server	5533110	5425407	5.277
+loopback	download	total	10867727	10670483	10.364
+```
+
+## Previous loopback baseline
+
 Measured commit `a09ff07a6a09a03cde65f457689331eab1773810` on 2026-11-18 UTC. Go 1.27.3 linux/amd64, Valgrind 3.24.0, and Linux 6.12.113+. The VM's hardware PMU probe returned ENOENT and auto mode used Callgrind.
 
 ```sh

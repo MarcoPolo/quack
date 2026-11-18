@@ -1,44 +1,58 @@
 # QUIC interoperability on loopback
 
-The results below come from local IPv4 UDP loopback only. Official quic-interop-runner verification with Docker and the ns-3 network simulator remains outstanding. Docker was unavailable on the test VM.
+The results below use local IPv4 UDP loopback. Official quic-interop-runner verification with Docker and the ns-3 network simulator remains outstanding.
 
 ## Run locally
 
 Use Linux with Go, Bash, Python 3, OpenSSL, iproute2 (`ss`), GNU coreutils and ripgrep. The runner expects the following binaries under `INTEROP_PEERS`, which defaults to `/workspace/interop-peers`.
 
-- `quicly/build/cli`. Apply [the quicly patch](interop/patches/quicly-chacha-local.patch) and rebuild `cli` with `cmake --build quicly/build --target cli`. The CLI otherwise requires AES in the TLS offer when selecting ChaCha20. The patch lets QUIC Initial protection select AES independently.
-- `quinn-interop/quinn-interop/target/release/{client,server}`. Apply [the Quinn patch](interop/patches/quinn-interop-local.patch) at its checkout root, then run `cargo build --release` in `quinn-interop/quinn-interop`. The patch adds local path and listen-address overrides and opt-in peer-close checks. Quinn 0.11.4 and quinn-proto 0.11.7 come from Cargo's registry and identify the same source commit in their crate metadata.
-- The runner builds its quic-go peer from the module pin. It also builds both project commands from the checked-out sources.
+- `quicly/build/cli`. Apply [the quicly patch](interop/patches/quicly-chacha-local.patch) at the quicly checkout root and rebuild `cli` with `cmake --build quicly/build --target cli`. The patch lets QUIC Initial protection select AES independently of the ChaCha20-only TLS offer.
+- `quinn-interop/quinn-interop/target/release/{client,server}`. Apply [the Quinn patch](interop/patches/quinn-interop-local.patch) at the peer checkout root, then run `cargo build --release` in `quinn-interop/quinn-interop`. The patch adds local paths and listen-address overrides, enables rustls diagnostic logging, supports opt-in peer-close checks, and leaves the priming file on the first connection. Quinn 0.11.4 and quinn-proto 0.11.7 come from Cargo's registry and identify the same source commit in their crate metadata.
+- The runner builds the project commands and the quic-go fixture. It copies the pinned quic-go module into the scratch directory and adds a direct-v2 Version Information writer for the fixture build. The published quic-go pin supplies v2 packet support. The fixture addition supplies the TLS parameter required for our endpoint to accept v2. The module cache and the repository's module files stay untouched.
 
 ```sh
 interop/run-local.sh
 INTEROP_PAIR=quinn:ours INTEROP_CASE=zerortt interop/run-local.sh
 ```
 
-Run from a clean checkout to associate the result with its reported commit. The script leaves certificates, random files, downloads and per-case logs in the temporary directory identified in its first line. It reports a failure for transfer errors, timeouts, nonzero exit status, protocol checks that fail, or differing file bytes. The unsupported cases exercise exit 127 in both endpoint roles.
+Run from a clean checkout to associate the result with its reported commit. The temporary directory printed on the first line holds certificates, random inputs, downloads, and per-case logs. A supported test fails on an unexpected process exit, timeout, differing file bytes, or missing required evidence. `ours unsupported` means the project's endpoint declines the HTTP/3 workload with exit 127 in both roles. `peer unsupported` identifies the pinned Quinn and quicly builds, which lack RFC 9369 v2 support.
 
-## Local checks
+## Evidence and workloads
 
-- Handshake uses a 1 KiB file. Transfer requests 2, 3, and 5 MiB on one connection and uses reduced starting credit where the client exposes that option. Multiplexing requests 1,999 files of 32 bytes on one connection. Retry uses a 10 KiB file and checks for a Retry packet from the server. ChaCha20 and key update use 3 MiB each. [Upstream QUIC test cases](https://github.com/quic-interop/quic-interop-runner/blob/master/testcases_quic.py)
-- Resumption uses a 5 KiB priming request and a 10 KiB request on the resumed connection. 0-RTT uses 40 files of 32 bytes and checks for early packets and a resumed connection. Names are 250 characters except for the quicly client, which uses 244 to fit its `.downloaded` suffix within the filesystem limit. The relay delays server packets by 5 ms in 0-RTT runs so clients have an opportunity to transmit early data. The local harness checks that early data was exercised. The official runner additionally inspects the volume of client 1-RTT traffic.
-- The client uses a ChaCha20-only TLS offer in the cipher case. The quicly and Go fixtures can also enforce this on the server. The Go CLI switch uses two toolchain-pinned `crypto/tls` symbols for the process-wide TLS 1.3 suite lists. Key-update runs check confirmation at our client when it initiates the update or log confirmation at our server with peer clients.
-- The close case checks application close code zero as decoded by the receiver. The client initiates when our role is client against an external server. With our single-transfer server, the client waits for the server to initiate. Core tests separately exercise retransmission rate, simultaneous closes, silence during draining, and idle expiry. [RFC 9000 §10.2](https://www.rfc-editor.org/rfc/rfc9000.html#section-10.2)
-- The local lossy case uses a seeded 2% drop probability for short-header datagrams in both directions and a 2 MiB file. The simulator's latency, bandwidth, queue and burst-loss model remain unverified.
+Every supported cell compares all downloaded bytes against the source. An ours client reports each connection attempt, its completed stream count, handshake confirmation, TLS cipher and PSK state, early-data status, QUIC version, accepted Retry, and key-update initiation and peer confirmation. An ours server reports the same handshake state, served stream counts, validated Retry token, and confirmed key update, keyed by its local CID. The runner applies these checks to **both** endpoints in the ours-to-ours row and to the ours endpoint in every other row. Foreign-client checks below are required in addition to the server checks.
 
-Compatible v2 version negotiation is pending. HTTP/3 is outside the HQ project scope. [Upstream endpoint contract](https://github.com/quic-interop/quic-interop-runner/blob/master/quic.md)
+| Case | Required evidence | Additional checks for foreign clients |
+| --- | --- | --- |
+| Handshake | One confirmed connection and one stream for a 1 KiB file. Relay sees one original client Initial CID pair, with no QUIC Retry or Version Negotiation packet. | Relay checks apply to quicly, Quinn and quic-go. |
+| Transfer | One confirmed connection and three streams for 2, 3, and 5 MiB files. The ours and quicly clients use smaller starting receive windows. | Our server counts HQ request streams for all three peers. |
+| Multiplexing | One confirmed connection and 1,999 streams, each carrying 32 bytes. | Our server counts HQ request streams for all three peers. |
+| ChaCha20 | Our endpoint reports TLS cipher `0x1303` after confirmation on a 3 MiB download. | quicly's decoded ServerHello, Quinn's rustls cipher log and quic-go's TLS state independently report ChaCha20. |
+| Retry | Relay observes a Retry on the 10 KiB exchange. Our client reports accepting it or our server reports admitting the connection with a validated token. | quicly logs receipt of the Retry datagram, Quinn logs the Retry CID and quic-go qlog records receipt. |
+| Resumption | Exactly two original client Initial CID pairs, no QUIC Retry or Version Negotiation packet, and two confirmed connections. The first performs a full handshake and transfers 5 KiB. The second selects PSK resumption and transfers 10 KiB. | quicly's decoded ServerHellos show PSK selection only on the second connection. Quinn logs PSK resumption. quic-go logs the TLS state of both connections. |
+| 0-RTT | Two confirmed connections with the same PSK sequence as resumption, one priming stream and 39 resumed streams. Our endpoint reports accepted early data on the second connection and the relay records client 0-RTT packets. | quicly logs PSK selection and early packets. Quinn logs PSK resumption and early-data enablement. quic-go reports resumption and `Used0RTT`. |
+| Key update | Our client reports initiating the update and confirms the peer switched and acknowledged the updated phase during a 3 MiB download. Our server requires the confirmed phase change. | quicly logs transmit and receive updates with a positive phase. Quinn logs executing the update. quic-go qlog records a local update. |
+| v2 | One confirmed connection and one stream. Ours-to-ours begins in v1 and receives a v2 Initial on the same connection. Each quic-go direction starts directly in v2. Our endpoint reports `0x6b3343cf`, and the relay checks the original client version, the server v2 Initial and the absence of Retry or Version Negotiation packets. | Quinn and quicly are reported as peer unsupported. Compatible negotiation with the quic-go fixture remains unverified. |
+| Close | Clean application close code zero decoded by the receiver. The ours client can wait for the server to initiate in its single-transfer mode. | The foreign receiver's close log is required where applicable. |
+| Lossy transfer | A byte-for-byte 2 MiB download and an observed dropped short-header packet under seeded 2% loss on both paths. | The simulator's latency, bandwidth, queue and burst-loss model remains unverified. |
 
-## Recorded run
+The 0-RTT files are 32 bytes. Their names are 250 characters long, or 244 with quicly's `.downloaded` suffix. A 5 ms server-to-client delay gives clients time to transmit early data. The official runner also inspects the volume of client 1-RTT traffic. The Go ChaCha20 switch uses two toolchain-pinned `crypto/tls` symbols for the process-wide TLS 1.3 suite lists. [Upstream QUIC test cases](https://github.com/quic-interop/quic-interop-runner/blob/master/testcases_quic.py)
+
+The v2 checks exercise authenticated Version Information, v2 key derivation, and the v2 packet type mapping. Core tests cover the Appendix A vectors, compatible negotiation with and without Retry, direct v2 with Retry, v1 fallback on a v1 server, and v2 ticket caching and resumption. The client starts in v1 with `-v2` and can start directly in v2 with `-start-v2`. The server opts in with `-v2`. The client has no restart path after an incompatible Version Negotiation packet. [RFC 9368](https://www.rfc-editor.org/rfc/rfc9368.html) · [RFC 9369](https://www.rfc-editor.org/rfc/rfc9369.html)
+
+## Recorded runs
+
+The three consecutive matrix runs returned exit codes 0, 0, 0. No cell changed status across the three runs. The final run recorded 73 passes, 4 peer-unsupported cells and 7 project-unsupported cells.
 
 ```text
-Logs and fixtures: /tmp/quic-interop.YkEvPdfF
-date=2026-11-18T07:22:26Z commit=a09ff07a6a09a03cde65f457689331eab1773810
+Logs and fixtures: /tmp/quic-interop.VLEMkiAF
+date=2026-11-18T07:55:31Z commit=1fb8bb6d894e01de02a39d34adbbba2947ad1d05
 quicly=e3aa7e94d31118765e712c67af638e4299fee557 quinn-interop=82c845f6e5399ef15fac217ba2799c2a233d875b quinn=0.11.4@c26e8cd2f781e2cf83aa6cac09fd051ddc25a4e8 quic-go=v0.65.0@aa265c3fc6489e3bfa8071b333be95e0e887a51d
 client -> server	handshake	transfer	multiplexing	chacha20	retry	resumption	zerortt	keyupdate	v2	http3	close	transfer-lossy
-ours -> ours	pass	pass	pass	pass	pass	pass	pass	pass	unsupported	unsupported	pass	pass
-ours -> quicly	pass	pass	pass	pass	pass	pass	pass	pass	unsupported	unsupported	pass	pass
-quicly -> ours	pass	pass	pass	pass	pass	pass	pass	pass	unsupported	unsupported	pass	pass
-ours -> quinn	pass	pass	pass	pass	pass	pass	pass	pass	unsupported	unsupported	pass	pass
-quinn -> ours	pass	pass	pass	pass	pass	pass	pass	pass	unsupported	unsupported	pass	pass
-ours -> quic-go	pass	pass	pass	pass	pass	pass	pass	pass	unsupported	unsupported	pass	pass
-quic-go -> ours	pass	pass	pass	pass	pass	pass	pass	pass	unsupported	unsupported	pass	pass
+ours -> ours	pass	pass	pass	pass	pass	pass	pass	pass	pass	ours unsupported	pass	pass
+ours -> quicly	pass	pass	pass	pass	pass	pass	pass	pass	peer unsupported	ours unsupported	pass	pass
+quicly -> ours	pass	pass	pass	pass	pass	pass	pass	pass	peer unsupported	ours unsupported	pass	pass
+ours -> quinn	pass	pass	pass	pass	pass	pass	pass	pass	peer unsupported	ours unsupported	pass	pass
+quinn -> ours	pass	pass	pass	pass	pass	pass	pass	pass	peer unsupported	ours unsupported	pass	pass
+ours -> quic-go	pass	pass	pass	pass	pass	pass	pass	pass	pass	ours unsupported	pass	pass
+quic-go -> ours	pass	pass	pass	pass	pass	pass	pass	pass	pass	ours unsupported	pass	pass
 ```
