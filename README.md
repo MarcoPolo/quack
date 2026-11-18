@@ -22,7 +22,7 @@ go run ./cmd/quicclient -ca cert.pem -out hello.txt https://127.0.0.1:4433/hello
 cmp www/hello.txt hello.txt
 ```
 
-Use `-out-dir` with several URLs at the same origin to download on separate streams of one connection. `-small-window` exercises receive-credit replenishment during the transfer.
+Use `-out-dir` with several URLs at the same origin to download on separate streams of one connection. `-small-window` exercises receive-credit replenishment during the transfer. Path MTU discovery starts at a 1,200-byte UDP payload after handshake confirmation. Use `-max-udp-payload` to change the local cap or `-path-udp-payload` to override the route ceiling.
 
 ## Verify
 
@@ -40,11 +40,11 @@ go test -v ./udp -run 'TestQuicGo|TestLinuxSocketBatch'
 go run ./cmd/quicbench -counter=auto -n 15
 ```
 
-The harness counts instructions per isolated role, including its TLS handshake goroutine. Auto mode tries the hardware PMU, then Callgrind, then elapsed time. The benchmark covers in-memory core replay and the full loopback socket path. [Measurement scope and baseline](BENCHMARKS.md)
+The harness counts instructions per isolated role, including its TLS handshake goroutine. Auto mode uses Callgrind Ir when available and falls back to elapsed time. The benchmark covers a modeled 1,500-byte IP path, typical loopback with a 1,452-byte UDP cap, and jumbo loopback with a 9,000-byte UDP cap. [Measurement scope and baseline](BENCHMARKS.md)
 
 ## Interoperability status
 
-Run `interop/run-local.sh` on Linux with the local peers described in [INTEROP.md](INTEROP.md). The table is from the third consecutive loopback run. No cell changed status across the three runs. Official quic-interop-runner verification using Docker and the ns-3 network simulator remains outstanding.
+Run `interop/run-local.sh` on Linux with the local peers described in [INTEROP.md](INTEROP.md). The table reflects the post-DPLPMTUD loopback run. All 73 supported cells passed. Official quic-interop-runner verification using Docker and the ns-3 network simulator remains outstanding.
 
 | client → server | handshake | transfer | multiplexing | chacha20 | retry | resumption | zerortt | keyupdate | v2 | http3 | close | transfer-lossy |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |

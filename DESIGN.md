@@ -25,7 +25,10 @@ const DatagramSize = 1452
 const MaxDatagramSize = 9000
 const MaxConcurrentStreams = 8
 
-type Datagram struct{ Data []byte }
+type Datagram struct {
+    Data []byte
+    // Private send metadata.
+}
 type AddressedDatagram struct {
     Datagram
     Addr netip.AddrPort
@@ -33,7 +36,7 @@ type AddressedDatagram struct {
 type Config struct {
     TLS *tls.Config
     RequireRetry, EnableSessions, AllowEarlyData bool
-    StreamSlots, MaxUDPPayloadSize int
+    StreamSlots, MaxUDPPayloadSize, PathUDPPayloadLimit int
     Random io.Reader
     WallTime time.Time
     InitialMaxData, InitialMaxStreamData uint64
@@ -57,7 +60,10 @@ func NewClient(cfg Config) (*Conn, error)
 func NewServer(cfg Config, initial []byte) (*Conn, error)
 
 func (c *Conn) LocalID() []byte
+func (c *Conn) PLPMTU() int
 func (c *Conn) MaxUDPPayloadSize() int
+func (c *Conn) SetPathUDPPayloadLimit(limit int) error
+func (d Datagram) ReportTooLarge()
 func (c *Conn) Receive(now Time, batch []Datagram) error
 func (c *Conn) Send(now Time, out []Datagram) int
 func (c *Conn) NextTimeout() Time
@@ -83,6 +89,7 @@ func (c *Conn) Read(id uint64, p []byte) (int, bool)
 
 func NewEndpoint(cfg Config, maxConnections int) (*Endpoint, error)
 func (e *Endpoint) Connections() iter.Seq[*Conn]
+func (e *Endpoint) PeerAddress(c *Conn) netip.AddrPort
 func (e *Endpoint) Receive(now Time, in []AddressedDatagram)
 func (e *Endpoint) Send(now Time, out []AddressedDatagram) int
 func (e *Endpoint) NextTimeout() Time
@@ -108,9 +115,18 @@ Unsupported nonzero versions from long headers with a datagram of at least 1,200
 
 Linux `udp.Serve` runs one endpoint with a bound of 64 connections on the listener. `ServeOne` uses the same endpoint loop with a single slot and stops after a completed transfer. The adapter groups outgoing batches by peer, uses `sendmmsg` and `recvmmsg`, and can combine equal-sized sends with UDP GSO and split UDP GRO receives. Send and receive message storage is separate so pending GRO slices survive an intervening send. Ordinary UDP provides a fallback. The hq responder and filesystem operations run in the socket owner, so slow filesystem reads can delay other connections.
 
-### Payload sizing
+### Path MTU discovery
 
-`Config.MaxUDPPayloadSize` accepts 1,200 through 9,000 bytes. Zero selects 1,452 bytes, which fits a 1,500-byte path with ordinary IPv4 or IPv6 and UDP headers. Each endpoint advertises its local receive limit as `max_udp_payload_size`. Outgoing packets use the smaller of local and peer caps once the peer parameters arrive. Client Initial datagrams and ack-eliciting server Initial datagrams are padded to at least 1,200 bytes. Initial and Handshake CRYPTO segments stay small enough to retransmit after negotiation of a smaller cap. Application STREAM frames fill the negotiated budget after the packet and frame headers. An ACK that cannot fit can go in the next packet. DPLPMTUD and dynamic per-path caps are future work.
+`Config.MaxUDPPayloadSize` accepts 1,200 through 9,000 bytes and defaults to 1,452. It supplies the receive limit advertised as `max_udp_payload_size` and caps outgoing discovery. The search ceiling is the minimum of this local cap, the peer's advertised receive limit, and any route ceiling supplied by `Config.PathUDPPayloadLimit` or `SetPathUDPPayloadLimit`. A zero route limit lets the UDP adapter derive the ceiling or lets a sans-I/O caller rely on discovery. `PLPMTU()` and `MaxUDPPayloadSize()` report the current outgoing payload size, in bytes. The caller still supplies send buffers sized for the configured maximum so the core can emit probes above the current PLPMTU.
+
+- **BASE** uses 1,200 bytes from the start, including before handshake confirmation. The first discovery probe validates 1,200 after confirmation. Client Initial datagrams and ack-eliciting server Initial datagrams are padded to at least 1,200 bytes.
+- **SEARCHING** tries the ceiling first and then bisects between the largest acknowledged size and the remaining upper bound. Each probe is one 1-RTT packet containing exactly PING and PADDING. Only one probe is outstanding. The timer is the greater of one second and three current application-space PTO periods. The QUIC RTT estimate and ACK loss thresholds let the implementation retry sooner than the RFC's suggested generic datagram timer. After three failures at a size, the search lowers the upper bound. An ACK raises the PLPMTU immediately.
+- **SEARCH_COMPLETE** uses the largest confirmed size. After 600 seconds the search retries the ceiling if the connection is still active. The transport idle timeout still applies.
+- **ERROR** holds the 1,200-byte floor after three unsuccessful base probes. A connection that remains active can retry base validation after a 600-second cooldown. QUIC requires a path that can carry 1,200-byte UDP payloads.
+
+An outstanding probe counts toward bytes in flight and is subject to the congestion window. An ACK or failure releases those bytes. Probe loss contributes neither a congestion event nor a lost packet to persistent congestion. Probes have their own timer and do not by themselves arm recovery PTO. Packet and time thresholds applied by normal ACK processing can also establish probe loss. Three losses of near-full-sized packets without a newer near-full-sized ACK, or three application PTOs with near-full-sized packets outstanding, return the connection to BASE. The window remains in bytes across payload changes, with a two-datagram minimum and a fresh CUBIC epoch. Normal packet losses still enter CUBIC recovery. Retransmission splits queued STREAM and CRYPTO segments when the new payload budget requires it. [RFC 8899 §5](https://www.rfc-editor.org/rfc/rfc8899.html#section-5) · [RFC 9000 §14](https://www.rfc-editor.org/rfc/rfc9000.html#section-14) · [RFC 9002 §7](https://www.rfc-editor.org/rfc/rfc9002.html#section-7)
+
+Linux sets `IP_MTU_DISCOVER=IP_PMTUDISC_PROBE` for IPv4 and `IPV6_MTU_DISCOVER=IPV6_PMTUDISC_PROBE` for IPv6, including the IPv4 setting on dual-stack sockets. The adapter reads `IP_MTU` or `IPV6_MTU` from a connected route socket once per path and subtracts 28 or 48 bytes for the base IP and UDP headers. `-path-udp-payload` overrides that route-derived value and `-max-udp-payload` selects the local cap. GSO groups datagrams of the same actual length, so the segment size follows packetization as PLPMTU changes. After a GSO `EMSGSIZE`, the adapter retries individual datagrams. A local `EMSGSIZE` on an individual probe is reported through its send entry with `Datagram.ReportTooLarge()`. Ordinary datagrams rejected this way are recovered by the usual loss machinery. The implementation does not consume ICMP PTB messages directly.
 
 ## Memory layout and recovery
 
@@ -138,7 +154,7 @@ Recovery applies packet and time thresholds, ACK delays, per-space PTO probes, a
 
 ## Timer and close model
 
-The owner passes nonnegative, nondecreasing monotonic nanoseconds from a shared epoch. The transport performs no socket or clock reads and creates no Go timers. `NextTimeout` returns the earliest applicable loss, PTO, idle, or termination deadline, or `Never`. Call `HandleTimeout` at expiry and then drain sends. Endpoint deadlines are the minimum across live slots.
+The owner passes nonnegative, nondecreasing monotonic nanoseconds from a shared epoch. The transport performs no socket or clock reads and creates no Go timers. `NextTimeout` returns the earliest applicable loss, PTO, path discovery, idle, or termination deadline, or `Never`. Call `HandleTimeout` at expiry and then drain sends. Endpoint deadlines are the minimum across live slots.
 
 The local idle limit is 30 seconds, shortened by a smaller nonzero peer limit and floored at three PTOs. An authenticated receive or the first eliciting send since the last receive restarts the idle deadline. Idle expiry closes silently. A local `CloseWithError` enters `Closing`, sends CONNECTION_CLOSE, and can respond to matching authenticated packets at most once per PTO interval. Before confirmation it can send at multiple available encryption levels. An authenticated peer close moves the connection to `Draining`, which emits no packets, and makes `Err` return a `*PeerClose`. Closing and draining expire after three PTOs. The socket client sends a close after all responses have reached FIN and it has flushed the final ACK. The single-transfer server can initiate a close after all response data has been acknowledged. An ongoing listener takes its close cue from the peer or its idle deadline because HQ has no end-of-session marker. The socket loops drive the termination deadlines. [RFC 9000 §10](https://www.rfc-editor.org/rfc/rfc9000.html#section-10)
 
@@ -152,7 +168,7 @@ Go 1.27.3 starts an internal handshake goroutine from `tls.QUICConn.Start`. The 
 
 The benchmark records a two-sided in-memory exchange at fixed simulated times and replays each role in a separate process. It checks the outbound datagram count and bytes for every replay step and verifies the downloaded bytes. Loopback uses two separate workers with real UDP. Both backends count across all threads within each measured process so TLS handshake work is included. Fixture generation is outside the windows, and connection construction belongs to the handshake. The instrumented boundaries, build and run commands, and recorded samples are in [BENCHMARKS.md](BENCHMARKS.md).
 
-RFC vectors exercise protected Initial packets, ChaCha20 headers and payloads, key updates, and variable integers. Transfer tests cover loss, quic-go in both roles, concurrent UDP clients, and 2,000 hq requests on one connection. Allocation tests cover loss and retransmission with all three cipher suites, real established bidirectional traffic, ACK-of-ACK processing, and the endpoint CID routing path.
+RFC vectors exercise protected Initial packets, ChaCha20 headers and payloads, key updates, and variable integers. Transfer tests cover loss, quic-go in both roles, concurrent UDP clients, and 2,000 hq requests on one connection. Allocation tests cover loss and retransmission with all three cipher suites, real established bidirectional traffic, ACK-of-ACK processing, the endpoint CID routing path, completed path discovery, and traffic with a probe in flight.
 
 ## Interop coverage
 
