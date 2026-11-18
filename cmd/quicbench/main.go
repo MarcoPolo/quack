@@ -1,260 +1,368 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/tls"
+	"encoding/gob"
 	"errors"
 	"flag"
 	"fmt"
 	"log"
 	"net"
+	"net/netip"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"slices"
+	"strconv"
+	"strings"
 	"testing/fstest"
 	"time"
 
 	"github.com/marco/quic/internal/perfcount"
-	"github.com/marco/quic/internal/sim"
 	"github.com/marco/quic/internal/testutil"
 	"github.com/marco/quic/udp"
 )
 
-type sample struct{ instructions, ns uint64 }
+const callgrindBase = 0x43540000
 
-type recorder struct {
-	counter *perfcount.Counter
-	err     error
-	when    time.Time
-	phase   int
-	values  [2]sample
+type meter struct {
+	mode  string
+	start time.Time
 }
 
-func newRecorder() *recorder {
-	c, err := perfcount.Open()
-	return &recorder{counter: c, err: err}
-}
-func (r *recorder) Begin() {
-	r.when = time.Now()
-	if r.err == nil {
-		r.err = r.counter.Begin()
+func (m *meter) begin() {
+	switch m.mode {
+	case "callgrind":
+		callgrindRequest(callgrindBase + 4)
+	case "perf":
+		perfSignal("begin")
+	case "time":
+		m.start = time.Now()
 	}
 }
-func (r *recorder) End() {
-	var count uint64
-	if r.err == nil {
-		count, r.err = r.counter.End()
+func (m *meter) end() {
+	switch m.mode {
+	case "callgrind":
+		callgrindRequest(callgrindBase)
+		callgrindRequest(callgrindBase + 5)
+	case "perf":
+		perfSignal("end")
+	case "time":
+		fmt.Println(time.Since(m.start).Nanoseconds())
 	}
-	s := &r.values[r.phase]
-	s.instructions += count
-	s.ns += uint64(time.Since(r.when))
 }
-func (r *recorder) close() {
-	if r.counter != nil {
-		r.counter.Close()
-	}
+func (*meter) Begin(udp.Call) {}
+func (*meter) End(udp.Call)   {}
+func (m *meter) Established() {
+	m.end()
+	m.begin()
 }
 
-type socketRecorder struct {
-	r    *recorder
-	full bool
-}
-
-func (s socketRecorder) Begin(udp.Call) {
-	if !s.full {
-		s.r.Begin()
-	}
-}
-func (s socketRecorder) End(udp.Call) {
-	if !s.full {
-		s.r.End()
-	}
-}
-func (s socketRecorder) Established() {
-	if s.full {
-		s.r.End()
-	}
-	s.r.phase = 1
-	if s.full {
-		s.r.Begin()
+func perfSignal(signal string) {
+	fmt.Println(signal)
+	var ack [1]byte
+	if _, err := os.Stdin.Read(ack[:]); err != nil {
+		log.Fatal(err)
 	}
 }
 
-type runResult struct {
-	sides    [2][2]sample // client/server, handshake/download
-	pmuError error
-}
-
-func memory(clientTLS, serverTLS *tls.Config, payload []byte) (runResult, error) {
-	runtime.LockOSThread()
-	defer runtime.UnlockOSThread()
-	client, server := newRecorder(), newRecorder()
-	defer client.close()
-	defer server.close()
-	var result runResult
-	p, err := sim.New(clientTLS, serverTLS, [2]sim.Observer{client, server})
-	if err != nil {
-		return result, err
-	}
-	defer p.Close()
-	if err = p.Handshake(); err != nil {
-		return result, err
-	}
-	client.phase, server.phase = 1, 1
-	if err = p.Download(payload, make([]byte, len(payload))); err != nil {
-		return result, err
-	}
-	result.sides = [2][2]sample{client.values, server.values}
-	result.pmuError = errors.Join(client.err, server.err)
-	return result, nil
-}
-
-type sideResult struct {
-	values        [2]sample
-	pmuError, err error
-}
-
-func socketSide(full bool, run func(udp.Observer) error) sideResult {
-	runtime.LockOSThread()
-	defer runtime.UnlockOSThread()
-	r := newRecorder()
-	defer r.close()
-	if full {
-		r.Begin()
-	}
-	err := run(socketRecorder{r: r, full: full})
-	if full {
-		r.End()
-	}
-	if err == nil && r.phase != 1 {
-		err = errors.New("socket measurement never reached the established phase")
-	}
-	return sideResult{values: r.values, pmuError: r.err, err: err}
-}
 func listen() (*net.UDPConn, error) {
 	return net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 }
-func socket(clientTLS, serverTLS *tls.Config, payload []byte, full bool) (runResult, error) {
-	var result runResult
-	sock, err := listen()
-	if err != nil {
-		return result, err
+
+func benchmarkTLS() (client, server *tls.Config, err error) {
+	client, server, err = testutil.TLS()
+	if err == nil {
+		// The default hybrid exchange uses the process-global crypto RNG.
+		client.CurvePreferences = []tls.CurveID{tls.X25519}
+		server.CurvePreferences = []tls.CurveID{tls.X25519}
 	}
-	defer sock.Close()
-	clientSock, err := listen()
-	if err != nil {
-		return result, err
-	}
-	defer clientSock.Close()
-	peer := sock.LocalAddr().(*net.UDPAddr).AddrPort()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	serverResult := make(chan sideResult, 1)
-	files := fstest.MapFS{"file": &fstest.MapFile{Data: payload}}
-	go func() {
-		serverResult <- socketSide(full, func(obs udp.Observer) error {
-			return udp.ServeOne(ctx, sock, serverTLS, files, obs)
-		})
-	}()
-	var dst bytes.Buffer
-	dst.Grow(len(payload))
-	client := socketSide(full, func(obs udp.Observer) error {
-		return udp.Fetch(ctx, clientSock, peer, clientTLS, "/file", &dst, obs)
-	})
-	if client.err != nil {
-		cancel()
-	}
-	server := <-serverResult
-	if err := errors.Join(client.err, server.err); err != nil {
-		return result, err
-	}
-	if !bytes.Equal(dst.Bytes(), payload) {
-		return result, errors.New("loopback response differs from fixture")
-	}
-	result.sides = [2][2]sample{client.values, server.values}
-	result.pmuError = errors.Join(client.pmuError, server.pmuError)
-	return result, nil
+	return
 }
 
-func printStats(label string, values []uint64, unit string) {
-	slices.Sort(values)
-	mid := len(values) / 2
-	median := values[mid]
-	if len(values)%2 == 0 {
-		median = values[mid-1] + (median-values[mid-1])/2
+func worker(mode, path, side, peer string) error {
+	clientTLS, serverTLS, err := benchmarkTLS()
+	if err != nil {
+		return err
 	}
-	fmt.Printf("  %-17s median=%d min=%d %s\n", label, median, values[0], unit)
+	payload := testutil.Payload()
+	measure := &meter{mode: mode}
+	server := side == "server"
+	if path != "" {
+		cfg := clientTLS
+		if server {
+			cfg = serverTLS
+		}
+		return replay(path, cfg, server, payload, measure)
+	}
+	fd := os.NewFile(3, "benchmark UDP socket")
+	conn, err := net.FilePacketConn(fd)
+	fd.Close()
+	if err != nil {
+		return err
+	}
+	sock := conn.(*net.UDPConn)
+	defer sock.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+	var dst bytes.Buffer
+	dst.Grow(len(payload))
+	files := fstest.MapFS{"file": &fstest.MapFile{Data: payload}}
+	measure.begin()
+	if server {
+		err = udp.ServeOne(ctx, sock, serverTLS, files, measure)
+	} else {
+		err = udp.Fetch(ctx, sock, netip.MustParseAddrPort(peer), clientTLS, "/file", &dst, measure)
+	}
+	measure.end()
+	if err == nil && !server && !bytes.Equal(payload, dst.Bytes()) {
+		err = errors.New("socket response differs from fixture")
+	}
+	return err
 }
-func report(path string, results []runResult, usePerf bool) {
-	unit := "instructions/op"
-	if !usePerf {
-		unit = "ns/op"
+
+func profileTotal(path string) (uint64, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return 0, err
 	}
-	fmt.Println(path)
-	for phase, name := range []string{"handshake", "download 1 MiB"} {
-		fmt.Printf(" %s\n", name)
-		sampleValue := func(s sample) uint64 {
-			if usePerf {
-				return s.instructions
+	defer file.Close()
+	scan := bufio.NewScanner(file)
+	for scan.Scan() {
+		if value, ok := strings.CutPrefix(scan.Text(), "totals: "); ok {
+			n, err := strconv.ParseUint(strings.TrimSpace(value), 10, 64)
+			if err != nil || n == 0 {
+				return 0, fmt.Errorf("invalid Ir total in %s: %q", path, value)
 			}
-			return s.ns
+			return n, nil
 		}
-		client, server, total := make([]uint64, len(results)), make([]uint64, len(results)), make([]uint64, len(results))
-		for i, r := range results {
-			client[i] = sampleValue(r.sides[0][phase])
-			server[i] = sampleValue(r.sides[1][phase])
-			total[i] = client[i] + server[i]
+	}
+	return 0, fmt.Errorf("missing Ir total in %s: %v", path, scan.Err())
+}
+
+func runWorker(mode, prefix, path, side, peer string, fd *os.File) ([2]uint64, error) {
+	var counts [2]uint64
+	binary, err := os.Executable()
+	if err != nil {
+		return counts, err
+	}
+	args := []string{binary, "-worker", side, "-counter", mode, "-trace", path, "-peer", peer}
+	if mode == "perf" {
+		return perfWorker(args, fd)
+	}
+	if mode == "callgrind" {
+		args = append([]string{"valgrind", "--quiet", "--tool=callgrind", "--instr-atstart=no", "--callgrind-out-file=" + prefix}, args...)
+	}
+	cmd := exec.Command(args[0], args[1:]...)
+	if fd != nil {
+		cmd.ExtraFiles = []*os.File{fd}
+	}
+	cmd.Stderr = os.Stderr
+	output, err := cmd.Output()
+	if err != nil {
+		return counts, err
+	}
+	if mode == "callgrind" {
+		for phase := range counts {
+			counts[phase], err = profileTotal(fmt.Sprintf("%s.%d", prefix, phase+1))
+			if err != nil {
+				return counts, err
+			}
 		}
-		printStats("client", client, unit)
-		printStats("server", server, unit)
-		if phase == 1 {
-			printStats("total", total, unit)
+		return counts, nil
+	}
+	_, err = fmt.Sscan(string(output), &counts[0], &counts[1])
+	return counts, err
+}
+
+type sample [2][2]uint64 // side, phase
+
+func loopback(mode, prefix string) (sample, error) {
+	var result sample
+	server, err := listen()
+	if err != nil {
+		return result, err
+	}
+	defer server.Close()
+	client, err := listen()
+	if err != nil {
+		return result, err
+	}
+	defer client.Close()
+	sf, err := server.File()
+	if err != nil {
+		return result, err
+	}
+	defer sf.Close()
+	cf, err := client.File()
+	if err != nil {
+		return result, err
+	}
+	defer cf.Close()
+	ch := make(chan error, 1)
+	go func() {
+		var err error
+		result[1], err = runWorker(mode, prefix+"-server", "", "server", "", sf)
+		ch <- err
+	}()
+	result[0], err = runWorker(mode, prefix+"-client", "", "client", server.LocalAddr().String(), cf)
+	err = errors.Join(err, <-ch)
+	return result, err
+}
+
+func report(path, unit string, samples []sample) {
+	for phase, scenario := range []string{"handshake", "download"} {
+		for side, role := range []string{"client", "server", "total"} {
+			if phase == 0 && side == 2 {
+				break
+			}
+			values := make([]uint64, len(samples))
+			for i, s := range samples {
+				if side == 2 {
+					values[i] = s[0][phase] + s[1][phase]
+				} else {
+					values[i] = s[side][phase]
+				}
+			}
+			slices.Sort(values)
+			mid := len(values) / 2
+			median := values[mid]
+			if len(values)%2 == 0 {
+				median = values[mid-1] + (median-values[mid-1])/2
+			}
+			perByte := "-"
+			if phase == 1 && unit != "ns" {
+				perByte = fmt.Sprintf("%.3f", float64(median)/testutil.Size)
+			}
+			fmt.Printf("%s\t%s\t%s\t%d\t%d\t%s\n", path, scenario, role, median, values[0], perByte)
 		}
 	}
 }
-func firstError(err error) error {
-	if group, ok := err.(interface{ Unwrap() []error }); ok {
-		return firstError(group.Unwrap()[0])
+
+func availablePerf() error {
+	c, err := perfcount.Open()
+	if err != nil {
+		return err
 	}
+	defer c.Close()
+	if err := c.Begin(); err != nil {
+		return err
+	}
+	_, err = c.End()
 	return err
 }
 
 func main() {
 	n := flag.Int("n", 15, "iterations per measurement path")
+	mode := flag.String("counter", "auto", "auto, perf, callgrind, or time")
+	profiles := flag.String("profiles", "", "keep Callgrind profiles in this directory")
+	role := flag.String("worker", "", "internal: isolated worker role")
+	trace := flag.String("trace", "", "internal: memory transcript")
+	peer := flag.String("peer", "", "internal: loopback server address")
 	flag.Parse()
+	if err := os.Setenv("GODEBUG", os.Getenv("GODEBUG")+",cryptocustomrand=1,asyncpreemptoff=1"); err != nil {
+		log.Fatal(err)
+	}
+	if *role != "" {
+		runtime.GOMAXPROCS(1)
+		debug.SetGCPercent(-1)
+		if err := worker(*mode, *trace, *role, *peer); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 	if *n < 1 {
 		log.Fatal("n must be positive")
 	}
-	client, server, err := testutil.TLS()
-	if err != nil {
-		log.Fatal(err)
-	}
-	payload := testutil.Payload()
-	names := [3]string{"memory / core calls", "loopback / core calls", "loopback / full socket path"}
-	runs := [3][]runResult{}
-	var pmuError error
-	for i := 0; i < *n; i++ {
-		for path := range names {
-			var result runResult
-			if path == 0 {
-				result, err = memory(client, server, payload)
+	if *mode == "auto" {
+		if err := availablePerf(); err == nil {
+			*mode = "perf"
+		} else {
+			fmt.Printf("perf unavailable: %v\n", err)
+			if _, err := exec.LookPath("valgrind"); err == nil && callgrindSupported {
+				*mode = "callgrind"
 			} else {
-				result, err = socket(client, server, payload, path == 2)
+				*mode = "time"
 			}
-			if err != nil {
-				log.Fatalf("%s iteration %d: %v", names[path], i+1, err)
-			}
-			if pmuError == nil {
-				pmuError = result.pmuError
-			}
-			runs[path] = append(runs[path], result)
 		}
 	}
-	if pmuError != nil {
-		fmt.Printf("Instruction counting unavailable: %v. Reporting ns/op instead.\n", firstError(pmuError))
+	switch *mode {
+	case "perf":
+		if err := availablePerf(); err != nil {
+			log.Fatal(err)
+		}
+	case "callgrind":
+		if !callgrindSupported {
+			log.Fatal("Callgrind client requests require amd64")
+		}
+	case "time":
+	default:
+		log.Fatalf("unknown counter %q", *mode)
 	}
-	fmt.Printf("Iterations per path: %d\n", *n)
+	if err := benchmark(*n, *mode, *profiles); err != nil {
+		log.Fatal(err)
+	}
+}
+
+func benchmark(n int, mode, profiles string) error {
+	temp, err := os.MkdirTemp("", "quicbench-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(temp)
+	if profiles == "" {
+		profiles = temp
+	}
+	if err := os.MkdirAll(profiles, 0755); err != nil {
+		return err
+	}
+	client, server, err := benchmarkTLS()
+	if err != nil {
+		return err
+	}
+	traces, err := record(client, server, testutil.Payload())
+	if err != nil {
+		return err
+	}
+	names := [2]string{"client", "server"}
+	var paths [2]string
 	for i, name := range names {
-		report(name, runs[i], pmuError == nil)
+		paths[i] = filepath.Join(temp, name+".gob")
+		file, err := os.Create(paths[i])
+		if err != nil {
+			return err
+		}
+		err = errors.Join(gob.NewEncoder(file).Encode(traces[i]), file.Close())
+		if err != nil {
+			return err
+		}
 	}
+	memory, socket := make([]sample, n), make([]sample, n)
+	for i := range n {
+		for side, name := range names {
+			prefix := filepath.Join(profiles, fmt.Sprintf("memory-%d-%s", i+1, name))
+			memory[i][side], err = runWorker(mode, prefix, paths[side], name, "", nil)
+			if err != nil {
+				return fmt.Errorf("memory %s iteration %d: %w", name, i+1, err)
+			}
+		}
+		socket[i], err = loopback(mode, filepath.Join(profiles, fmt.Sprintf("loopback-%d", i+1)))
+		if err != nil {
+			return fmt.Errorf("loopback iteration %d: %w", i+1, err)
+		}
+	}
+	unit := "instructions"
+	if mode == "time" {
+		unit = "ns"
+	}
+	fmt.Printf("counter=%s iterations=%d unit=%s download_bytes=%d\n", mode, n, unit, testutil.Size)
+	fmt.Println("path\tscenario\tside\tmedian\tmin\tmedian_instructions_per_byte")
+	report("memory", unit, memory)
+	report("loopback", unit, socket)
+	return nil
 }

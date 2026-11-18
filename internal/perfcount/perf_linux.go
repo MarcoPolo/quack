@@ -15,14 +15,23 @@ type Counter struct{ fd int }
 
 // Open must be called with the measured goroutine locked to its OS thread.
 func Open() (*Counter, error) {
+	return open(0, 0)
+}
+
+// OpenProcess attaches before the target creates threads.
+func OpenProcess(pid int) (*Counter, error) {
+	return open(pid, unix.PerfBitInherit|unix.PerfBitInheritStat)
+}
+
+func open(pid int, extra uint64) (*Counter, error) {
 	attr := unix.PerfEventAttr{
 		Type:        unix.PERF_TYPE_HARDWARE,
 		Config:      unix.PERF_COUNT_HW_INSTRUCTIONS,
-		Bits:        unix.PerfBitDisabled | unix.PerfBitPinned | unix.PerfBitExcludeKernel | unix.PerfBitExcludeHv,
+		Bits:        unix.PerfBitDisabled | unix.PerfBitPinned | unix.PerfBitExcludeKernel | unix.PerfBitExcludeHv | extra,
 		Read_format: unix.PERF_FORMAT_TOTAL_TIME_ENABLED | unix.PERF_FORMAT_TOTAL_TIME_RUNNING,
 	}
 	attr.Size = uint32(unsafe.Sizeof(attr))
-	fd, err := unix.PerfEventOpen(&attr, 0, -1, -1, unix.PERF_FLAG_FD_CLOEXEC)
+	fd, err := unix.PerfEventOpen(&attr, pid, -1, -1, unix.PERF_FLAG_FD_CLOEXEC)
 	if err != nil {
 		return nil, fmt.Errorf("perf_event_open(PERF_COUNT_HW_INSTRUCTIONS): %w", err)
 	}
