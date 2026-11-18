@@ -44,14 +44,16 @@ The harness counts instructions per isolated role, including its TLS handshake g
 
 ## Interoperability status
 
-| Scenario | Verified status |
-| --- | --- |
-| In-memory handshake and 1 MiB transfer | Passed with normal delivery and injected Initial and stream loss |
-| quic-go v0.65.0, both client and server roles | Passed 1 MiB byte-for-byte in both directions over UDP loopback |
-| Local CLI | Passed 1 MiB with certificate verification and a separate 2/3/5 MiB multiplexed download with reduced starting receive windows |
-| Linux UDP batch and offload paths | Passed mmsg, GSO/GRO, and plain fallback tests |
-| Runner `handshake`, `transfer`, `multiplexing` | Endpoint dispatch implemented. Local UDP multiplexing passed with 2,000 streams on one connection and a second concurrent peer. Docker and the runner were unavailable for simulator verification |
-| Retry, ChaCha20-only negotiation, resumption, 0-RTT, runner key update, ECN, v2, rebinding, migration, HTTP/3 | Endpoint returns 127. Verified exit status locally |
-| quicly and Quinn | Interoperability untested |
+Run `interop/run-local.sh` on Linux with the local peers described in [INTEROP.md](INTEROP.md). The table is from the latest loopback run. Official quic-interop-runner verification using Docker and the ns-3 network simulator remains outstanding.
 
-The [runner endpoint](run_endpoint.sh) uses the simulator base image and its `/certs`, `/www`, and `/downloads` mounts. Build it with `docker build -t marco-quic:local .` in an environment with Docker. [QUIC Interop Runner endpoint contract](https://github.com/quic-interop/quic-interop-runner/blob/master/quic.md)
+| client -> server | handshake | transfer | multiplexing | chacha20 | retry | resumption | zerortt | keyupdate | v2 | http3 | close | transfer-lossy |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| ours → ours | pass | pass | pass | pass | pass | pass | pass | pass | unsupported | unsupported | pass | pass |
+| ours → quicly | pass | pass | pass | pass | pass | pass | pass | pass | unsupported | unsupported | pass | pass |
+| quicly → ours | pass | pass | pass | pass | pass | pass | pass | pass | unsupported | unsupported | pass | pass |
+| ours → quinn | pass | pass | pass | pass | pass | pass | pass | pass | unsupported | unsupported | pass | pass |
+| quinn → ours | pass | pass | pass | pass | pass | pass | pass | pass | unsupported | unsupported | pass | pass |
+| ours → quic-go | pass | pass | pass | pass | pass | pass | pass | pass | unsupported | unsupported | pass | pass |
+| quic-go → ours | pass | pass | pass | pass | pass | pass | pass | pass | unsupported | unsupported | pass | pass |
+
+The [runner endpoint](run_endpoint.sh) uses the simulator base image and its `/certs`, `/www`, `/downloads`, and `/logs` mounts. Build it with `docker build -t marco-quic:local .` in an environment with Docker. [QUIC Interop Runner endpoint contract](https://github.com/quic-interop/quic-interop-runner/blob/master/quic.md)
