@@ -141,3 +141,32 @@ The trace points to a receive stall during path validation. The regression test 
 The Go build, vet, tests, race tests and allocation tests passed. Established transfers reported zero allocations. The local socket matrix returned 73 passes, four peer-unsupported cells and seven project-unsupported cells. Its logs are in `/tmp/quic-interop.N9dR68pS`. The official runner was left untouched.
 
 Fresh `go run ./cmd/quicbench -counter=auto -n 15` Callgrind runs on `b93c93c` and `6317370` measured median download Ir/byte of 9.963 → 9.907 on loopback, 8.399 → 8.433 in memory, and 7.268 → 7.270 on jumbo loopback. Minimum total memory instructions were 8,756,220 → 8,755,408. The memory median moved by 0.40% while both per-role minima were identical.
+
+### m-quic as client
+
+The official image was `932b6ba`. The evidence is under `/workspace/quic-logs/qir/evidence-cli/<server>_m-quic/<test>/`. For the 0-RTT rows, the three test values are protected client 1-RTT bytes from the same deterministic workload with the image code, the branch at `832b264` (including `8ebd408`), and the short-request send ceiling plus the client CID change. The simulated responder verifies all 40 exchanges, delays Initial feedback by 25 ms, and models the observed replay volume. The official limit is 5,000 bytes across both connections.
+
+| Failure | Classification | Evidence | Fix commit |
+| --- | --- | --- | --- |
+| quic-go `zerortt` | OURS | The runner counted 11,021 early bytes and 5,856 1-RTT bytes. The capture has three padded client PMTU probes (1,200, 1,452 and 1,200 byte datagrams) and three early requests recovered at 1-RTT (streams 100, 104 and 108). Simulated protected payload with three early losses was 6,547 → 4,181 → 1,399 bytes. The CLI caps the send path at 1,200 bytes on both connections when all HQ paths fit comfortably and the caller leaves the ceiling at its default. | `8ebd408`, `a0fd2d5` |
+| Quinn `zerortt` | OURS | The runner counted 10,172 early bytes and 6,368 1-RTT bytes. It saw the same probe sizes and replayed streams as quic-go, plus three requests first sent at 1-RTT (streams 144, 148 and 152). The simulator models the same six-request recovery volume with six dropped early packets. Protected payload was 7,384 → 5,018 → 2,236 bytes. | `8ebd408`, `a0fd2d5` |
+| quic-go `rebind-port` | OURS | Eight client short-header packets reached the first new port (57607). No PATH_CHALLENGE followed. quic-go's path manager requires an unused client CID for the new path. It sent NEW_CONNECTION_ID to the client, and m-quic supplied no corresponding spare of its own. Both older revisions stall at the first port switch in the local relay. The fixed client completes three port switches and verifies the 10 MiB response byte-for-byte. | `235f267` |
+| quic-go `rebind-addr` | OURS | Seven client short-header packets reached 193.167.0.224:59022. The server continued sending to the old binding. The same spare-CID dependency and old/new relay result apply when the relay changes IP and port together. | `235f267` |
+| quicly `rebind-port` | OURS | Nine client short-header packets reached port 57607. Quicly logs `new_path`, `elicit_path_migration` and immediate `delete_path`. Its send path drops an alternate path if no remote CID is available. The traces contain no PATH_CHALLENGE. Both older revisions stall in the local relay. The fixed client completes three port switches and verifies the 10 MiB response. | `235f267` |
+| quicly `rebind-addr` | OURS | Eleven client short-header packets reached 193.167.0.224:59022. The peer logs the same immediate path deletion. The old/new relay results match the port case. | `235f267` |
+| quic-go `handshakecorruption` | PEER | The captures contain 50 authenticated client Initial CID pairs and 51 authenticated server Initial SCIDs on the server side. The two server SCIDs for source port 60618, `972c7daa` and `68a5f64d`, have the same client SCID `ccb7f3ec419617c9`. The first server Initial was corrupted on the way to the client. The next valid attempt elicited a new server SCID 5.995 seconds later, beyond quic-go's five-second handshake idle timeout. The runner counts server SCIDs. The deterministic corruption and peer-expiry simulation verifies a single client CID pair and two server SCIDs on the image, starting branch and final code. | — |
+| quicly `ipv6` | PEER | The pinned image's endpoint script binds quicly to `0.0.0.0:443`. Both captures contain ten 1,200-byte IPv6 client datagrams to port 443 and no UDP reply. Direct IPv6 loopback checks with the image, starting branch and final client downloaded byte-for-byte from quic-go on `[::1]` and timed out against the IPv4-only quicly bind. | — |
+
+The deterministic spare-CID test fails at the advertisement check on `932b6ba` and `832b264`. It passes on the fix for both IP and port rebinding, including a PATH_CHALLENGE sent using the spare CID, validation of the response on the new binding, and delivery of the response stream. Commit `6317370` addresses a server-side receive deadline during amplification-limited validation. This client-side failure occurs before the peer sends its challenge. Quinn passed both client rebinding cells in the original run.
+
+The relay verification uses a 10 MiB download and replaces the upstream UDP socket after forwarding 1, 3 and 6 MiB of server traffic. The address variant uses distinct loopback IPs. The client and downstream relay keep the same socket addresses. The relay discards traffic to the previous binding. Local verification leaves the official runner untouched.
+
+`go build ./...`, `go vet ./...`, `go test -count=1 ./...`, `go test -race -count=1 ./...` and `go test -count=1 -run Alloc -v ./...` passed. Established send/receive cycles reported zero allocations. `bash interop/run-local.sh` passed all 73 supported cells, with four peer-unsupported and seven project-unsupported cells. Logs are in `/tmp/quic-interop.fSlrNUaw`.
+
+Fresh `go run ./cmd/quicbench -counter=auto -n 15` runs used Callgrind. The before revision was `832b264` and the after revision was `94b06d8`.
+
+| Download path | Before median Ir/byte | After median Ir/byte |
+| --- | ---: | ---: |
+| Loopback | 10.105 | 9.981 |
+| In memory | 8.422 | 8.361 |
+| Jumbo loopback | 7.270 | 7.004 |
