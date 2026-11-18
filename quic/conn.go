@@ -1,0 +1,400 @@
+// Package quic implements a caller-driven QUIC v1 connection.
+package quic
+
+import (
+	"bytes"
+	"context"
+	"crypto/tls"
+	"encoding/binary"
+	"errors"
+	"io"
+)
+
+type Time int64
+
+const Never Time = 1<<63 - 1
+const DatagramSize = 1200
+const streamLimit = 4 << 20
+const maxStreams = 8
+const cryptoLimit = 32 << 10
+
+var ErrProtocol = errors.New("quic: protocol or capacity error")
+var ErrStream = errors.New("quic: unavailable stream")
+
+type Datagram struct{ Data []byte }
+
+type Config struct {
+	TLS *tls.Config
+	// Random supplies connection IDs and all TLS randomness.
+	Random io.Reader
+}
+
+type segment struct {
+	offset uint64
+	length uint16
+	stream uint8
+	kind   byte
+	fin    bool
+}
+type sentPacket struct {
+	pn   uint64
+	time Time
+	size int
+	body segment
+}
+type space struct {
+	rxNext, rxOld, txNext               packetKey
+	rxPhase, txPhase                    bool
+	phaseStart                          uint64
+	rx, tx                              packetKey
+	recv                                ranges
+	ack                                 bool
+	next, largestAck                    uint64 // largest acknowledged plus one
+	sent                                [512]sentPacket
+	retry                               [512]segment
+	retries                             int
+	cryptoIn, cryptoOut                 [cryptoLimit]byte
+	cryptoRanges                        ranges
+	cryptoRead, cryptoWrite, cryptoSent uint64
+	discarded                           bool
+}
+type stream struct {
+	id                                   uint64
+	in, out                              []byte
+	recv                                 ranges
+	read, write, sent                    uint64
+	final                                uint64
+	peerLimit                            uint64
+	opened, finish, finSent, finReceived bool
+}
+type Conn struct {
+	tls                                                *tls.QUICConn
+	server, ready, confirmed, handshakeDone, validated bool
+	local, remote, original                            [20]byte
+	localLen, remoteLen, originalLen                   int
+	gotRemote                                          bool
+	spaces                                             [3]space
+	streams                                            [maxStreams]stream
+	peerData, peerStream, peerBidi, dataSent           uint64
+	receivedBytes, sentBytes                           int
+	inFlight, cwnd, ssthresh                           int
+	recoveryStart, srtt, rttvar, minRTT, latestRTT     Time
+	cubicEpoch                                         Time
+	cubicMax, cubicOrigin, cubicK                      float64
+	renoWindow                                         float64
+	ptoCount                                           uint
+	ackExponent                                        uint
+	maxAckDelay                                        Time
+	probe                                              int
+	probeSpace                                         int
+	now                                                Time
+	err                                                error
+	scratch                                            [DatagramSize + 256]byte
+}
+
+func NewClient(cfg Config) (*Conn, error) { return newConn(cfg, nil, nil, false) }
+
+// NewServer reads the connection IDs from the first Initial. The caller
+// still needs to pass that datagram to Receive.
+func NewServer(cfg Config, initial []byte) (*Conn, error) {
+	if len(initial) < DatagramSize || initial[0]&0xf0 != 0xc0 {
+		return nil, ErrProtocol
+	}
+	_, dst, src, ok := longHeader(initial)
+	if !ok || len(dst) < 8 {
+		return nil, ErrProtocol
+	}
+	return newConn(cfg, dst, src, true)
+}
+
+func newConn(cfg Config, dst, src []byte, server bool) (*Conn, error) {
+	if cfg.TLS == nil || cfg.Random == nil {
+		return nil, ErrProtocol
+	}
+	c := &Conn{server: server, localLen: 8, cwnd: 10 * DatagramSize, ssthresh: 1 << 30, recoveryStart: -1, cubicEpoch: -1, ackExponent: 3, maxAckDelay: 25e6}
+	if _, err := io.ReadFull(cfg.Random, c.local[:c.localLen]); err != nil {
+		return nil, err
+	}
+	if !server {
+		c.originalLen = 8
+		if _, err := io.ReadFull(cfg.Random, c.original[:c.originalLen]); err != nil {
+			return nil, err
+		}
+		dst = c.original[:c.originalLen]
+		src = dst
+		c.validated = true
+	}
+	c.originalLen = copy(c.original[:], dst)
+	c.remoteLen = copy(c.remote[:], src)
+	c.gotRemote = server
+	clientKey, serverKey := initialSecrets(dst)
+	if server {
+		clientKey, serverKey = serverKey, clientKey
+	}
+	if err := c.spaces[0].tx.init(tls.TLS_AES_128_GCM_SHA256, clientKey); err != nil {
+		return nil, err
+	}
+	if err := c.spaces[0].rx.init(tls.TLS_AES_128_GCM_SHA256, serverKey); err != nil {
+		return nil, err
+	}
+	t := cfg.TLS.Clone()
+	t.Rand = cfg.Random
+	t.MinVersion = tls.VersionTLS13
+	t.SessionTicketsDisabled = true
+	tc := &tls.QUICConfig{TLSConfig: t}
+	if server {
+		c.tls = tls.QUICServer(tc)
+	} else {
+		c.tls = tls.QUICClient(tc)
+	}
+	c.tls.SetTransportParameters(c.parameters())
+	if err := c.tls.Start(context.Background()); err != nil {
+		return nil, err
+	}
+	if err := c.tlsEvents(); err != nil {
+		return nil, err
+	}
+	return c, nil
+}
+
+func (c *Conn) parameters() []byte {
+	var p []byte
+	if c.server {
+		p = append(p, 0, byte(c.originalLen))
+		p = append(p, c.original[:c.originalLen]...)
+	}
+	p = append(p, 15, byte(c.localLen))
+	p = append(p, c.local[:c.localLen]...)
+	for _, param := range [...]struct{ id, value uint64 }{
+		{1, 30000}, {3, DatagramSize}, {4, maxStreams * streamLimit}, {5, streamLimit}, {6, streamLimit},
+		{8, maxStreams}, {9, 0}, {10, 3}, {11, 0}, {14, 2},
+	} {
+		var buf [8]byte
+		v := varint(buf[:0], param.value)
+		p = varint(p, param.id)
+		p = varint(p, uint64(len(v)))
+		p = append(p, v...)
+	}
+	return append(p, 12, 0)
+}
+func (c *Conn) peerParameters(p []byte) error {
+	r := reader{b: p}
+	var seen uint64
+	for len(r.b) > 0 && !r.bad {
+		id := r.v()
+		data := r.take(r.v())
+		if id < 64 {
+			bit := uint64(1) << id
+			if seen&bit != 0 {
+				return ErrProtocol
+			}
+			seen |= bit
+		}
+		switch id {
+		case 0:
+			if c.server || !bytes.Equal(data, c.original[:c.originalLen]) {
+				return ErrProtocol
+			}
+		case 15:
+			if !bytes.Equal(data, c.remote[:c.remoteLen]) {
+				return ErrProtocol
+			}
+		case 4, 5, 6, 8, 10, 11:
+			v := reader{b: data}
+			n := v.v()
+			if v.bad || len(v.b) != 0 {
+				return ErrProtocol
+			}
+			switch id {
+			case 4:
+				c.peerData = n
+			case 5:
+				if c.server {
+					c.peerStream = n
+				}
+			case 6:
+				if !c.server {
+					c.peerStream = n
+				}
+			case 8:
+				c.peerBidi = n
+			case 10:
+				if n > 20 {
+					return ErrProtocol
+				}
+				c.ackExponent = uint(n)
+			case 11:
+				if n >= 1<<14 {
+					return ErrProtocol
+				}
+				c.maxAckDelay = Time(n) * 1e6
+			}
+		}
+	}
+	if r.bad || seen&(1<<15) == 0 || (!c.server && seen&1 == 0) {
+		return ErrProtocol
+	}
+	return nil
+}
+func levelIndex(l tls.QUICEncryptionLevel) int {
+	switch l {
+	case tls.QUICEncryptionLevelInitial:
+		return 0
+	case tls.QUICEncryptionLevelHandshake:
+		return 1
+	case tls.QUICEncryptionLevelApplication:
+		return 2
+	default:
+		return -1
+	}
+}
+
+var levels = [...]tls.QUICEncryptionLevel{tls.QUICEncryptionLevelInitial, tls.QUICEncryptionLevelHandshake, tls.QUICEncryptionLevelApplication}
+
+func (c *Conn) tlsEvents() error {
+	for {
+		e := c.tls.NextEvent()
+		switch e.Kind {
+		case tls.QUICNoEvent:
+			return nil
+		case tls.QUICSetReadSecret, tls.QUICSetWriteSecret:
+			i := levelIndex(e.Level)
+			if i < 0 {
+				continue
+			}
+			key := &c.spaces[i].rx
+			if e.Kind == tls.QUICSetWriteSecret {
+				key = &c.spaces[i].tx
+			}
+			if err := key.init(e.Suite, e.Data); err != nil {
+				return err
+			}
+			if i == 2 {
+				next := &c.spaces[i].rxNext
+				if e.Kind == tls.QUICSetWriteSecret {
+					next = &c.spaces[i].txNext
+				}
+				if err := key.next(next); err != nil {
+					return err
+				}
+			}
+		case tls.QUICWriteData:
+			i := levelIndex(e.Level)
+			if i < 0 {
+				return ErrProtocol
+			}
+			s := &c.spaces[i]
+			if len(e.Data) > len(s.cryptoOut)-int(s.cryptoWrite) {
+				return ErrProtocol
+			}
+			s.cryptoWrite += uint64(copy(s.cryptoOut[s.cryptoWrite:], e.Data))
+		case tls.QUICTransportParameters:
+			if err := c.peerParameters(e.Data); err != nil {
+				return err
+			}
+		case tls.QUICHandshakeDone:
+			c.ready = true
+			if c.server {
+				c.confirmed = true
+				c.handshakeDone = true
+				c.discard(1)
+			}
+		case tls.QUICTransportParametersRequired:
+			return ErrProtocol
+		}
+	}
+}
+func (c *Conn) Ready() bool     { return c.ready }
+func (c *Conn) Confirmed() bool { return c.confirmed }
+func (c *Conn) Err() error      { return c.err }
+func (c *Conn) LocalID() []byte { return c.local[:c.localLen:c.localLen] }
+func (c *Conn) OpenStream() (uint64, error) {
+	if c.server || !c.ready {
+		return 0, ErrStream
+	}
+	for i := range c.streams {
+		if uint64(i) >= c.peerBidi {
+			break
+		}
+		s := &c.streams[i]
+		if !s.opened {
+			c.initStream(s, uint64(i)*4)
+			return s.id, nil
+		}
+	}
+	return 0, ErrStream
+}
+func (c *Conn) initStream(s *stream, id uint64) {
+	s.id = id
+	s.opened = true
+	s.in = make([]byte, streamLimit)
+	s.out = make([]byte, streamLimit)
+}
+func (c *Conn) streamFor(id uint64) *stream {
+	if id%4 != 0 || id/4 >= maxStreams {
+		return nil
+	}
+	return &c.streams[id/4]
+}
+func (c *Conn) StreamOpen(id uint64) bool { s := c.streamFor(id); return s != nil && s.opened }
+func (c *Conn) Write(id uint64, p []byte, fin bool) (int, error) {
+	s := c.streamFor(id)
+	if s == nil || !s.opened || s.finish || len(p) > len(s.out)-int(s.write) {
+		return 0, ErrStream
+	}
+	n := copy(s.out[s.write:], p)
+	s.write += uint64(n)
+	s.finish = fin
+	return n, nil
+}
+func (c *Conn) Read(id uint64, p []byte) (int, bool) {
+	s := c.streamFor(id)
+	if s == nil || !s.opened {
+		return 0, false
+	}
+	end := s.recv.contiguous()
+	n := copy(p, s.in[s.read:end])
+	s.read += uint64(n)
+	return n, s.finReceived && s.read == s.final
+}
+
+func longHeader(b []byte) (int, []byte, []byte, bool) {
+	if len(b) < 7 || binary.BigEndian.Uint32(b[1:5]) != 1 {
+		return 0, nil, nil, false
+	}
+	r := reader{b: b[5:]}
+	n := r.take(1)[0]
+	if n > 20 {
+		return 0, nil, nil, false
+	}
+	dst := r.take(uint64(n))
+	p := r.take(1)
+	if p == nil || p[0] > 20 {
+		return 0, nil, nil, false
+	}
+	src := r.take(uint64(p[0]))
+	return len(b) - len(r.b), dst, src, !r.bad
+}
+
+// Close releases the TLS handshake driver, including on an abandoned handshake.
+func (c *Conn) Close() error { return c.tls.Close() }
+
+// Pending reports whether this connection has outstanding send work.
+func (c *Conn) Pending() bool {
+	if c.inFlight != 0 || c.handshakeDone {
+		return true
+	}
+	for i := range c.spaces {
+		s := &c.spaces[i]
+		if !s.discarded && (s.ack || s.retries != 0 || s.cryptoSent < s.cryptoWrite) {
+			return true
+		}
+	}
+	for i := range c.streams {
+		s := &c.streams[i]
+		if s.opened && (s.sent < s.write || s.finish && !s.finSent) {
+			return true
+		}
+	}
+	return false
+}

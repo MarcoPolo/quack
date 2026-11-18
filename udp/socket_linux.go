@@ -1,0 +1,295 @@
+//go:build linux
+
+package udp
+
+import (
+	"encoding/binary"
+	"errors"
+	"net"
+	"net/netip"
+	"runtime"
+	"syscall"
+	"unsafe"
+
+	"golang.org/x/sys/unix"
+
+	"github.com/marco/quic/quic"
+)
+
+const groBufferSize = 64 << 10
+const maxGSOSegments = 16
+
+type multiHeader struct {
+	header unix.Msghdr
+	length uint32
+	// Struct alignment supplies the trailing padding on 64-bit kernels.
+}
+type linuxSocket struct {
+	plainSocket
+	raw                            syscall.RawConn
+	to                             unix.RawSockaddrAny
+	toLen                          uint32
+	gsoTo                          unix.Sockaddr
+	sendBatch, recvBatch, gso, gro bool
+	vec                            [batchSize]unix.Iovec
+	messages                       [batchSize]multiHeader
+	from                           [batchSize]unix.RawSockaddrAny
+	oob                            [batchSize][32]byte
+	groData                        [batchSize][]byte
+	gsoData                        [maxGSOSegments * quic.DatagramSize]byte
+	cursor, queued, offset         int
+}
+
+func newSocket(conn *net.UDPConn, peer netip.AddrPort) (*linuxSocket, error) {
+	s := &linuxSocket{plainSocket: plainSocket{conn: conn, peer: peer}}
+	raw, err := conn.SyscallConn()
+	if err != nil {
+		return s, nil
+	}
+	var ipv6 bool
+	var familyKnown bool
+	if err := raw.Control(func(fd uintptr) {
+		addr, e := unix.Getsockname(int(fd))
+		switch addr.(type) {
+		case *unix.SockaddrInet4:
+			familyKnown = true
+		case *unix.SockaddrInet6:
+			familyKnown = true
+			ipv6 = true
+		}
+		if e == nil && familyKnown {
+			s.gro = unix.SetsockoptInt(int(fd), unix.IPPROTO_UDP, unix.UDP_GRO, 1) == nil
+		}
+	}); err != nil || !familyKnown {
+		return s, nil
+	}
+	if ipv6 {
+		var zone uint32
+		if name := peer.Addr().Zone(); name != "" {
+			nic, err := net.InterfaceByName(name)
+			if err != nil {
+				return nil, err
+			}
+			zone = uint32(nic.Index)
+		}
+		ip := peer.Addr().As16()
+		addr := (*unix.RawSockaddrInet6)(unsafe.Pointer(&s.to))
+		addr.Family = unix.AF_INET6
+		addr.Addr = ip
+		addr.Scope_id = zone
+		networkPort(&addr.Port, peer.Port())
+		s.toLen = unix.SizeofSockaddrInet6
+		s.gsoTo = &unix.SockaddrInet6{Port: int(peer.Port()), Addr: ip, ZoneId: zone}
+	} else {
+		if !peer.Addr().Is4() {
+			return s, nil
+		}
+		ip := peer.Addr().As4()
+		addr := (*unix.RawSockaddrInet4)(unsafe.Pointer(&s.to))
+		addr.Family = unix.AF_INET
+		addr.Addr = ip
+		networkPort(&addr.Port, peer.Port())
+		s.toLen = unix.SizeofSockaddrInet4
+		s.gsoTo = &unix.SockaddrInet4{Port: int(peer.Port()), Addr: ip}
+	}
+	s.raw = raw
+	s.sendBatch, s.recvBatch, s.gso = true, true, true
+	if s.gro {
+		for i := range s.groData {
+			s.groData[i] = make([]byte, groBufferSize)
+		}
+	}
+	return s, nil
+}
+func networkPort(dst *uint16, port uint16) {
+	binary.BigEndian.PutUint16((*[2]byte)(unsafe.Pointer(dst))[:], port)
+}
+func readPort(src *uint16) uint16 { return binary.BigEndian.Uint16((*[2]byte)(unsafe.Pointer(src))[:]) }
+func address(raw *unix.RawSockaddrAny) netip.AddrPort {
+	switch raw.Addr.Family {
+	case unix.AF_INET:
+		a := (*unix.RawSockaddrInet4)(unsafe.Pointer(raw))
+		return netip.AddrPortFrom(netip.AddrFrom4(a.Addr), readPort(&a.Port))
+	case unix.AF_INET6:
+		a := (*unix.RawSockaddrInet6)(unsafe.Pointer(raw))
+		ip := netip.AddrFrom16(a.Addr).Unmap()
+		if a.Scope_id != 0 {
+			if nic, err := net.InterfaceByIndex(int(a.Scope_id)); err == nil {
+				ip = ip.WithZone(nic.Name)
+			}
+		}
+		return netip.AddrPortFrom(ip, readPort(&a.Port))
+	default:
+		return netip.AddrPort{}
+	}
+}
+func unsupported(err error) bool {
+	return errors.Is(err, unix.ENOSYS) || errors.Is(err, unix.EOPNOTSUPP) || errors.Is(err, unix.EINVAL) || errors.Is(err, unix.ENOPROTOOPT) || errors.Is(err, unix.EIO) || errors.Is(err, unix.EPERM)
+}
+func (s *linuxSocket) send(out []quic.Datagram) error {
+	for len(out) > 0 {
+		size := len(out[0].Data)
+		n := 1
+		for n < min(len(out), maxGSOSegments) && len(out[n].Data) == size {
+			n++
+		}
+		if s.gso && n > 1 {
+			if err := s.sendGSO(out[:n], size); err == nil {
+				out = out[n:]
+				continue
+			} else if !unsupported(err) {
+				return err
+			}
+			s.gso = false
+		}
+		if !s.sendBatch {
+			return s.plainSocket.send(out)
+		}
+		n, err := s.sendMessages(out)
+		if unsupported(err) {
+			s.sendBatch = false
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		out = out[n:]
+	}
+	return nil
+}
+func (s *linuxSocket) sendGSO(out []quic.Datagram, size int) error {
+	var oob [32]byte
+	h := (*unix.Cmsghdr)(unsafe.Pointer(&oob[0]))
+	h.SetLen(unix.CmsgLen(2))
+	h.Level = unix.IPPROTO_UDP
+	h.Type = unix.UDP_SEGMENT
+	binary.NativeEndian.PutUint16(oob[unix.CmsgLen(0):], uint16(size))
+	for i, d := range out {
+		copy(s.gsoData[i*size:], d.Data)
+	}
+	var op error
+	err := s.raw.Write(func(fd uintptr) bool {
+		_, op = unix.SendmsgN(int(fd), s.gsoData[:len(out)*size], oob[:unix.CmsgSpace(2)], s.gsoTo, unix.MSG_DONTWAIT)
+		return op != unix.EAGAIN && op != unix.EINTR
+	})
+	if err != nil {
+		return err
+	}
+	return op
+}
+func (s *linuxSocket) sendMessages(out []quic.Datagram) (int, error) {
+	for i, d := range out {
+		s.vec[i].Base = &d.Data[0]
+		s.vec[i].SetLen(len(d.Data))
+		h := unix.Msghdr{Name: (*byte)(unsafe.Pointer(&s.to)), Namelen: s.toLen, Iov: &s.vec[i]}
+		h.SetIovlen(1)
+		s.messages[i] = multiHeader{header: h}
+	}
+	return s.mmsg(false, len(out))
+}
+func (s *linuxSocket) receive(in *batch) (int, error) {
+	for {
+		if s.cursor < s.queued {
+			if n := s.unpack(in); n > 0 {
+				return n, nil
+			}
+		}
+		if !s.recvBatch {
+			if s.gro {
+				if err := s.raw.Control(func(fd uintptr) { unix.SetsockoptInt(int(fd), unix.IPPROTO_UDP, unix.UDP_GRO, 0) }); err != nil {
+					return 0, err
+				}
+				s.gro = false
+			}
+			return s.plainSocket.receive(in)
+		}
+		for i := range s.vec {
+			p := in.storage[i][:]
+			if s.gro {
+				p = s.groData[i]
+			}
+			s.vec[i].Base = &p[0]
+			s.vec[i].SetLen(len(p))
+			h := unix.Msghdr{Name: (*byte)(unsafe.Pointer(&s.from[i])), Namelen: unix.SizeofSockaddrAny, Iov: &s.vec[i]}
+			h.SetIovlen(1)
+			if s.gro {
+				h.Control = &s.oob[i][0]
+				h.SetControllen(len(s.oob[i]))
+			}
+			s.messages[i] = multiHeader{header: h}
+		}
+		n, err := s.mmsg(true, batchSize)
+		if unsupported(err) {
+			s.recvBatch = false
+			continue
+		}
+		if err != nil {
+			return 0, err
+		}
+		s.cursor, s.queued, s.offset = 0, n, 0
+	}
+}
+func (s *linuxSocket) unpack(in *batch) int {
+	n := 0
+	for n < batchSize && s.cursor < s.queued {
+		i := s.cursor
+		m := &s.messages[i]
+		size := int(m.length)
+		if size == 0 || m.header.Flags&(unix.MSG_TRUNC|unix.MSG_CTRUNC) != 0 {
+			s.cursor++
+			s.offset = 0
+			continue
+		}
+		var p []byte
+		stride := size
+		if s.gro {
+			p = s.groData[i][:size]
+			if int(m.header.Controllen) >= unix.CmsgLen(2) {
+				h := (*unix.Cmsghdr)(unsafe.Pointer(&s.oob[i][0]))
+				if h.Level == unix.IPPROTO_UDP && h.Type == unix.UDP_GRO {
+					if v := int(binary.NativeEndian.Uint16(s.oob[i][unix.CmsgLen(0):])); v > 0 {
+						stride = v
+					}
+				}
+			}
+		}
+		if !s.gro {
+			p = in.storage[i][:size]
+		}
+		peer := address(&s.from[i])
+		for n < batchSize && s.offset < size {
+			end := min(size, s.offset+stride)
+			in.addresses[n] = peer
+			in.packets[n].Data = p[s.offset:end]
+			n++
+			s.offset = end
+		}
+		if s.offset == size {
+			s.cursor++
+			s.offset = 0
+		}
+	}
+	return n
+}
+func (s *linuxSocket) mmsg(read bool, count int) (int, error) {
+	wait := s.raw.Write
+	op := uintptr(unix.SYS_SENDMMSG)
+	if read {
+		wait = s.raw.Read
+		op = unix.SYS_RECVMMSG
+	}
+	var n uintptr
+	var errno syscall.Errno
+	err := wait(func(fd uintptr) bool {
+		n, _, errno = unix.Syscall6(op, fd, uintptr(unsafe.Pointer(&s.messages[0])), uintptr(count), unix.MSG_DONTWAIT, 0, 0)
+		runtime.KeepAlive(s)
+		return errno != unix.EAGAIN && errno != unix.EINTR
+	})
+	if err != nil {
+		return 0, err
+	}
+	if errno != 0 {
+		return 0, errno
+	}
+	return int(n), nil
+}

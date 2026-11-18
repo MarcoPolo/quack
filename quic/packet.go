@@ -1,0 +1,355 @@
+package quic
+
+import "encoding/binary"
+
+// Receive processes a batch. Datagram storage may be reused immediately.
+func (c *Conn) Receive(now Time, batch []Datagram) error {
+	if c.err != nil {
+		return c.err
+	}
+	c.now = now
+	for _, d := range batch {
+		c.receivedBytes += len(d.Data)
+		for b := d.Data; len(b) > 0; {
+			n, err := c.receivePacket(b)
+			if err != nil {
+				c.err = err
+				return err
+			}
+			if n <= 0 {
+				break
+			}
+			b = b[n:]
+		}
+	}
+	return nil
+}
+func (c *Conn) receivePacket(b []byte) (int, error) {
+	i, off, end := 2, 1+c.localLen, len(b)
+	var src []byte
+	if b[0]&0x80 != 0 {
+		var dst []byte
+		var ok bool
+		off, dst, src, ok = longHeader(b)
+		if !ok {
+			return 0, nil
+		}
+		switch b[0] & 0x30 {
+		case 0:
+			i = 0
+		case 0x20:
+			i = 1
+		default:
+			return 0, nil
+		}
+		if !equalCID(dst, c.local[:c.localLen]) && !(c.server && i == 0 && equalCID(dst, c.original[:c.originalLen])) {
+			return 0, nil
+		}
+		r := reader{b: b[off:]}
+		if i == 0 {
+			r.take(r.v())
+		}
+		n := r.v()
+		if r.bad || n > uint64(len(r.b)) {
+			return 0, nil
+		}
+		off = len(b) - len(r.b)
+		end = off + int(n)
+	} else if len(b) < off || !equalCID(b[1:off], c.local[:c.localLen]) {
+		return 0, nil
+	}
+	s := &c.spaces[i]
+	if s.discarded || s.rx.aead == nil || end > len(c.scratch) || end < off+20 {
+		return end, nil
+	}
+	p := c.scratch[:end]
+	copy(p, b[:end])
+	mask := s.rx.headerMask(p[off+4 : off+20])
+	bits := byte(0x1f)
+	if i != 2 {
+		bits = 0xf
+	}
+	p[0] ^= mask[0] & bits
+	n := int(p[0]&3) + 1
+	var truncated uint64
+	for j := 0; j < n; j++ {
+		p[off+j] ^= mask[j+1]
+		truncated = truncated<<8 | uint64(p[off+j])
+	}
+	var expected uint64
+	if s.recv.n > 0 {
+		expected = s.recv.a[s.recv.n-1].end
+	}
+	pn := decodePN(expected, truncated, uint(n*8))
+	if s.recv.contains(pn) {
+		return end, nil
+	}
+	h := p[:off+n]
+	key := &s.rx
+	update := false
+	if i == 2 && (p[0]&4 != 0) != s.rxPhase {
+		if pn < s.phaseStart {
+			key = &s.rxOld
+		} else {
+			key = &s.rxNext
+			update = true
+		}
+	}
+	if key.aead == nil {
+		return end, nil
+	}
+	data, err := key.aead.Open(p[off+n:off+n], key.packetNonce(pn), p[off+n:], h)
+	if err != nil {
+		return end, nil
+	}
+	if (i == 2 && p[0]&0x18 != 0) || (i != 2 && p[0]&0x0c != 0) {
+		return end, ErrProtocol
+	}
+	if update {
+		if !c.confirmed || pn < expected {
+			return end, ErrProtocol
+		}
+		s.rxOld, s.rx = s.rx, s.rxNext
+		s.rxPhase = !s.rxPhase
+		s.phaseStart = pn
+		if err := s.rx.next(&s.rxNext); err != nil {
+			return end, err
+		}
+		if s.txPhase != s.rxPhase {
+			s.tx = s.txNext
+			s.txPhase = s.rxPhase
+			if err := s.tx.next(&s.txNext); err != nil {
+				return end, err
+			}
+		}
+	}
+	if !c.gotRemote && i == 0 {
+		c.remoteLen = copy(c.remote[:], src)
+		c.gotRemote = true
+	}
+	if c.server && i == 1 {
+		c.validated = true
+		c.discard(0)
+	}
+	if !s.recv.add(pn, pn+1) {
+		return end, ErrProtocol
+	}
+	eliciting, err := c.frames(i, data)
+	if !s.discarded {
+		s.ack = s.ack || eliciting
+	}
+	return end, err
+}
+func equalCID(a, b []byte) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i, v := range a {
+		if v != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// Send writes datagrams into entries with at least DatagramSize capacity.
+// The resulting Data slices are valid until the caller reuses the buffers.
+func (c *Conn) Send(now Time, out []Datagram) int {
+	if c.err != nil {
+		return 0
+	}
+	c.now = now
+	for j := range out {
+		if cap(out[j].Data) < DatagramSize {
+			return j
+		}
+		if c.server && !c.validated && c.sentBytes+DatagramSize > 3*c.receivedBytes {
+			return j
+		}
+		written := false
+		for i := range c.spaces {
+			if n := c.sendPacket(i, out[j].Data[:0]); n > 0 {
+				out[j].Data = out[j].Data[:n]
+				c.sentBytes += n
+				written = true
+				break
+			}
+		}
+		if !written {
+			return j
+		}
+	}
+	return len(out)
+}
+func (c *Conn) sendPacket(i int, b []byte) int {
+	s := &c.spaces[i]
+	if s.discarded || s.tx.aead == nil {
+		return 0
+	}
+	var body segment
+	var slot *sentPacket
+	probing := c.probe > 0 && c.probeSpace == i
+	if c.inFlight+DatagramSize <= c.cwnd || probing {
+		for j := range s.sent {
+			if s.sent[j].size == 0 {
+				slot = &s.sent[j]
+				break
+			}
+		}
+		if slot != nil {
+			body = c.nextSegment(i, probing)
+		}
+	}
+	if !s.ack && body.kind == 0 {
+		return 0
+	}
+	if i != 2 {
+		first := byte(0xc3)
+		if i == 1 {
+			first = 0xe3
+		}
+		b = append(b, first, 0, 0, 0, 1, byte(c.remoteLen))
+		b = append(b, c.remote[:c.remoteLen]...)
+		b = append(b, byte(c.localLen))
+		b = append(b, c.local[:c.localLen]...)
+		if i == 0 {
+			b = append(b, 0)
+		}
+		b = append(b, 0, 0)
+	} else {
+		first := byte(0x43)
+		if s.txPhase {
+			first |= 4
+		}
+		b = append(b, first)
+		b = append(b, c.remote[:c.remoteLen]...)
+	}
+	off := len(b)
+	pn := s.next
+	s.next++
+	b = binary.BigEndian.AppendUint32(b, uint32(pn))
+	if s.ack {
+		b = appendAck(b, &s.recv)
+		s.ack = false
+	}
+	b = c.appendSegment(i, b, body)
+	if i == 0 && (!c.server || body.kind != 0) {
+		for len(b) < DatagramSize-16 {
+			b = append(b, 0)
+		}
+	}
+	if i != 2 {
+		binary.BigEndian.PutUint16(b[off-2:off], 0x4000|uint16(len(b)-off+16))
+	}
+	b = s.tx.aead.Seal(b[:off+4], s.tx.packetNonce(pn), b[off+4:], b[:off+4])
+	mask := s.tx.headerMask(b[off+4 : off+20])
+	bits := byte(0xf)
+	if i == 2 {
+		bits = 0x1f
+	}
+	b[0] ^= mask[0] & bits
+	for j := 0; j < 4; j++ {
+		b[off+j] ^= mask[j+1]
+	}
+	if body.kind != 0 {
+		*slot = sentPacket{pn: pn, time: c.now, size: len(b), body: body}
+		c.inFlight += len(b)
+		if probing {
+			c.probe--
+		}
+	}
+	if !c.server && i == 1 {
+		c.discard(0)
+	}
+	return len(b)
+}
+func appendAck(b []byte, s *ranges) []byte {
+	last := s.a[s.n-1]
+	// Keep the ACK frame bounded so there is always room for a segment.
+	n := min(s.n, 8)
+	b = append(b, 2)
+	b = varint(b, last.end-1)
+	b = append(b, 0, byte(n-1))
+	b = varint(b, last.end-last.start-1)
+	for i := s.n - 2; i >= s.n-n; i-- {
+		p := s.a[i]
+		b = varint(b, last.start-p.end-1)
+		b = varint(b, p.end-p.start-1)
+		last = p
+	}
+	return b
+}
+func (c *Conn) nextSegment(i int, probing bool) segment {
+	s := &c.spaces[i]
+	if s.retries > 0 {
+		s.retries--
+		return s.retry[s.retries]
+	}
+	if s.cryptoSent < s.cryptoWrite {
+		n := min(950, s.cryptoWrite-s.cryptoSent)
+		p := segment{kind: 6, offset: s.cryptoSent, length: uint16(n)}
+		s.cryptoSent += n
+		return p
+	}
+	if i == 2 {
+		if c.handshakeDone {
+			c.handshakeDone = false
+			return segment{kind: 0x1e}
+		}
+		for j := range c.streams {
+			t := &c.streams[j]
+			if !t.opened || t.finSent {
+				continue
+			}
+			limit := min(t.write, max(c.peerStream, t.peerLimit))
+			n := min(950, limit-t.sent, c.peerData-c.dataSent)
+			fin := t.finish && t.sent+n == t.write
+			if n == 0 && !fin {
+				continue
+			}
+			p := segment{kind: 8, stream: uint8(j), offset: t.sent, length: uint16(n), fin: fin}
+			t.sent += n
+			c.dataSent += n
+			t.finSent = fin
+			return p
+		}
+	}
+	if probing {
+		var oldest *sentPacket
+		for j := range s.sent {
+			p := &s.sent[j]
+			if p.size != 0 && (oldest == nil || p.pn < oldest.pn) {
+				oldest = p
+			}
+		}
+		if oldest != nil {
+			return oldest.body
+		}
+		return segment{kind: 1}
+	}
+	return segment{}
+}
+func (c *Conn) appendSegment(i int, b []byte, p segment) []byte {
+	switch p.kind {
+	case 0:
+		return b
+	case 6:
+		b = append(b, 6)
+		b = varint(b, p.offset)
+		b = varint(b, uint64(p.length))
+		return append(b, c.spaces[i].cryptoOut[p.offset:p.offset+uint64(p.length)]...)
+	case 8:
+		s := &c.streams[p.stream]
+		typ := byte(0xe)
+		if p.fin {
+			typ |= 1
+		}
+		b = append(b, typ)
+		b = varint(b, s.id)
+		b = varint(b, p.offset)
+		b = varint(b, uint64(p.length))
+		return append(b, s.out[p.offset:p.offset+uint64(p.length)]...)
+	default:
+		return append(b, p.kind)
+	}
+}

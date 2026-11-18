@@ -1,0 +1,126 @@
+package quic
+
+func (c *Conn) frames(i int, data []byte) (bool, error) {
+	r := reader{b: data}
+	eliciting := false
+	for len(r.b) > 0 && !r.bad {
+		typ := r.v()
+		switch {
+		case typ == 0:
+			continue
+		case typ == 2 || typ == 3:
+			if err := c.acknowledge(i, &r, typ == 3); err != nil {
+				return false, err
+			}
+			continue
+		case typ == 0x1c || typ == 0x1d:
+			return false, ErrProtocol
+		case typ == 1:
+		case typ == 6:
+			offset := r.v()
+			p := r.take(r.v())
+			s := &c.spaces[i]
+			end := offset + uint64(len(p))
+			if r.bad || end > cryptoLimit || !s.cryptoRanges.add(offset, end) {
+				return false, ErrProtocol
+			}
+			copy(s.cryptoIn[max(offset, s.cryptoRead):max(end, s.cryptoRead)], p[min(uint64(len(p)), max(offset, s.cryptoRead)-offset):])
+			if until := s.cryptoRanges.contiguous(); until > s.cryptoRead {
+				if err := c.tls.HandleData(levels[i], s.cryptoIn[s.cryptoRead:until]); err != nil {
+					return false, err
+				}
+				s.cryptoRead = until
+				if err := c.tlsEvents(); err != nil {
+					return false, err
+				}
+			}
+		case i != 2:
+			return false, ErrProtocol
+		case typ >= 8 && typ <= 15:
+			id := r.v()
+			var offset uint64
+			if typ&4 != 0 {
+				offset = r.v()
+			}
+			n := uint64(len(r.b))
+			if typ&2 != 0 {
+				n = r.v()
+			}
+			p := r.take(n)
+			s := c.streamFor(id)
+			end := offset + uint64(len(p))
+			if r.bad || s == nil || end > streamLimit {
+				return false, ErrProtocol
+			}
+			if !s.opened {
+				if !c.server {
+					return false, ErrProtocol
+				}
+				c.initStream(s, id)
+			}
+			if s.finReceived && (end > s.final || typ&1 != 0 && end != s.final) {
+				return false, ErrProtocol
+			}
+			if typ&1 != 0 {
+				if s.recv.n > 0 && s.recv.a[s.recv.n-1].end > end {
+					return false, ErrProtocol
+				}
+				s.finReceived = true
+				s.final = end
+			}
+			if !s.recv.add(offset, end) {
+				return false, ErrProtocol
+			}
+			if end > s.read {
+				start := max(offset, s.read)
+				copy(s.in[start:end], p[start-offset:])
+			}
+		case typ == 0x10:
+			c.peerData = max(c.peerData, r.v())
+		case typ == 0x11:
+			id := r.v()
+			n := r.v()
+			if c.streamFor(id) != nil {
+				s := c.streamFor(id)
+				s.peerLimit = max(s.peerLimit, n)
+			}
+		case typ == 0x12:
+			c.peerBidi = max(c.peerBidi, r.v())
+		case typ == 0x13 || typ == 0x14 || typ == 0x16 || typ == 0x17:
+			r.v()
+		case typ == 0x15:
+			r.v()
+			r.v()
+		case typ == 0x18:
+			r.v()
+			r.v()
+			n := r.take(1)
+			if n == nil || n[0] == 0 || n[0] > 20 {
+				return false, ErrProtocol
+			}
+			r.take(uint64(n[0]) + 16)
+		case typ == 0x19:
+			r.v()
+		case typ == 0x1a || typ == 0x1b:
+			r.take(8)
+		case typ == 7:
+			if c.server {
+				return false, ErrProtocol
+			}
+			r.take(r.v())
+		case typ == 0x1e:
+			if c.server {
+				return false, ErrProtocol
+			}
+			c.confirmed = true
+			c.discard(1)
+		default:
+			return false, ErrProtocol
+		}
+		eliciting = true
+	}
+	if r.bad {
+		return false, ErrProtocol
+	}
+	return eliciting, nil
+}

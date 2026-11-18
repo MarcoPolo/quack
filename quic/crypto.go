@@ -15,6 +15,8 @@ import (
 )
 
 type packetKey struct {
+	secret [48]byte
+	suite  uint16
 	aead   cipher.AEAD
 	hp     cipher.Block
 	chacha [32]byte
@@ -38,6 +40,8 @@ func expand(h func() hash.Hash, secret []byte, label string, n int) []byte {
 	return out
 }
 func (k *packetKey) init(suite uint16, secret []byte) error {
+	k.suite = suite
+	copy(k.secret[:], secret)
 	h := sha256.New
 	n := 16
 	if suite == tls.TLS_AES_256_GCM_SHA384 {
@@ -104,4 +108,19 @@ func decodePN(expected, truncated uint64, bits uint) uint64 {
 		return pn - window
 	}
 	return pn
+}
+
+func (k *packetKey) next(dst *packetKey) error {
+	h := sha256.New
+	n := 32
+	if k.suite == tls.TLS_AES_256_GCM_SHA384 {
+		h = sha512.New384
+		n = 48
+	}
+	if err := dst.init(k.suite, expand(h, k.secret[:n], "quic ku", n)); err != nil {
+		return err
+	}
+	// Header protection remains constant across 1-RTT key phases.
+	dst.hp, dst.chacha = k.hp, k.chacha
+	return nil
 }
