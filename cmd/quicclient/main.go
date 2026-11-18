@@ -39,7 +39,18 @@ func main() {
 	}
 	session := flag.String("session", "", "use two connections with resumption or zerortt")
 	chacha := flag.Bool("chacha20", false, "offer only ChaCha20 for TLS 1.3")
+	trace := flag.Bool("trace", false, "log interop connection state")
+	v2 := flag.Bool("v2", false, "offer compatible negotiation from QUIC v1 to v2")
+	startV2 := flag.Bool("start-v2", false, "start directly with QUIC v2")
 	flag.Parse()
+	transport := quic.Config{EnableVersion2: *v2 || *startV2, StartVersion2: *startV2}
+	options := udp.FetchOptions{UpdateKeys: *updateKeys, WaitForPeerClose: *waitClose}
+	if *trace {
+		options.Report = func(e udp.ClientEvent) {
+			log.Printf("connection id=%x confirmed=%t resumed=%t early=%t cipher=%#x version=%#x streams=%d retry=%t key-update-initiated=%t key-update=%t",
+				e.ID, e.Confirmed, e.Session.Resumed, e.Session.EarlyData, e.Session.CipherSuite, e.Version, e.Streams, e.Retry, e.KeyUpdateInitiated, e.KeyUpdateConfirmed)
+		}
+	}
 	if *chacha {
 		tlsinterop.ChaChaOnly()
 	}
@@ -47,7 +58,7 @@ func main() {
 		flag.Usage()
 		os.Exit(2)
 	}
-	if err := fetch(flag.Args(), *output, *outDir, *root, *insecure, *smallWindow, *updateKeys, *waitClose, *session, *timeout); err != nil {
+	if err := fetch(flag.Args(), *output, *outDir, *root, *insecure, *smallWindow, *session, *timeout, transport, options); err != nil {
 		log.Fatal(err)
 	}
 }
@@ -107,7 +118,7 @@ func (f *outputFile) finish() error {
 	return f.close()
 }
 
-func fetch(targets []string, output, outDir, root string, insecure, smallWindow, updateKeys, waitClose bool, session string, timeout time.Duration) error {
+func fetch(targets []string, output, outDir, root string, insecure, smallWindow bool, session string, timeout time.Duration, transport quic.Config, options udp.FetchOptions) error {
 	u, authority, err := targetURL(targets[0])
 	if err != nil {
 		return err
@@ -195,12 +206,11 @@ func fetch(targets []string, output, outDir, root string, insecure, smallWindow,
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	transport := quic.Config{TLS: cfg, Random: rand.Reader, WallTime: time.Now()}
+	transport.TLS, transport.Random, transport.WallTime = cfg, rand.Reader, time.Now()
 	if smallWindow {
 		transport.InitialMaxData = 64 << 10
 		transport.InitialMaxStreamData = 32 << 10
 	}
-	options := udp.FetchOptions{UpdateKeys: updateKeys, WaitForPeerClose: waitClose}
 	if session != "" {
 		if (session != "resumption" && session != "zerortt") || len(requests) < 2 {
 			return fmt.Errorf("session scenarios require resumption or zerortt and at least two URLs")
@@ -211,7 +221,7 @@ func fetch(targets []string, output, outDir, root string, insecure, smallWindow,
 		if transport.AllowEarlyData {
 			transport.StreamSlots = 40
 		}
-		if err := udp.FetchMany(ctx, sock, addr, transport, requests[:1], nil); err != nil {
+		if err := udp.FetchManyWithOptions(ctx, sock, addr, transport, requests[:1], nil, udp.FetchOptions{Report: options.Report}); err != nil {
 			return err
 		}
 		requests = requests[1:]

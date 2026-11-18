@@ -68,7 +68,17 @@ func Fetch(ctx context.Context, sock *net.UDPConn, peer netip.AddrPort, tlsConfi
 }
 
 // FetchOptions configure behaviors specific to an hq client invocation.
+// ClientEvent describes a connection attempt when the fetch driver exits.
+type ClientEvent struct {
+	ID                                                       string
+	Version                                                  uint32
+	Streams                                                  int
+	Session                                                  quic.SessionInfo
+	Confirmed, Retry, KeyUpdateInitiated, KeyUpdateConfirmed bool
+}
+
 type FetchOptions struct {
+	Report                              func(ClientEvent)
 	WaitForPeerClose                    bool
 	UpdateKeys                          bool
 	RequireResumption, RequireEarlyData bool
@@ -103,6 +113,13 @@ func FetchManyWithOptions(ctx context.Context, sock *net.UDPConn, peer netip.Add
 	requested, first := 0, 0
 	remaining := len(requests)
 	updateKeys := options.UpdateKeys
+	if options.Report != nil {
+		defer func() {
+			options.Report(ClientEvent{ID: string(c.LocalID()), Version: c.Version(), Streams: requested - remaining,
+				Session: c.SessionInfo(), Confirmed: c.Confirmed(), Retry: c.RetryReceived(),
+				KeyUpdateInitiated: options.UpdateKeys && !updateKeys, KeyUpdateConfirmed: c.KeyUpdateConfirmed()})
+		}()
+	}
 	return run(ctx, sock, peer, c, func() (bool, error) {
 		if !c.Confirmed() && !c.EarlyReady() {
 			return false, nil
@@ -163,7 +180,7 @@ func FetchManyWithOptions(ctx context.Context, sock *net.UDPConn, peer netip.Add
 			responses[requested].id = id
 			requested++
 		}
-		if remaining == 0 && options.UpdateKeys && !c.KeyUpdateConfirmed() {
+		if remaining == 0 && options.UpdateKeys && (updateKeys || !c.KeyUpdateConfirmed()) {
 			if c.State() != quic.Active {
 				return false, errors.New("QUIC key update was not confirmed")
 			}

@@ -22,9 +22,13 @@ func Serve(ctx context.Context, sock *net.UDPConn, cfg quic.Config, files fs.FS)
 
 // ServerEvent describes a change in the observed connection state.
 type ServerEvent struct {
+	ID                    string
+	Version               uint32
+	Streams               int
 	State                 quic.State
 	Session               quic.SessionInfo
 	Confirmed, KeyUpdated bool
+	Retry                 bool
 	PeerClose             *quic.PeerClose
 }
 
@@ -51,6 +55,7 @@ func serve(ctx context.Context, sock *net.UDPConn, cfg quic.Config, files fs.FS,
 	defer wire.close()
 	type connection struct {
 		responder *hq.Responder
+		id        string
 		event     ServerEvent
 	}
 	apps := make(map[*quic.Conn]connection, capacity)
@@ -82,14 +87,6 @@ func serve(ctx context.Context, sock *net.UDPConn, cfg quic.Config, files fs.FS,
 		for c := range endpoint.Connections() {
 			confirmed = confirmed || c.Confirmed()
 			entry := apps[c]
-			if report != nil {
-				event := ServerEvent{State: c.State(), Session: c.SessionInfo(), Confirmed: c.Confirmed(), KeyUpdated: c.KeyUpdateConfirmed()}
-				errors.As(c.Err(), &event.PeerClose)
-				if event != entry.event {
-					report(event)
-					entry.event = event
-				}
-			}
 			r := entry.responder
 			if c.State() == quic.Active && c.Ready() {
 				if r == nil {
@@ -101,6 +98,20 @@ func serve(ctx context.Context, sock *net.UDPConn, cfg quic.Config, files fs.FS,
 						return err
 					}
 					c.CloseWithError(now, 1, "hq request failed")
+				}
+			}
+			if report != nil {
+				if entry.id == "" {
+					entry.id = string(c.LocalID())
+				}
+				event := ServerEvent{ID: entry.id, Version: c.Version(), Retry: c.RetryValidated(), State: c.State(), Session: c.SessionInfo(), Confirmed: c.Confirmed(), KeyUpdated: c.KeyUpdateConfirmed()}
+				if r != nil {
+					event.Streams = r.Served()
+				}
+				errors.As(c.Err(), &event.PeerClose)
+				if event != entry.event {
+					report(event)
+					entry.event = event
 				}
 			}
 			apps[c] = entry

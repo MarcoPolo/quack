@@ -16,27 +16,47 @@ def varint(data, offset):
     return int.from_bytes(data[offset:offset + length], "big") & ((1 << (8 * length - 2)) - 1), offset + length
 
 
-def observe(data, from_server):
-    while data and data[0] & 0x80:
-        if len(data) < 7 or data[1:5] != b"\0\0\0\1":
-            return
-        try:
-            source_length = 6 + data[5]
-            offset = source_length + 1 + data[source_length]
-            kind = data[0] & 0x30
-            if kind == 0x30:
-                if from_server:
-                    print("server Retry", flush=True)
+class Observations:
+    def __init__(self):
+        self.initials = set()
+        self.server_ids = set()
+        self.server_versions = set()
+
+    def observe(self, data, from_server):
+        while data and data[0] & 0x80:
+            version = int.from_bytes(data[1:5], "big")
+            if len(data) < 7 or version not in (1, 0x6b3343cf):
+                if from_server and version == 0:
+                    print("server Version Negotiation", flush=True)
                 return
-            if kind == 0x10 and not from_server:
-                print("client 0-RTT", flush=True)
-            if kind == 0:
+            try:
+                source_length = 6 + data[5]
+                offset = source_length + 1 + data[source_length]
+                dst, src = data[6:source_length], data[source_length + 1:offset]
+                kind = (data[0] >> 4) & 3
+                if version == 0x6b3343cf:
+                    kind = (kind - 1) & 3
+                if kind == 3:
+                    if from_server:
+                        print("server Retry", flush=True)
+                    return
+                if kind == 1 and not from_server:
+                    print("client 0-RTT", flush=True)
+                if kind == 0:
+                    length, offset = varint(data, offset)
+                    offset += length
+                    if from_server:
+                        if (src, version) not in self.server_versions:
+                            print(f"server Initial {version:#x}", flush=True)
+                        self.server_ids.add(src)
+                        self.server_versions.add((src, version))
+                    elif length == 0 and dst not in self.server_ids and (dst, src) not in self.initials:
+                        self.initials.add((dst, src))
+                        print(f"client first Initial {version:#x}", flush=True)
                 length, offset = varint(data, offset)
-                offset += length
-            length, offset = varint(data, offset)
-            data = data[offset + length:]
-        except IndexError:
-            return
+                data = data[offset + length:]
+            except IndexError:
+                return
 
 
 def main():
@@ -55,6 +75,7 @@ def main():
     selector = selectors.DefaultSelector()
     selector.register(listener, selectors.EVENT_READ)
     flows = {}
+    observations = {}
     pending = []
     order = itertools.count()
     while True:
@@ -67,7 +88,9 @@ def main():
             sock = key.fileobj
             if sock is listener:
                 data, addr = sock.recvfrom(65535)
-                observe(data, False)
+                if addr not in observations:
+                    observations[addr] = Observations()
+                observations[addr].observe(data, False)
                 if drop(data):
                     continue
                 if addr not in flows:
@@ -79,7 +102,7 @@ def main():
             else:
                 data, addr = sock.recvfrom(65535)
                 if addr == upstream and not drop(data):
-                    observe(data, True)
+                    observations[key.data].observe(data, True)
                     heapq.heappush(pending, (time.monotonic() + delay, next(order), key.data, data))
 
 

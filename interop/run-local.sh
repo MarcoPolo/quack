@@ -22,7 +22,11 @@ quicly=$peers/quicly/build/cli
 quinn=$peers/quinn-interop/quinn-interop/target/release
 go build -o "$scratch/client" ./cmd/quicclient
 go build -o "$scratch/server" ./cmd/quicserver
-go build -o "$scratch/quic-go" ./interop/peer
+python3 interop/prepare-quic-go.py "$(go list -m -f '{{.Dir}}' github.com/quic-go/quic-go)" "$scratch"
+cp go.mod "$scratch/peer.mod"
+cp go.sum "$scratch/peer.sum"
+go mod edit -modfile "$scratch/peer.mod" -replace "github.com/quic-go/quic-go=$scratch/quic-go-module"
+go build -modfile "$scratch/peer.mod" -o "$scratch/quic-go" ./interop/peer
 
 cases=(handshake transfer multiplexing chacha20 retry resumption zerortt keyupdate v2 http3 close transfer-lossy)
 pairs=(ours:ours ours:quicly quicly:ours ours:quinn quinn:ours ours:quic-go quic-go:ours)
@@ -73,7 +77,7 @@ run_case() {
         -keyout "$dir/certs/priv.key" -out "$dir/certs/cert.pem" -subj /CN=localhost \
         -addext subjectAltName=IP:127.0.0.1 >"$dir/cert.log" 2>&1 || return 1
 
-    if [[ $test == http3 || $test == v2 ]]; then
+    if [[ $test == http3 ]]; then
         for role in client server; do
             rc=0
             TESTCASE=$test ROLE=$role ./run_endpoint.sh >"$dir/$role.log" 2>&1 || rc=$?
@@ -82,9 +86,13 @@ run_case() {
         return 127
     fi
 
+    if [[ $test == v2 && ( $client == quinn || $server == quinn || $client == quicly || $server == quicly ) ]]; then
+        return 126
+    fi
+
     port=$(udp_port)
     client_port=$port
-    if [[ $test == retry || $test == zerortt || $test == transfer-lossy ]]; then
+    if [[ $test =~ ^(handshake|retry|resumption|zerortt|v2|transfer-lossy)$ ]]; then
         while [[ $client_port == "$port" ]]; do client_port=$(udp_port); done
     fi
     addr=127.0.0.1:$port
@@ -110,6 +118,13 @@ run_case() {
     elif [[ $test == transfer-lossy && ( $client == quinn || $server == quinn ) ]]; then
         export TESTCASE=transfer
     fi
+    unset QLOGDIR RUST_LOG
+    if [[ $client == quic-go && $test =~ ^(retry|keyupdate)$ ]]; then
+        export QLOGDIR=$dir/qlog
+    fi
+    if [[ $client == quinn && $test =~ ^(retry|chacha20|resumption|zerortt|keyupdate)$ ]]; then
+        export RUST_LOG=quinn_proto=trace,rustls=debug
+    fi
     local cert=$dir/certs/cert.pem key=$dir/certs/priv.key
     case $server in
         ours)
@@ -119,6 +134,7 @@ run_case() {
             [[ $test != resumption ]] || server_cmd+=(-sessions)
             [[ $test != zerortt ]] || server_cmd+=(-early-data)
             [[ $test != close ]] || server_cmd+=(-once)
+            [[ $test != v2 ]] || server_cmd+=(-v2)
             server_cmd+=(-trace);;
         quinn) server_cmd=("$quinn/server");;
         quic-go) server_cmd=("$scratch/quic-go" server);;
@@ -130,12 +146,15 @@ run_case() {
     esac
     case $client in
         ours)
-            client_cmd=("$scratch/client" -timeout 20s -ca "$cert" -out-dir "$INTEROP_DOWNLOADS")
+            client_cmd=("$scratch/client" -trace -timeout 20s -ca "$cert" -out-dir "$INTEROP_DOWNLOADS")
             [[ $test != keyupdate ]] || client_cmd+=(-key-update)
             [[ $test != chacha20 ]] || client_cmd+=(-chacha20)
             [[ $test != transfer && $test != transfer-lossy ]] || client_cmd+=(-small-window)
             [[ $test != close || $server != ours ]] || client_cmd+=(-wait-close)
             if [[ $test == resumption || $test == zerortt ]]; then client_cmd+=(-session "$test"); fi
+            if [[ $test == v2 ]]; then
+                if [[ $server == ours ]]; then client_cmd+=(-v2); else client_cmd+=(-start-v2); fi
+            fi
             client_cmd+=("${urls[@]}");;
         quinn) client_cmd=("$quinn/client");;
         quic-go) client_cmd=("$scratch/quic-go" client);;
@@ -147,7 +166,7 @@ run_case() {
             if [[ $test == transfer ]]; then client_cmd+=(-M 32768 -m 65536); fi
             if [[ $test == resumption || $test == zerortt ]]; then
                 client_cmd+=(-s "$dir/session.bin")
-                priming_cmd=("${client_cmd[@]}" -P "${paths[0]}" 127.0.0.1 "$client_port")
+                priming_cmd=("${client_cmd[@]}" -e "$dir/priming.events" -P "${paths[0]}" 127.0.0.1 "$client_port")
                 for file in "${paths[@]:1}"; do client_cmd+=(-P "$file"); done
             else
                 for file in "${paths[@]}"; do client_cmd+=(-P "$file"); done
@@ -193,7 +212,6 @@ run_case() {
     kill -KILL "$server_pid" 2>/dev/null || true
     wait "$server_pid" 2>/dev/null || server_rc=$?
     server_pid=
-    if ((rc == 127 || server_rc == 127)); then return 127; fi
     if ((rc != 0)) || { ((server_rc != 0)) && ! [[ $server_rc == 143 && $stopped == 1 && $server_signal == TERM ]]; }; then
         echo "$client -> $server $test: client exit $rc, server exit $server_rc" >&2
         return 1
@@ -237,19 +255,7 @@ run_case() {
             return 1
         fi
     fi
-    if [[ $server == ours ]]; then
-        local expected=
-        case $test in
-            chacha20) expected='cipher=0x1303';;
-            resumption) expected='confirmed=true resumed=true early=false';;
-            zerortt) expected='confirmed=true resumed=true early=true';;
-            keyupdate) expected='key-update=true';;
-        esac
-        if [[ -n $expected ]] && ! rg -q "$expected" "$dir/server.log"; then
-            echo "$client -> $server $test: missing protocol evidence ($expected)" >&2
-            return 1
-        fi
-    fi
+    python3 interop/check-evidence.py "$dir" "$client" "$server" "$test" "${#paths[@]}"
 }
 
 for pair in "${pairs[@]}"; do
@@ -264,7 +270,8 @@ for pair in "${pairs[@]}"; do
         run_case "${pair%:*}" "${pair#*:}" "$test" || rc=$?
         case $rc in
             0) printf '\tpass';;
-            127) printf '\tunsupported';;
+            126) printf '\tpeer unsupported';;
+            127) printf '\tours unsupported';;
             *) printf '\tfail'; failed=1;;
         esac
     done

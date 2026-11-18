@@ -29,6 +29,7 @@ func main() {
 	early := flag.Bool("early-data", false, "accept replayable 0-RTT hq requests and responses")
 	trace := flag.Bool("trace", false, "log interop connection state")
 	chacha := flag.Bool("chacha20", false, "offer only ChaCha20 for TLS 1.3")
+	v2 := flag.Bool("v2", false, "enable QUIC v2 and prefer it in compatible negotiation")
 	flag.Parse()
 	if *chacha {
 		tlsinterop.ChaChaOnly()
@@ -76,14 +77,14 @@ func main() {
 		var report func(udp.ServerEvent)
 		if *trace {
 			report = func(e udp.ServerEvent) {
-				log.Printf("connection confirmed=%t resumed=%t early=%t cipher=%#x key-update=%t state=%d",
-					e.Confirmed, e.Session.Resumed, e.Session.EarlyData, e.Session.CipherSuite, e.KeyUpdated, e.State)
+				log.Printf("connection id=%x confirmed=%t resumed=%t early=%t cipher=%#x version=%#x streams=%d retry=%t key-update=%t state=%d",
+					e.ID, e.Confirmed, e.Session.Resumed, e.Session.EarlyData, e.Session.CipherSuite, e.Version, e.Streams, e.Retry, e.KeyUpdated, e.State)
 				if e.PeerClose != nil {
 					log.Printf("peer close code=%#x application=%t reason=%q", e.PeerClose.Code, e.PeerClose.Application, e.PeerClose.Reason)
 				}
 			}
 		}
-		transport := quic.Config{TLS: cfg, RequireRetry: *retry, EnableSessions: *sessions || *early,
+		transport := quic.Config{TLS: cfg, EnableVersion2: *v2, RequireRetry: *retry, EnableSessions: *sessions || *early,
 			AllowEarlyData: *early, Random: rand.Reader, WallTime: time.Now()}
 		if *early {
 			transport.StreamSlots = 40

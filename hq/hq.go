@@ -38,7 +38,7 @@ type Responder struct {
 	Files          fs.FS
 	requests       []requestState
 	inlineRequests [quic.MaxConcurrentStreams]requestState
-	served         bool
+	served         int
 }
 
 func (r *Responder) Step(c *quic.Conn) error {
@@ -97,13 +97,17 @@ func (r *Responder) Step(c *quic.Conn) error {
 		if _, err = c.Write(id, data, true); err != nil {
 			return err
 		}
-		state.done, r.served = true, true
+		state.done = true
+		r.served++
 	}
 	return nil
 }
 
+// Served returns the number of HQ request streams handled on this connection.
+func (r *Responder) Served() int { return r.served }
+
 func (r *Responder) Complete() bool {
-	if !r.served {
+	if r.served == 0 {
 		return false
 	}
 	for _, s := range r.requests {

@@ -18,6 +18,7 @@ import (
 
 	"github.com/marco/quic/internal/tlsinterop"
 	"github.com/quic-go/quic-go"
+	"github.com/quic-go/quic-go/qlog"
 )
 
 func main() {
@@ -44,6 +45,19 @@ func main() {
 	}
 }
 
+func config() *quic.Config {
+	cfg := &quic.Config{Allow0RTT: os.Getenv("TESTCASE") == "zerortt", Tracer: qlog.DefaultConnectionTracer}
+	if os.Getenv("TESTCASE") == "v2" {
+		cfg.Versions = []quic.Version{quic.Version2}
+	}
+	return cfg
+}
+
+func report(conn *quic.Conn) {
+	state := conn.ConnectionState()
+	log.Printf("TLS cipher=%#x resumed=%t early=%t version=%#x", state.TLS.CipherSuite, state.TLS.DidResume, state.Used0RTT, uint32(state.Version))
+}
+
 func client(ctx context.Context, cfg *tls.Config) error {
 	targets := strings.Fields(os.Getenv("REQUESTS"))
 	if len(targets) == 0 {
@@ -58,11 +72,12 @@ func client(ctx context.Context, cfg *tls.Config) error {
 	var conn *quic.Conn
 	if test == "resumption" || test == "zerortt" {
 		cfg.ClientSessionCache = tls.NewLRUClientSessionCache(1)
-		first, err := quic.DialAddr(ctx, u.Host, cfg, nil)
+		first, err := quic.DialAddr(ctx, u.Host, cfg, config())
 		if err != nil {
 			return err
 		}
 		err = download(ctx, first, targets[0])
+		report(first)
 		first.CloseWithError(0, "")
 		if err != nil {
 			return err
@@ -70,9 +85,9 @@ func client(ctx context.Context, cfg *tls.Config) error {
 		targets = targets[1:]
 	}
 	if test == "zerortt" {
-		conn, err = quic.DialAddrEarly(ctx, u.Host, cfg, nil)
+		conn, err = quic.DialAddrEarly(ctx, u.Host, cfg, config())
 	} else {
-		conn, err = quic.DialAddr(ctx, u.Host, cfg, nil)
+		conn, err = quic.DialAddr(ctx, u.Host, cfg, config())
 	}
 	if err != nil {
 		return err
@@ -102,6 +117,7 @@ func client(ctx context.Context, cfg *tls.Config) error {
 			log.Print("clean peer close")
 		}
 	}
+	report(conn)
 	state := conn.ConnectionState()
 	if (test == "resumption" || test == "zerortt") && !state.TLS.DidResume {
 		result = errors.Join(result, errors.New("session did not resume"))
@@ -152,7 +168,7 @@ func server(ctx context.Context, cfg *tls.Config) error {
 	if os.Getenv("TESTCASE") == "retry" {
 		transport.VerifySourceAddress = func(net.Addr) bool { return true }
 	}
-	l, err := transport.ListenEarly(cfg, &quic.Config{Allow0RTT: os.Getenv("TESTCASE") == "zerortt"})
+	l, err := transport.ListenEarly(cfg, config())
 	if err != nil {
 		return err
 	}
@@ -175,6 +191,14 @@ func server(ctx context.Context, cfg *tls.Config) error {
 }
 
 func serveConn(ctx context.Context, conn *quic.Conn, root *os.Root) {
+	go func() {
+		select {
+		case <-conn.HandshakeComplete():
+			report(conn)
+		case <-conn.Context().Done():
+		}
+	}()
+
 	for {
 		s, err := conn.AcceptStream(ctx)
 		if err != nil {
