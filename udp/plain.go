@@ -11,16 +11,24 @@ import (
 )
 
 type plainSocket struct {
-	conn *net.UDPConn
-	peer netip.AddrPort
+	conn    *net.UDPConn
+	peer    netip.AddrPort
+	generic *plainPacketSocket
 }
 
 func (s *plainSocket) setPeer(peer netip.AddrPort) error {
+	if s.generic != nil {
+		s.generic.setPeer(peer)
+		return nil
+	}
 	s.peer = peer
 	return nil
 }
 
 func (s *plainSocket) send(out []quic.Datagram) error {
+	if s.generic != nil {
+		return s.generic.send(out)
+	}
 	for _, d := range out {
 		var err error
 		if s.conn.RemoteAddr() != nil {
@@ -39,6 +47,9 @@ func (s *plainSocket) send(out []quic.Datagram) error {
 	return nil
 }
 func (s *plainSocket) receive(in *batch) (int, error) {
+	if s.generic != nil {
+		return s.generic.receive(in)
+	}
 	n, peer, err := s.conn.ReadFromUDPAddrPort(in.storage[0][:])
 	if err != nil {
 		return 0, err
@@ -50,20 +61,10 @@ func (s *plainSocket) receive(in *batch) (int, error) {
 
 func (s *plainSocket) close() {}
 
-type packetSocket interface {
-	setPeer(netip.AddrPort) error
-	send([]quic.Datagram) error
-	receive(*batch) (int, error)
-	close()
-}
-
-func newPacketSocket(conn net.PacketConn, peer netip.AddrPort) (packetSocket, error) {
-	if udp, ok := conn.(*net.UDPConn); ok {
-		return newSocket(udp, peer)
-	}
+func newPlainPacketSocket(conn net.PacketConn, peer netip.AddrPort) plainSocket {
 	socket := &plainPacketSocket{conn: conn}
 	socket.setPeer(peer)
-	return socket, nil
+	return plainSocket{generic: socket}
 }
 
 func packetRouteUDPPayload(conn net.PacketConn, peer netip.AddrPort) int {
@@ -86,15 +87,15 @@ type plainPacketSocket struct {
 	next    int
 }
 
-func (s *plainPacketSocket) setPeer(peer netip.AddrPort) error {
+func (s *plainPacketSocket) setPeer(peer netip.AddrPort) {
 	if peer == s.current {
-		return nil
+		return
 	}
 	s.current = peer
 	for _, entry := range s.peers {
 		if entry.key == peer {
 			s.peer = entry.addr
-			return nil
+			return
 		}
 	}
 	addr := net.UDPAddrFromAddrPort(peer)
@@ -102,7 +103,6 @@ func (s *plainPacketSocket) setPeer(peer netip.AddrPort) error {
 	s.peers[s.next].addr = addr
 	s.next = (s.next + 1) % len(s.peers)
 	s.peer = addr
-	return nil
 }
 
 func (s *plainPacketSocket) send(out []quic.Datagram) error {
@@ -140,5 +140,3 @@ func (s *plainPacketSocket) receive(in *batch) (int, error) {
 	in.packets[0].Data = in.storage[0][:n]
 	return 1, nil
 }
-
-func (s *plainPacketSocket) close() {}

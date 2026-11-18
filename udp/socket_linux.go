@@ -41,6 +41,13 @@ type linuxSocket struct {
 	cursor, queued, offset         int
 }
 
+func newPacketSocket(conn net.PacketConn, peer netip.AddrPort) (*linuxSocket, error) {
+	if udp, ok := conn.(*net.UDPConn); ok {
+		return newSocket(udp, peer)
+	}
+	return &linuxSocket{plainSocket: newPlainPacketSocket(conn, peer)}, nil
+}
+
 func newSocket(conn *net.UDPConn, peer netip.AddrPort) (*linuxSocket, error) {
 	s := &linuxSocket{plainSocket: plainSocket{conn: conn, peer: peer}}
 	raw, err := conn.SyscallConn()
@@ -90,6 +97,9 @@ func newSocket(conn *net.UDPConn, peer netip.AddrPort) (*linuxSocket, error) {
 	return s, nil
 }
 func (s *linuxSocket) setPeer(peer netip.AddrPort) error {
+	if s.generic != nil {
+		return s.plainSocket.setPeer(peer)
+	}
 	if !peer.IsValid() || s.peer == peer && s.toLen != 0 {
 		return nil
 	}
