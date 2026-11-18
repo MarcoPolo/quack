@@ -113,6 +113,8 @@ func (c *Conn) pmtuACK(p *sentPacket) {
 		return
 	}
 	c.changePMTU(p.size)
+	m.lastLargeACK = max(m.lastLargeACK, p.pn+1)
+	m.largeLosses, m.largePTOs = 0, 0
 	if m.state == pmtuBase || m.state == pmtuError {
 		c.beginPMTUSearch()
 		return
