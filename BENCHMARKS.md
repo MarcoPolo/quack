@@ -1,50 +1,63 @@
-# Benchmark baseline
+# QUIC instruction baseline
 
-Run from the repository root.
+The harness reports the median and minimum for each role and phase. Download totals sum the sides within each iteration before calculating the statistics. Download instructions per byte divide the median by 1,048,576. The elapsed-time backend reports nanoseconds with no per-byte instruction column value.
 
-```sh
-go run ./cmd/quicbench -n 15
-```
+## Measurement boundaries
 
-Every iteration establishes a new connection, then transfers the deterministic 1 MiB response over that established connection. The harness checks the response bytes. It reports the median and minimum for each side and for the sum of both sides during download.
+- **Memory** records a complete two-sided handshake and hq-format 1 MiB transfer using simulated time. Each measured worker replays only one side from that transcript, using the original timestamps and batches. Both role replays check every outbound datagram for byte equality, including handshake ciphertext, and the client checks all 1 MiB of plaintext. The timer, receive, send, and stream calls run inside the window along with the small replay driver. The fixture, transcript decoding, per-phase output buffers, and replay comparisons sit outside the window. The download opens a fresh stream on the established connection and includes first-use stream buffer allocation.
+- **Loopback** runs isolated client and server workers on real IPv4 loopback UDP sockets. Socket creation and fixture generation precede measurement. The server uses the production endpoint loop in one-connection mode. The handshake window includes connection construction, endpoint and adapter setup, and all TLS operations. The client switches phases at HANDSHAKE_DONE and the server switches after sending confirmation. The windows include userspace UDP batching, deadline handling and hq work. The client sends its final ACK and attempts a wire close before ending the transfer measurement. Kernel-side syscall and network processing execute outside the counted guest userspace.
+- Both paths use TLS 1.3 with X25519, an Ed25519 certificate, and a fixed certificate verification time. The memory fixture supplies seeded randomness with a separate response to Go's optional one-byte RNG probe. Go 1.27 requires `GODEBUG=cryptocustomrand=1` to use that reader for X25519. The default hybrid exchange uses process-global randomness, so the harness explicitly selects X25519. Workers use one Go scheduler processor with automatic GC and asynchronous preemption disabled to reduce runtime variation and avoid Callgrind's signal handling failure. The fixture is for measurement only.
 
-- **Memory / core calls** wires both cores together in the same process and uses a simulated monotonic clock. The sample includes construction and the send, receive, and recovery driver calls. The handshake phase drains the confirmation exchange before starting the hq request.
-- **Loopback / core calls** sends real UDP datagrams while instrumenting construction, packet, and timer calls on each side. The client switches phases when it receives HANDSHAKE_DONE and before it submits the request. The server switches phases after sending its confirmation.
-- **Loopback / full socket path** repeats the loopback transfer while measuring the socket driver, time handling, and hq application work in addition to the core. Socket creation and fixture generation happen outside this interval. Elapsed values include socket waits, so the sum of the two sides can exceed transfer wall time.
+## Counters
 
-The Linux backend opens a pinned `PERF_TYPE_HARDWARE / PERF_COUNT_HW_INSTRUCTIONS` event with PID 0 and CPU -1. Each measured goroutine locks its OS thread before opening the counter. Kernel and hypervisor instructions are excluded. The standard library's internal TLS handshake goroutine runs independently of the measured thread, so its instructions are outside the sample. Measurement boundaries incur a small amount of userspace instrumentation overhead.
-
-If a counter fails to open or run, the harness prints the error and reports elapsed nanoseconds for all measurements. Core-only elapsed values sum the time inside measured calls, including time spent waiting for the TLS driver during handshake.
+- `-counter=auto` probes the hardware event, then uses Callgrind on amd64 when Valgrind is on PATH, then elapsed time. Select a backend directly with `-counter=perf|callgrind|time`. Explicit counter errors fail the run.
+- **Callgrind** runs a worker with instrumentation initially disabled. The amd64 Valgrind client-request ABI starts instrumentation, dumps the process-wide `Ir` events and resets counters at each phase boundary, then stops instrumentation. The workers collect all threads, including the standard library's TLS handshake goroutine. Callgrind reports executed guest userspace instructions. Runtime and socket scheduling can change the work performed between samples.
+- **Perf** opens a pinned `PERF_TYPE_HARDWARE / PERF_COUNT_HW_INSTRUCTIONS` event on the stopped single-threaded worker launcher before exec. Worker threads inherit it, including threads scheduled for TLS. The parent gates it over the two windows at pipe handshakes, and kernel and hypervisor work is excluded. This includes a small amount of userspace synchronization at both boundaries. The VM has no hardware PMU, so the inherited hardware path could not be exercised here.
+- **Time** measures each worker's elapsed window and includes socket waits. The sum of client and server times can exceed the transfer's wall-clock time.
 
 ## Recorded run
 
-Go 1.27.3, Linux 6.12.113+ on x86-64 with `perf_event_paranoid=2`. The host returned ENOENT when asked to open the hardware instructions event.
+Measured commit `3c1b92e2829a40755f964511b30a06f5500824fd`. Go 1.27.3 linux/amd64, Valgrind 3.24.0, Linux 6.12.113+, Intel(R) Xeon(R) Processor as reported by `lscpu`.
+
+```sh
+dir=/tmp/quicbench-recorded-$(git rev-parse --short HEAD)
+mkdir -p "$dir"
+CGO_ENABLED=0 go build -o "$dir/quicbench" ./cmd/quicbench
+"$dir/quicbench" -counter=auto -n 15 -profiles "$dir/profiles" | tee "$dir/benchmark.tsv"
+```
 
 ```text
-Instruction counting unavailable: perf_event_open(PERF_COUNT_HW_INSTRUCTIONS): no such file or directory. Reporting ns/op instead.
-Iterations per path: 15
-memory / core calls
- handshake
-  client            median=503910 min=430246 ns/op
-  server            median=446335 min=341558 ns/op
- download 1 MiB
-  client            median=698068 min=413589 ns/op
-  server            median=995572 min=810837 ns/op
-  total             median=1768904 min=1378967 ns/op
-loopback / core calls
- handshake
-  client            median=558873 min=453954 ns/op
-  server            median=483475 min=375597 ns/op
- download 1 MiB
-  client            median=400338 min=330799 ns/op
-  server            median=3495063 min=1071815 ns/op
-  total             median=3882409 min=1418807 ns/op
-loopback / full socket path
- handshake
-  client            median=1617469 min=1291668 ns/op
-  server            median=1593706 min=1259297 ns/op
- download 1 MiB
-  client            median=5407816 min=3296214 ns/op
-  server            median=5430547 min=3329451 ns/op
-  total             median=10838363 min=6625665 ns/op
+perf unavailable: perf_event_open(PERF_COUNT_HW_INSTRUCTIONS): no such file or directory
+counter=callgrind iterations=15 unit=instructions download_bytes=1048576
+path	scenario	side	median	min	median_instructions_per_byte
+memory	handshake	client	3240060	3234245	-
+memory	handshake	server	2788749	2783361	-
+memory	download	client	4424309	4411738	4.219
+memory	download	server	4373348	4326532	4.171
+memory	download	total	8815092	8746982	8.407
+loopback	handshake	client	3431853	3372197	-
+loopback	handshake	server	3022857	2973684	-
+loopback	download	client	4873434	4840289	4.648
+loopback	download	server	5437011	5364337	5.185
+loopback	download	total	10339926	10213399	9.861
+```
+
+## TLS work in the handshake profiles
+
+The first handshake sample from each role and path is broken down below. Each row groups exclusive `Ir` by source file from `callgrind_annotate`. Exclusive counts avoid counting time on another goroutine as part of the suspended function's call tree. The other crypto column includes standard-library crypto primitives used by TLS and by QUIC packet protection. Other includes the benchmark driver, UDP adapter, and remaining library sources.
+
+| Path | Role | `crypto/tls` | Other crypto | `quic/` | Runtime | Other | Total |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| memory | client | 13554 | 2689300 | 93341 | 367300 | 77226 | 3240721 |
+| memory | server | 9284 | 2287583 | 148228 | 297270 | 46477 | 2788842 |
+| loopback | client | 13554 | 2671825 | 92581 | 530387 | 82479 | 3390826 |
+| loopback | server | 9284 | 2287404 | 151910 | 551374 | 55992 | 3055964 |
+
+For example, the memory handshake profiles attribute 36,404 self instructions per role to `crypto/ecdh.x25519ScalarMult` in `x25519.go`, plus instructions in its called and inlined field operations. The client profile includes `readServerCertificate`, `crypto/x509.(*Certificate).Verify`, and Ed25519 verification. The server profile includes `sendServerCertificate` and Ed25519 signing. Use a built executable for symbolized profiles.
+
+```sh
+callgrind_annotate --inclusive=no --show-percs=no --threshold=100 --auto=no \
+  "$dir/profiles/memory-1-client.1"
+callgrind_annotate --inclusive=no --show-percs=no --threshold=100 --auto=no \
+  "$dir/profiles/memory-1-server.1"
 ```

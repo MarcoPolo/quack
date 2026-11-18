@@ -4,85 +4,160 @@
 
 | Package | Responsibility |
 | --- | --- |
-| `quic` | Packet and frame encoding, packet protection, TLS event handling, streams, flow control, ACK tracking, recovery, and congestion control |
-| `hq` | HTTP/0.9 requests and filesystem responses over bidirectional streams, using ALPN `hq-interop` |
-| `udp` | Connection driving, monotonic time, deadlines, UDP batching, and peer-address filtering |
+| `quic` | Sans-I/O connections and server endpoint, packet protection, TLS events, streams, ACKs, recovery, and CUBIC |
+| `hq` | HTTP/0.9 requests and filesystem responses over bidirectional streams with ALPN `hq-interop` |
+| `udp` | Socket I/O, address conversion, batching, monotonic time, and deadlines |
 | `cmd/quicclient`, `cmd/quicserver` | File transfer commands and TLS configuration |
-| `internal/sim`, `internal/testutil` | In-memory driver and deterministic test inputs |
-| `internal/perfcount`, `cmd/quicbench` | Per-thread PMU and elapsed-time measurement |
+| `internal/sim`, `internal/testutil` | In-memory test driver and reproducible fixtures |
+| `cmd/quicbench`, `internal/perfcount` | Isolated instruction-count and elapsed-time measurement |
 
-Transport details follow QUIC v1, QUIC TLS, QUIC recovery, and CUBIC. [RFC 9000](https://www.rfc-editor.org/rfc/rfc9000.html) · [RFC 9001](https://www.rfc-editor.org/rfc/rfc9001.html) · [RFC 9002](https://www.rfc-editor.org/rfc/rfc9002.html) · [RFC 9438](https://www.rfc-editor.org/rfc/rfc9438.html)
+Transport, TLS integration, recovery, and CUBIC follow the respective protocol specifications. [RFC 9000](https://www.rfc-editor.org/rfc/rfc9000.html) · [RFC 9001](https://www.rfc-editor.org/rfc/rfc9001.html) · [RFC 9002](https://www.rfc-editor.org/rfc/rfc9002.html) · [RFC 9438](https://www.rfc-editor.org/rfc/rfc9438.html)
 
 ## Sans-I/O API
 
-Each connection has one owner. The owner serializes protocol and stream calls, receives and routes datagrams, and drives transmission and deadlines. Using explicit batches lets the owner share an event loop among multiple connections. The pull model is inspired by quicly. [h2o/quicly](https://github.com/h2o/quicly)
+A single owner serializes operations on a connection and its endpoint. The owner supplies a monotonic timestamp, feeds complete datagrams, runs expired deadlines, and pulls a batch of datagrams to transmit. One event loop can own many connections. The pull interface is inspired by quicly. [quicly](https://github.com/h2o/quicly)
 
 ```go
-type Time int64 // monotonic nanoseconds in a caller-selected epoch
+type Time int64
 const Never Time = 1<<63 - 1
-const DatagramSize = 1200
-type Datagram struct { Data []byte }
 
+const DatagramSize = 1452
+const MaxDatagramSize = 9000
+const MaxConcurrentStreams = 8
+
+type Datagram struct{ Data []byte }
+type AddressedDatagram struct {
+    Datagram
+    Addr netip.AddrPort
+}
 type Config struct {
     TLS *tls.Config
+    MaxUDPPayloadSize int
     Random io.Reader
     WallTime time.Time
     InitialMaxData, InitialMaxStreamData uint64
 }
 
+type State uint8
+const (
+    Active State = iota
+    Closing
+    Draining
+    Closed
+)
+type PeerClose struct {
+    Code uint64
+    Application bool
+    Reason string
+}
+func (e *PeerClose) Error() string
+
 func NewClient(cfg Config) (*Conn, error)
 func NewServer(cfg Config, initial []byte) (*Conn, error)
+
 func (c *Conn) LocalID() []byte
+func (c *Conn) MaxUDPPayloadSize() int
 func (c *Conn) Receive(now Time, batch []Datagram) error
 func (c *Conn) Send(now Time, out []Datagram) int
 func (c *Conn) NextTimeout() Time
 func (c *Conn) HandleTimeout(now Time)
-func (c *Conn) Close() error
 
 func (c *Conn) Ready() bool
 func (c *Conn) Confirmed() bool
 func (c *Conn) Pending() bool
+func (c *Conn) State() State
 func (c *Conn) Err() error
+func (c *Conn) CloseWithError(now Time, code uint64, reason string)
+func (c *Conn) Close() error
+
 func (c *Conn) OpenStream() (uint64, error)
+func (c *Conn) Streams() iter.Seq[uint64]
 func (c *Conn) StreamOpen(id uint64) bool
 func (c *Conn) Write(id uint64, p []byte, fin bool) (int, error)
-func (c *Conn) Read(id uint64, p []byte) (n int, fin bool)
+func (c *Conn) Read(id uint64, p []byte) (int, bool)
+
+func NewEndpoint(cfg Config, maxConnections int) (*Endpoint, error)
+func (e *Endpoint) Connections() iter.Seq[*Conn]
+func (e *Endpoint) Receive(now Time, in []AddressedDatagram)
+func (e *Endpoint) Send(now Time, out []AddressedDatagram) int
+func (e *Endpoint) NextTimeout() Time
+func (e *Endpoint) HandleTimeout(now Time)
+func (e *Endpoint) Close()
 ```
 
-- `NewServer` extracts and copies the client's Initial connection IDs. Feed that Initial to `Receive` after construction. Treat the `LocalID` view as read-only.
-- `Receive` reads complete UDP payloads and walks coalesced long-header packets. It decrypts in connection-owned scratch. Callers can reuse every receive slot on return.
-- Give each `Send` slot separate backing storage with at least `DatagramSize` capacity. The first returned slots contain complete UDP payloads. The caller can reuse a slot once it has consumed or transmitted its payload. The transport records each generated packet at `now`, so a later socket drop is recovered as packet loss.
-- `Write` copies the entire input into bounded stream storage and can commit the final offset. `Read` copies contiguous bytes into caller storage, advances the read offset, and exposes FIN once all preceding bytes have been consumed. Poll `StreamOpen` for server-side stream discovery.
-- `Ready` means TLS produced application keys and completed. `Confirmed` means the server finished the handshake or the client received HANDSHAKE_DONE. `Pending` reports queued or outstanding send work. `Close` releases the TLS driver. Wire-level close and draining remain future work.
+### Ownership and batching
 
-The owner supplies nondecreasing timestamps from one nonnegative monotonic epoch. After receiving data, writing a stream, or reaching a deadline, call `Send` until the batch is short or empty. `NextTimeout` returns the earliest loss, PTO, or idle deadline, or `Never`. At expiry call `HandleTimeout`, then drain `Send`. The transport has no socket, clock read, Go timer, or independently scheduled transport worker.
+- `NewClient` starts the client handshake. Direct `NewServer` copies the IDs from the first Initial. Feed that datagram to `Conn.Receive` after construction. `LocalID` is a connection-owned, read-only view. The caller keeps the TLS configuration immutable while it is in use and provides any required synchronization for shared RNGs.
+- `Receive` walks coalesced long-header packets and decrypts into connection-owned scratch. The caller can overwrite all input buffers on return. With an `Endpoint`, supply the source address of each datagram. The endpoint groups adjacent datagrams for the same connection into batches of up to 32, keeps datagram order, and isolates invalid input and per-connection receive errors.
+- Give every `Send` entry separate backing storage with capacity at least the configured maximum UDP payload. The first returned entries contain complete datagrams and, for the endpoint, their destination addresses. The caller can reuse their buffers once I/O has consumed them. The transport accounts for each packet as sent at the supplied time. Recovery handles subsequent loss.
+- After receive, stream writes, or a deadline, drain `Send` until it returns a short or empty batch. The endpoint gives each active slot a turn, with a rotating start index and up to 32 packets per connection per sweep. The socket adapter uses 32-entry batches.
+- `Write` copies the entire accepted input and can commit the final offset. The caller can reuse its slice immediately. `Read` copies contiguous bytes into caller storage and advances flow control. Retain FIN in application state once observed. The slot can be retired during that read or during a later ACK.
+- `Ready` reports completion of TLS and installation of application keys. `Confirmed` reports server confirmation or receipt of HANDSHAKE_DONE on the client. `Pending` includes outstanding packets, queued retransmissions, and pending frames. It is useful for observing completion and can stay true while awaiting peer credit or ACKs.
+- `Endpoint.Connections` lets the caller poll accepted connections and drive their streams. Use `Endpoint` for packet I/O and timer dispatch on those connections. After `Closed`, the endpoint removes the slot at the next timeout pass. `Close` immediately releases wire state and the TLS driver. Use `CloseWithError` and continue driving the connection to send a close frame and honor the closing period.
+
+### Routing and paths
+
+The server advertises a 12-byte CID with a two-byte connection slot index and a ten-byte random suffix. Incoming 1-RTT and long headers addressed to that CID use one indexed lookup, a full CID comparison, and a source address comparison. A fixed-size key containing the original DCID and source address indexes Initial aliases. The alias map is consulted only on Initials with no matching server-issued CID. Valid-looking Initials can cause temporary connection construction. The endpoint registers the slot and alias only after the Initial authenticates and its frames parse successfully.
+
+Unsupported nonzero versions from long headers with a datagram of at least 1,200 bytes can generate a Version Negotiation response advertising v1. The endpoint bounds the response queue to 32 and reverses the incoming CIDs. The client currently starts only v1 and has no version restart path. The source-address check pins the first path. Stateless reset, Retry, path validation, NAT rebinding, migration, and routing for additional active CIDs are future extensions.
+
+Linux `udp.Serve` runs one endpoint with a bound of 64 connections on the listener. `ServeOne` uses the same endpoint loop with a single slot and stops after a completed transfer. The adapter groups outgoing batches by peer, uses `sendmmsg` and `recvmmsg`, and can combine equal-sized sends with UDP GSO and split UDP GRO receives. Send and receive message storage is separate so pending GRO slices survive an intervening send. Ordinary UDP provides a fallback. The hq responder and filesystem operations run in the socket owner, so slow filesystem reads can delay other connections.
+
+### Payload sizing
+
+`Config.MaxUDPPayloadSize` accepts 1,200 through 9,000 bytes. Zero selects 1,452 bytes, which fits a 1,500-byte path with ordinary IPv4 or IPv6 and UDP headers. Each endpoint advertises its local receive limit as `max_udp_payload_size`. Outgoing packets use the smaller of local and peer caps once the peer parameters arrive. Client Initial datagrams and ack-eliciting server Initial datagrams are padded to at least 1,200 bytes. Initial and Handshake CRYPTO segments stay small enough to retransmit after negotiation of a smaller cap. Application STREAM frames fill the negotiated budget after the packet and frame headers. An ACK that cannot fit can go in the next packet. DPLPMTUD and dynamic per-path caps are future work.
+
+## Memory layout and recovery
+
+Sizes below are from `unsafe.Sizeof` on Go 1.27.3 linux/amd64. They exclude separately allocated backing storage, TLS objects, and AEAD state.
+
+| Type | Bytes | Contents |
+| --- | ---: | --- |
+| `Conn` | 442,864 | Three inline packet number spaces, eight inline stream slots, connection and CUBIC state, scratch slice header |
+| Packet number space | 123,832 | 512 dense sent entries, 512 retry descriptors, 1,024 history entries, two 32 KiB CRYPTO arrays, receive and CRYPTO ranges, packet keys |
+| Stream slot | 8,336 | Receive and acknowledged byte ranges, offsets, flow-control and FIN state, and two slice headers |
+| Sent packet | 48 | Packet number, send time, size, ACK coverage, and retransmission descriptor |
+| Retransmission descriptor | 16 | Kind, stream slot, offset, length, FIN |
+| History entry | 16 | Send time and loss/ACK state |
+| Range set | 4,104 | Count and room for 256 half-open intervals |
+| Endpoint slot | 64 | Connection pointer and original Initial route key |
+| `Endpoint` | 3,216 | Listener state and inline Version Negotiation queue, excluding the routing tables |
+
+A whole `Conn` exceeds L1 and can exceed private L2 capacity on some systems. The core usually touches the 1-RTT space, the active prefix of its sent and retry arrays, a few receive ranges, and the active streams. Dense records avoid heap lookups and allocate no metadata on packet arrival, loss, or PTO. The inline layout trades resident memory and connection construction cost for predictable capacities and adjacency. The two handshake spaces retain their inline footprint after key discard. Allocating them separately and releasing them at confirmation would reduce the established footprint. The connection owns a separate decrypt buffer sized to the configured receive limit.
+
+Eight slots bound simultaneous client-initiated bidirectional streams. Wire IDs can advance across the QUIC stream-number range as slots retire. The server extends MAX_STREAMS when it has delivered the receive FIN and all local bytes and the send FIN have been acknowledged. A client that reaches the advertised limit queues STREAMS_BLOCKED. A retired-ID range set handles delayed retransmissions, and retirement removes references from sent and retry descriptors before reusing a slot. The server advertises zero unidirectional streams, and the client advertises zero peer-initiated streams.
+
+A slot lazily allocates two 8 MiB buffers on its first use, one per direction. Reopening a warmed slot reuses those buffers. Retrying frames refers to stream or CRYPTO offsets into owned storage, and reads expose only newly received, contiguous bytes. This layout bounds a single stream to 8 MiB in each direction and reserves up to 128 MiB of backing storage for a connection with all eight slots warmed. Long-lived connections replenish cumulative MAX_DATA and can recycle slots without new stream buffers. A smaller window can be advertised initially with `InitialMaxData` or `InitialMaxStreamData`. Replacing fixed per-slot byte storage with pooled chunks or ring windows is the next step for larger files or many simultaneous connections.
+
+Recovery applies packet and time thresholds, ACK delays, per-space PTO probes, and persistent congestion detection. CUBIC tracks slow start, multiplicative decrease, cubic growth, and the Reno estimate. ACKs cover received packet ranges rather than individual ACK-only packets. Acknowledgment of an ACK-bearing eliciting packet lets the receiver retire the acknowledged receive ranges. Pacing, adaptive reordering thresholds, and broader recovery conformance testing remain open.
+
+## Timer and close model
+
+The owner passes nonnegative, nondecreasing monotonic nanoseconds from a shared epoch. The transport performs no socket or clock reads and creates no Go timers. `NextTimeout` returns the earliest applicable loss, PTO, idle, or termination deadline, or `Never`. Call `HandleTimeout` at expiry and then drain sends. Endpoint deadlines are the minimum across live slots.
+
+The local idle limit is 30 seconds, shortened by a smaller nonzero peer limit and floored at three PTOs. An authenticated receive or the first eliciting send since the last receive restarts the idle deadline. Idle expiry closes silently. A local `CloseWithError` enters `Closing`, sends CONNECTION_CLOSE, and can respond to matching authenticated packets at most once per PTO interval. Before confirmation it can send at multiple available encryption levels. An authenticated peer close moves the connection to `Draining`, which emits no packets, and makes `Err` return a `*PeerClose`. Closing and draining expire after three PTOs. The socket client sends a close after all responses have reached FIN and it has had a chance to send the final ACK. [RFC 9000 §10](https://www.rfc-editor.org/rfc/rfc9000.html#section-10)
 
 ## TLS and packet protection
 
-`tls.QUICClient` and `tls.QUICServer` consume ordered CRYPTO bytes and emit secrets, transport parameters, and handshake output through `NextEvent`. The caller supplies randomness and certificate verification wall time, either through `TLS.Time` or the `WallTime` snapshot. Caller-supplied TLS callbacks execute under the TLS driver. Use in-memory callbacks and randomness if the embedding requires every call to avoid I/O.
+`tls.QUICClient` and `tls.QUICServer` consume ordered CRYPTO bytes and expose transport parameters, keys, and outbound handshake bytes through `NextEvent`. Certificate verification uses `TLS.Time` or the supplied wall-time snapshot. The caller provides randomness and is responsible for any I/O in TLS callbacks or the random source. Initial keys derive from the destination CID. Packet keys support AES-128-GCM, AES-256-GCM, and ChaCha20-Poly1305. Normal packet processing reuses key objects, nonces, and header scratch. Installing keys and deriving a new epoch can allocate.
 
-Go 1.27.3 implements `tls.QUICConn.Start` with an internal handshake goroutine. Transport work stays on the calling thread, while the TLS driver synchronizes with its own goroutine during handshake. This is a limitation of the required standard-library API for a literal no-goroutine handshake.
+Go 1.27.3 starts an internal handshake goroutine from `tls.QUICConn.Start`. The transport state remains caller-driven, and calls into TLS synchronize at the QUIC event boundary. A literal goroutine-free handshake would require a different standard-library interface. Session tickets are disabled pending transport-parameter and early-data handling.
 
-Initial AES-128 keys derive from the destination connection ID. TLS installs AES-128-GCM, AES-256-GCM, or ChaCha20-Poly1305 objects for Handshake and 1-RTT. Packet nonces, header masks, and decrypt scratch are reused. Peer key updates use prepared next keys and preserve the header protection key. Key installation and deriving the next epoch can allocate. Normal 1-RTT packet processing reuses the installed objects.
+## Measurement and verification
 
-## Batching, streams, and recovery
+The benchmark records a two-sided in-memory exchange at fixed simulated times and replays each role in a separate process. It checks the outbound datagram count and bytes for every replay step and verifies the downloaded bytes. Loopback uses two separate workers with real UDP. Both backends count across all threads within each measured process so TLS handshake work is included. Fixture generation is outside the windows, and connection construction belongs to the handshake. The instrumented boundaries, build and run commands, and recorded samples are in [BENCHMARKS.md](BENCHMARKS.md).
 
-Each packet number space has a sorted interval array for receive ACK ranges, a dense active sent-packet array, a bounded packet history ring, and a retransmission descriptor array. A descriptor points by stream or CRYPTO offset into owned byte storage. Recovery rebuilds frames in new packets. Congestion and packet metadata use values in contiguous storage.
+RFC vectors exercise protected Initial packets, ChaCha20 headers and payloads, key updates, and variable integers. Transfer tests cover loss, quic-go in both roles, concurrent UDP clients, and 2,000 hq requests on one connection. Allocation tests cover loss and retransmission with all three cipher suites, real established bidirectional traffic, ACK-of-ACK processing, and the endpoint CID routing path.
 
-A connection supports eight client-initiated bidirectional streams with up to 8 MiB in each direction per stream. A stream allocates its byte buffers when opened. It keeps data at absolute offsets for the connection lifetime, so sparse arrivals and retransmissions use the same indexing. Payload scheduling rotates among writable streams. The receiver can advertise smaller initial windows, then replenishes connection and stream credit based on bytes consumed. The transport enforces limits against highest received offsets and uses MAX_DATA and MAX_STREAM_DATA for credit updates.
+## Interop roadmap
 
-Recovery applies packet and time thresholds, RTT estimation and ACK delay, exponential PTO with probes, anti-amplification, and bounded per-space persistent congestion detection. CUBIC tracks slow start, multiplicative decrease, the cubic target, and the Reno-friendly estimate. ACKs are generated when the caller drains a received batch, and datagrams are capped at 1200 bytes on send. Pacing, adaptive reordering thresholds, and broader recovery conformance testing remain open.
-
-On Linux the adapter batches by peer with `sendmmsg` and `recvmmsg`, groups equal-size outgoing datagrams with UDP GSO, and splits incoming UDP GRO buffers into individual datagrams. An ordinary UDP path is available when batching or offloads are unavailable. The current server adapter handles one peer at a time. A multi-connection adapter can route by destination CID, including an alias for the original Initial DCID during handshake, and select a destination path separately from the core.
-
-## Tests and measurement
-
-- RFC vectors cover variable integers, Initial secrets and the full protected Initial packet, and the ChaCha20 packet, header mask, and key update secret.
-- The in-memory test verifies a 1 MiB hq response byte-for-byte with normal delivery and with deterministic Initial and stream loss.
-- Loopback tests run our client against quic-go's server and quic-go's client against our server. Linux tests exercise both batching primitives, GSO/GRO, and plain UDP.
-- `testing.AllocsPerRun` exercises writes, protected sends, receives, ACKs, congestion response, retransmission, and reads on opened streams. There is one fixture per cipher suite and any nonzero result fails the test.
-- `quicbench` measures each side's timed core calls in memory and over loopback. A separate loopback run measures the full adapter path on each side's thread. Handshake and established transfer are distinct phases. See [BENCHMARKS.md](BENCHMARKS.md) for timing boundaries and the recorded run.
-
-## Extension points
-
-Version-specific packet types, salts, and labels can sit behind a version record. Retry and version negotiation belong at Initial routing and key setup. A connection-ID registry and a per-path record would enable CID rotation, NAT rebinding, validation, and ECN without coupling sockets to the transport core. TLS session events can install early-data keys alongside the application packet number space when the application has a replay policy. Stream retirement, replenishing MAX_STREAMS, and reclaiming acknowledged storage are needed for long-lived connections.
+| Runner scenario | Current implementation and next work |
+| --- | --- |
+| `handshake`, `transfer` | v1 and hq-interop work in local and quic-go tests. Verify simulator runs against quic-go, quicly, and Quinn. |
+| `multiplexing` | Dispatch enabled. Local UDP verifies 2,000 requests and concurrent peers. Run the simulator cross-product and extend stream reset coverage. |
+| `retry`, version negotiation | Endpoint sends v1 Version Negotiation for unsupported versions. Add client negotiation, Retry integrity, address tokens, and CID transition rules. |
+| `resumption`, `zerortt` | Use TLS session events, restore permitted transport parameters, and add early keys, rejection/replay handling, and an application replay policy. |
+| `chacha20`, `keyupdate` | Packet protection and peer-initiated rekey are implemented. Add a way to force TLS 1.3 cipher negotiation and drive locally initiated updates. |
+| `ecn`, `rebind-*`, `connectionmigration` | Add per-path state, receive ECN metadata, CID management, address validation, and stateless reset. |
+| `v2` | Parameterize packet types, Initial salts and labels, and version-specific negotiation. |
+| `http3` | Outside the hq-interop project scope. |

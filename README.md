@@ -37,10 +37,10 @@ go test -v ./udp -run 'TestQuicGo|TestLinuxSocketBatch'
 ## Measure
 
 ```sh
-go run ./cmd/quicbench -n 15
+go run ./cmd/quicbench -counter=auto -n 15
 ```
 
-The harness counts retired userspace instructions per side on a locked OS thread using `perf_event_open`. If the PMU is unavailable it reports elapsed nanoseconds. [Measurement scope and baseline](BENCHMARKS.md)
+The harness counts instructions per isolated role, including its TLS handshake goroutine. Auto mode tries the hardware PMU, then Callgrind, then elapsed time. The benchmark covers in-memory core replay and the full loopback socket path. [Measurement scope and baseline](BENCHMARKS.md)
 
 ## Interoperability status
 
@@ -50,8 +50,8 @@ The harness counts retired userspace instructions per side on a locked OS thread
 | quic-go v0.65.0, both client and server roles | Passed 1 MiB byte-for-byte in both directions over UDP loopback |
 | Local CLI | Passed 1 MiB with certificate verification and a separate 2/3/5 MiB multiplexed download with reduced starting receive windows |
 | Linux UDP batch and offload paths | Passed mmsg, GSO/GRO, and plain fallback tests |
-| Runner `handshake`, `transfer` | Endpoint dispatch implemented. Docker and the runner were unavailable for verification |
-| Retry, runner-scale multiplexing, ChaCha20-only negotiation, resumption, 0-RTT, runner key update, ECN, v2, rebinding, migration, HTTP/3 | Endpoint returns 127. Verified exit status locally |
+| Runner `handshake`, `transfer`, `multiplexing` | Endpoint dispatch implemented. Local UDP multiplexing passed with 2,000 streams on one connection and a second concurrent peer. Docker and the runner were unavailable for simulator verification |
+| Retry, ChaCha20-only negotiation, resumption, 0-RTT, runner key update, ECN, v2, rebinding, migration, HTTP/3 | Endpoint returns 127. Verified exit status locally |
 | quicly and Quinn | Interoperability untested |
 
 The [runner endpoint](run_endpoint.sh) uses the simulator base image and its `/certs`, `/www`, and `/downloads` mounts. Build it with `docker build -t marco-quic:local .` in an environment with Docker. [QUIC Interop Runner endpoint contract](https://github.com/quic-interop/quic-interop-runner/blob/master/quic.md)

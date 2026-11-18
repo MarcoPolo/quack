@@ -1,9 +1,8 @@
 # Progress
 
-- Implemented QUIC v1 wire encoding, TLS event driving, three packet-protection suites, peer-initiated key updates, bounded streams with receive-credit updates, ACKs, loss/PTO, and CUBIC.
-- Verified in-memory transfer with and without loss, both quic-go roles over UDP, and the CLI with one and multiple files. Verified Linux mmsg, GSO/GRO, and plain UDP.
-- Added RFC vectors, zero-allocation tests, the per-thread benchmark, and simulator endpoint dispatch.
-- Go 1.27.3 starts a TLS handshake goroutine inside the mandated QUIC TLS API. QUIC transport scheduling stays with the caller.
-- The local PMU open fails with ENOENT. The benchmark reports nanoseconds. Docker and interop-runner were unavailable locally.
-- Next interoperability work includes a multi-connection CID router, graceful wire close, Retry, locally initiated rekeying, larger and reusable stream storage, and runner verification.
-- Existing untracked research files in the workspace are kept outside the project commits.
+- Callgrind now counts each role in an isolated process, including the TLS handshake goroutine. In-memory replay verifies every outbound datagram against the recorded exchange. The hardware backend uses an inherited event opened before worker exec. The VM returns ENOENT for the hardware event. See [BENCHMARKS.md](BENCHMARKS.md) for the measured run.
+- Configurable UDP payloads default to 1,452 bytes and honor the peer limit. Initial padding remains at least 1,200 bytes where required. DPLPMTUD is deferred.
+- The server endpoint routes established CIDs by slot, handles Initial aliases and Version Negotiation, and drives concurrent peers on a shared socket. Connection close, draining, and idle expiry are implemented. The source address remains pinned during a connection.
+- Eight active bidirectional stream slots recycle and retain their lazily allocated buffers. MAX_STREAMS replenishes when streams retire, and STREAMS_BLOCKED is sent at the peer limit. Local UDP tests passed with 2,000 requests on one connection and a second concurrent client.
+- The cipher-suite recovery allocation tests and the established direct and routed allocation tests report zero allocations. Verified both quic-go roles over real UDP.
+- The dispatch script accepts `handshake`, `transfer`, and `multiplexing`. Docker and the interop runner are unavailable on this VM. Retry, stateless reset, session tickets/0-RTT, path validation, and cross-implementation runner coverage are next.
