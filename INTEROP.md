@@ -39,7 +39,25 @@ The 0-RTT files are 32 bytes. Their names are 250 characters long, or 244 with q
 
 The v2 checks exercise authenticated Version Information, v2 key derivation, and the v2 packet type mapping. Core tests cover the Appendix A vectors, compatible negotiation with and without Retry, direct v2 with Retry, v1 fallback on a v1 server, and v2 ticket caching and resumption. The client starts in v1 with `-v2` and can start directly in v2 with `-start-v2`. The server opts in with `-v2`. The client has no restart path after an incompatible Version Negotiation packet. [RFC 9368](https://www.rfc-editor.org/rfc/rfc9368.html) · [RFC 9369](https://www.rfc-editor.org/rfc/rfc9369.html)
 
-## Recorded runs
+## DPLPMTUD verification
+
+The full local run on the final transport returned 73 passes, 4 peer-unsupported cells and 7 project-unsupported cells. The supported matrix matched the previous run.
+
+```text
+Logs and fixtures: /tmp/quic-interop.8PQUd3cK
+date=2026-11-18T16:15:57Z commit=06bda3a072544821e30e617cf29063ac2cd76546
+quicly=e3aa7e94d31118765e712c67af638e4299fee557 quinn-interop=82c845f6e5399ef15fac217ba2799c2a233d875b quinn=0.11.4@c26e8cd2f781e2cf83aa6cac09fd051ddc25a4e8 quic-go=v0.65.0@aa265c3fc6489e3bfa8071b333be95e0e887a51d
+client -> server	handshake	transfer	multiplexing	chacha20	retry	resumption	zerortt	keyupdate	v2	http3	close	transfer-lossy
+ours -> ours	pass	pass	pass	pass	pass	pass	pass	pass	pass	ours unsupported	pass	pass
+ours -> quicly	pass	pass	pass	pass	pass	pass	pass	pass	peer unsupported	ours unsupported	pass	pass
+quicly -> ours	pass	pass	pass	pass	pass	pass	pass	pass	peer unsupported	ours unsupported	pass	pass
+ours -> quinn	pass	pass	pass	pass	pass	pass	pass	pass	peer unsupported	ours unsupported	pass	pass
+quinn -> ours	pass	pass	pass	pass	pass	pass	pass	pass	peer unsupported	ours unsupported	pass	pass
+ours -> quic-go	pass	pass	pass	pass	pass	pass	pass	pass	pass	ours unsupported	pass	pass
+quic-go -> ours	pass	pass	pass	pass	pass	pass	pass	pass	pass	ours unsupported	pass	pass
+```
+
+## Earlier recorded runs
 
 The three consecutive matrix runs returned exit codes 0, 0, 0. No cell changed status across the three runs. The final run recorded 73 passes, 4 peer-unsupported cells and 7 project-unsupported cells.
 
