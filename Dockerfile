@@ -5,6 +5,7 @@ RUN go mod download
 COPY quic ./quic
 COPY hq ./hq
 COPY udp ./udp
+COPY internal/tlsinterop ./internal/tlsinterop
 COPY cmd/quicclient ./cmd/quicclient
 COPY cmd/quicserver ./cmd/quicserver
 RUN CGO_ENABLED=0 go build -trimpath -o /quicclient ./cmd/quicclient && \

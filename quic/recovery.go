@@ -2,6 +2,8 @@ package quic
 
 import "math"
 
+func initialCwnd(payload int) int { return min(10*payload, max(14720, 2*payload)) }
+
 func (c *Conn) discard(i int) {
 	s := &c.spaces[i]
 	if s.discarded {

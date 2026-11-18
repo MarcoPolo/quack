@@ -1,10 +1,11 @@
 #!/bin/bash
 set -euo pipefail
 
-case "${TESTCASE:-handshake}" in
-    handshake|transfer|multiplexing) ;;
-    retry|chacha20|resumption|zerortt|keyupdate|ecn|v2|rebind-*|connectionmigration|http3|*)
-        printf 'Unsupported TESTCASE %s\n' "${TESTCASE}" >&2
+testcase=${TESTCASE:-handshake}
+case "$testcase" in
+    handshake|transfer|multiplexing|retry|chacha20|resumption|zerortt|keyupdate) ;;
+    *)
+        printf 'Unsupported TESTCASE %s\n' "$testcase" >&2
         exit 127
         ;;
 esac
@@ -13,19 +14,29 @@ esac
 
 case "${ROLE:-}" in
     server)
-        exec quicserver -addr :443 -root /www -cert /certs/cert.pem -key /certs/priv.key
+        flags=(-addr :443 -root /www -cert /certs/cert.pem -key /certs/priv.key)
+        case "$testcase" in
+            retry) flags+=(-retry);;
+            chacha20) flags+=(-chacha20);;
+            resumption) flags+=(-sessions);;
+            zerortt) flags+=(-early-data);;
+        esac
+        exec quicserver "${flags[@]}"
         ;;
     client)
         /wait-for-it.sh sim:57832 -s -t 10
         read -r -a urls <<< "${REQUESTS:-}"
-        if (("${#urls[@]}" == 0)); then
+        if ((${#urls[@]} == 0)); then
             echo "REQUESTS is empty" >&2
             exit 1
         fi
-        flags=(-insecure -out-dir /downloads)
-        if [[ "${TESTCASE:-}" == transfer ]]; then
-            flags+=(-small-window)
-        fi
+        flags=(-insecure -out-dir /downloads -timeout 120s)
+        case "$testcase" in
+            transfer) flags+=(-small-window);;
+            chacha20) flags+=(-chacha20);;
+            resumption|zerortt) flags+=(-session "$testcase");;
+            keyupdate) flags+=(-key-update);;
+        esac
         exec quicclient "${flags[@]}" "${urls[@]}"
         ;;
     *)

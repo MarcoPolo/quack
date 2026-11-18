@@ -1,10 +1,17 @@
 package quic
 
 func (c *Conn) frames(i int, data []byte) (bool, error) {
+	return c.framesAt(i, data, false)
+}
+
+func (c *Conn) framesAt(i int, data []byte, early bool) (bool, error) {
 	r := reader{b: data}
 	eliciting := false
 	for len(r.b) > 0 && !r.bad {
 		typ := r.v()
+		if early && (typ == 2 || typ == 3 || typ == 6 || typ == 7 || typ == 0x1a || typ == 0x1b || typ == 0x1e) {
+			return false, ErrProtocol
+		}
 		switch {
 		case typ == 0:
 			continue

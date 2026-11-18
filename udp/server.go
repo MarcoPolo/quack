@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/tls"
+	"errors"
 	"io/fs"
 	"net"
 	"net/netip"
@@ -16,16 +17,28 @@ import (
 // Serve runs a multi-connection listener until ctx is canceled or the
 // socket fails. The socket remains owned by the caller.
 func Serve(ctx context.Context, sock *net.UDPConn, cfg quic.Config, files fs.FS) error {
-	return serve(ctx, sock, cfg, files, 64, nil, false)
+	return ServeWithEvents(ctx, sock, cfg, files, nil)
+}
+
+// ServerEvent describes a change in the observed connection state.
+type ServerEvent struct {
+	State                 quic.State
+	Session               quic.SessionInfo
+	Confirmed, KeyUpdated bool
+	PeerClose             *quic.PeerClose
+}
+
+func ServeWithEvents(ctx context.Context, sock *net.UDPConn, cfg quic.Config, files fs.FS, report func(ServerEvent)) error {
+	return serve(ctx, sock, cfg, files, 64, nil, false, report)
 }
 
 // ServeOne is the single-transfer entry point for the CLI's -once mode and benchmarks.
 func ServeOne(ctx context.Context, sock *net.UDPConn, tlsConfig *tls.Config, files fs.FS, obs Observer) error {
 	cfg := quic.Config{TLS: tlsConfig, Random: rand.Reader, WallTime: time.Now()}
-	return serve(ctx, sock, cfg, files, 1, obs, true)
+	return serve(ctx, sock, cfg, files, 1, obs, true, nil)
 }
 
-func serve(ctx context.Context, sock *net.UDPConn, cfg quic.Config, files fs.FS, capacity int, obs Observer, once bool) error {
+func serve(ctx context.Context, sock *net.UDPConn, cfg quic.Config, files fs.FS, capacity int, obs Observer, once bool, report func(ServerEvent)) error {
 	endpoint, err := quic.NewEndpoint(cfg, capacity)
 	if err != nil {
 		return err
@@ -36,11 +49,15 @@ func serve(ctx context.Context, sock *net.UDPConn, cfg quic.Config, files fs.FS,
 		return err
 	}
 	defer wire.close()
-	apps := make(map[*quic.Conn]*hq.Responder, capacity)
+	type connection struct {
+		responder *hq.Responder
+		event     ServerEvent
+	}
+	apps := make(map[*quic.Conn]connection, capacity)
 	start := time.Now()
 	var in, out batch
 	var rx, tx [batchSize]quic.AddressedDatagram
-	established := false
+	established, closing := false, false
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -58,14 +75,26 @@ func serve(ctx context.Context, sock *net.UDPConn, cfg quic.Config, files fs.FS,
 				delete(apps, c)
 			}
 		}
-		confirmed, done := false, false
+		if closing && len(apps) == 0 {
+			return nil
+		}
+		confirmed := false
 		for c := range endpoint.Connections() {
 			confirmed = confirmed || c.Confirmed()
-			r := apps[c]
+			entry := apps[c]
+			if report != nil {
+				event := ServerEvent{State: c.State(), Session: c.SessionInfo(), Confirmed: c.Confirmed(), KeyUpdated: c.KeyUpdateConfirmed()}
+				errors.As(c.Err(), &event.PeerClose)
+				if event != entry.event {
+					report(event)
+					entry.event = event
+				}
+			}
+			r := entry.responder
 			if c.State() == quic.Active && c.Ready() {
 				if r == nil {
 					r = &hq.Responder{Files: files}
-					apps[c] = r
+					entry.responder = r
 				}
 				if err := r.Step(c); err != nil {
 					if once {
@@ -74,8 +103,16 @@ func serve(ctx context.Context, sock *net.UDPConn, cfg quic.Config, files fs.FS,
 					c.CloseWithError(now, 1, "hq request failed")
 				}
 			}
+			apps[c] = entry
 			if once && r != nil && r.Complete() && !c.Pending() {
-				done = true
+				if err := c.Err(); err != nil {
+					var peer *quic.PeerClose
+					if !errors.As(err, &peer) || peer.Code != 0 {
+						return err
+					}
+				}
+				c.CloseWithError(now, 0, "")
+				closing = true
 			}
 		}
 		for {
@@ -112,9 +149,6 @@ func serve(ctx context.Context, sock *net.UDPConn, cfg quic.Config, files fs.FS,
 		if obs != nil && !established && confirmed {
 			obs.Established()
 			established = true
-		}
-		if done {
-			return nil
 		}
 		wake := time.Now().Add(100 * time.Millisecond)
 		if obs != nil {

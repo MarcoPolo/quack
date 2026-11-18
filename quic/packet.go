@@ -34,6 +34,7 @@ func (c *Conn) Receive(now Time, batch []Datagram) error {
 func (c *Conn) receivePacket(b []byte) (int, error) {
 	i, off, end := 2, 1+c.localLen, len(b)
 	var src []byte
+	early := false
 	if b[0]&0x80 != 0 {
 		var dst []byte
 		var ok bool
@@ -44,6 +45,8 @@ func (c *Conn) receivePacket(b []byte) (int, error) {
 		switch b[0] & 0x30 {
 		case 0:
 			i = 0
+		case 0x10:
+			early = true
 		case 0x20:
 			i = 1
 		case 0x30:
@@ -51,7 +54,7 @@ func (c *Conn) receivePacket(b []byte) (int, error) {
 		default:
 			return 0, nil
 		}
-		if !equalCID(dst, c.local[:c.localLen]) && !(c.server && i == 0 && equalCID(dst, c.initialDestination())) {
+		if !equalCID(dst, c.local[:c.localLen]) && !(c.server && (i == 0 || early) && equalCID(dst, c.initialDestination())) {
 			return 0, nil
 		}
 		r := reader{b: b[off:]}
@@ -68,14 +71,21 @@ func (c *Conn) receivePacket(b []byte) (int, error) {
 		return 0, nil
 	}
 	s := &c.spaces[i]
-	if s.discarded || s.rx.aead == nil || end > len(c.scratch) || end < off+20 {
+	key := &s.rx
+	if early {
+		if !c.server {
+			return end, nil
+		}
+		key = &c.early
+	}
+	if s.discarded || key.aead == nil || end > len(c.scratch) || end < off+20 {
 		return end, nil
 	}
 	p := c.scratch[:end]
 	copy(p, b[:end])
-	mask := s.rx.headerMask(p[off+4 : off+20])
+	mask := key.headerMask(p[off+4 : off+20])
 	bits := byte(0x1f)
-	if i != 2 {
+	if i != 2 || early {
 		bits = 0xf
 	}
 	p[0] ^= mask[0] & bits
@@ -94,9 +104,8 @@ func (c *Conn) receivePacket(b []byte) (int, error) {
 		return end, nil
 	}
 	h := p[:off+n]
-	key := &s.rx
 	update := false
-	if i == 2 && (p[0]&4 != 0) != s.rxPhase {
+	if i == 2 && !early && (p[0]&4 != 0) != s.rxPhase {
 		if pn < s.phaseStart {
 			key = &s.rxOld
 		} else {
@@ -111,25 +120,18 @@ func (c *Conn) receivePacket(b []byte) (int, error) {
 	if err != nil {
 		return end, nil
 	}
-	if (i == 2 && p[0]&0x18 != 0) || (i != 2 && p[0]&0x0c != 0) {
-		return end, ErrProtocol
-	}
+	reserved := (i == 2 && !early && p[0]&0x18 != 0) || ((i != 2 || early) && p[0]&0x0c != 0)
 	if c.close.state == Closing {
 		// Authenticate first, then respond at a limited rate. Peers in closing
 		// state can retransmit the exact same packet.
 		c.queueClose()
-		r := reader{b: data}
-		for len(r.b) != 0 && !r.bad {
-			t := r.v()
-			if t == 0 {
-				continue
-			}
-			if t == 0x1c || t == 0x1d {
-				c.receiveClose(i, t, &r)
-			}
-			break
+		if !early && !reserved {
+			c.findPeerClose(i, data)
 		}
 		return end, nil
+	}
+	if reserved {
+		return end, ErrProtocol
 	}
 	if update {
 		if !c.confirmed || pn < expected {
@@ -143,9 +145,7 @@ func (c *Conn) receivePacket(b []byte) (int, error) {
 			return end, err
 		}
 		if s.txPhase != s.rxPhase {
-			s.tx = s.txNext
-			s.txPhase = s.rxPhase
-			if err := s.tx.next(&s.txNext); err != nil {
+			if err := s.advanceWriteKeys(); err != nil {
 				return end, err
 			}
 		}
@@ -174,7 +174,10 @@ func (c *Conn) receivePacket(b []byte) (int, error) {
 		copy(s.recv.a[:], s.recv.a[1:])
 		s.recv.add(pn, pn+1)
 	}
-	eliciting, err := c.frames(i, data)
+	if early {
+		c.session.EarlyData = true
+	}
+	eliciting, err := c.framesAt(i, data, early)
 	if !s.discarded && s.recv.n > 0 {
 		s.ack = s.ack || eliciting
 	}
@@ -227,13 +230,20 @@ func (c *Conn) Send(now Time, out []Datagram) int {
 }
 func (c *Conn) sendPacket(i int, b []byte) int {
 	s := &c.spaces[i]
-	if s.discarded || s.tx.aead == nil {
+	key := &s.tx
+	early := i == 2 && key.aead == nil && c.EarlyReady()
+	if early {
+		key = &c.early
+	}
+	if s.discarded || key.aead == nil {
 		return 0
 	}
-	if i != 2 {
+	if i != 2 || early {
 		first := byte(0xc3)
 		if i == 1 {
 			first = 0xe3
+		} else if early {
+			first = 0xd3
 		}
 		b = append(b, first, 0, 0, 0, 1, byte(c.remoteLen))
 		b = append(b, c.remote[:c.remoteLen]...)
@@ -295,13 +305,13 @@ func (c *Conn) sendPacket(i int, b []byte) int {
 			b = append(b, 0)
 		}
 	}
-	if i != 2 {
+	if i != 2 || early {
 		binary.BigEndian.PutUint16(b[off-2:off], 0x4000|uint16(len(b)-off+16))
 	}
-	b = s.tx.aead.Seal(b[:off+4], s.tx.packetNonce(pn), b[off+4:], b[:off+4])
-	mask := s.tx.headerMask(b[off+4 : off+20])
+	b = key.aead.Seal(b[:off+4], key.packetNonce(pn), b[off+4:], b[:off+4])
+	mask := key.headerMask(b[off+4 : off+20])
 	bits := byte(0xf)
-	if i == 2 {
+	if i == 2 && !early {
 		bits = 0x1f
 	}
 	b[0] ^= mask[0] & bits
@@ -330,6 +340,9 @@ func (c *Conn) sendPacket(i int, b []byte) int {
 	}
 	if !c.server && i == 1 {
 		c.discard(0)
+	}
+	if early {
+		c.session.EarlyData = true
 	}
 	return len(b)
 }
@@ -368,6 +381,10 @@ func (c *Conn) nextSegment(i int, probing bool, budget uint64) segment {
 		return p
 	}
 	if i == 2 {
+		if c.keyUpdatePing {
+			c.keyUpdatePing = false
+			return segment{kind: 1}
+		}
 		if c.handshakeDone {
 			c.handshakeDone = false
 			return segment{kind: 0x1e}
@@ -394,7 +411,7 @@ func (c *Conn) nextSegment(i int, probing bool, budget uint64) segment {
 		for k := range c.streams {
 			j := (c.streamCursor + k) % len(c.streams)
 			t := &c.streams[j]
-			if !t.opened || t.finSent {
+			if !t.opened || t.finSent || (!c.server && t.id/4 >= c.peerBidi) {
 				continue
 			}
 			limit := min(t.write, max(c.peerStream, t.peerLimit))

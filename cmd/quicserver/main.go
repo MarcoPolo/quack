@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/marco/quic/hq"
+	"github.com/marco/quic/internal/tlsinterop"
 	"github.com/marco/quic/quic"
 	"github.com/marco/quic/udp"
 )
@@ -24,7 +25,14 @@ func main() {
 	rootPath := flag.String("root", ".", "directory to serve")
 	once := flag.Bool("once", false, "exit after one connection")
 	retry := flag.Bool("retry", false, "validate the source address with QUIC Retry")
+	sessions := flag.Bool("sessions", false, "issue TLS session tickets")
+	early := flag.Bool("early-data", false, "accept replayable 0-RTT hq requests and responses")
+	trace := flag.Bool("trace", false, "log interop connection state")
+	chacha := flag.Bool("chacha20", false, "offer only ChaCha20 for TLS 1.3")
 	flag.Parse()
+	if *chacha {
+		tlsinterop.ChaChaOnly()
+	}
 	cert, err := tls.LoadX509KeyPair(*certPath, *keyPath)
 	if err != nil {
 		log.Fatal(err)
@@ -46,11 +54,41 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	cfg := &tls.Config{Certificates: []tls.Certificate{cert}, NextProtos: []string{hq.ALPN}}
+	if *sessions || *early {
+		var key [32]byte
+		if _, err := rand.Read(key[:]); err != nil {
+			log.Fatal(err)
+		}
+		cfg.SetSessionTicketKeys([][32]byte{key})
+	}
+	keyLog, err := tlsinterop.KeyLog()
+	if err != nil {
+		log.Fatal(err)
+	}
+	if keyLog != nil {
+		defer keyLog.Close()
+		cfg.KeyLogWriter = keyLog
+	}
 	log.Printf("serving hq-interop on %s", sock.LocalAddr())
 	if *once {
 		err = udp.ServeOne(ctx, sock, cfg, root.FS(), nil)
 	} else {
-		err = udp.Serve(ctx, sock, quic.Config{TLS: cfg, RequireRetry: *retry, Random: rand.Reader, WallTime: time.Now()}, root.FS())
+		var report func(udp.ServerEvent)
+		if *trace {
+			report = func(e udp.ServerEvent) {
+				log.Printf("connection confirmed=%t resumed=%t early=%t cipher=%#x key-update=%t state=%d",
+					e.Confirmed, e.Session.Resumed, e.Session.EarlyData, e.Session.CipherSuite, e.KeyUpdated, e.State)
+				if e.PeerClose != nil {
+					log.Printf("peer close code=%#x application=%t reason=%q", e.PeerClose.Code, e.PeerClose.Application, e.PeerClose.Reason)
+				}
+			}
+		}
+		transport := quic.Config{TLS: cfg, RequireRetry: *retry, EnableSessions: *sessions || *early,
+			AllowEarlyData: *early, Random: rand.Reader, WallTime: time.Now()}
+		if *early {
+			transport.StreamSlots = 40
+		}
+		err = udp.ServeWithEvents(ctx, sock, transport, root.FS(), report)
 	}
 	if err != nil && ctx.Err() == nil {
 		log.Fatal(err)

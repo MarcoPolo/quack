@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/marco/quic/hq"
+	"github.com/marco/quic/internal/tlsinterop"
 	"github.com/marco/quic/quic"
 	"github.com/marco/quic/udp"
 )
@@ -29,17 +30,24 @@ func main() {
 	smallWindow := flag.Bool("small-window", false, "start with 64 KiB connection and 32 KiB stream receive windows")
 	root := flag.String("ca", "", "PEM certificate authority file")
 	insecure := flag.Bool("insecure", false, "skip certificate verification")
+	waitClose := flag.Bool("wait-close", false, "wait for a clean server close after the final response")
+	updateKeys := flag.Bool("key-update", false, "update QUIC packet keys during the transfer")
 	timeout := flag.Duration("timeout", 30*time.Second, "transfer deadline")
 	flag.Usage = func() {
 		fmt.Fprintln(os.Stderr, "usage: quicclient [options] https://host[:port]/file [more URLs at the same origin]")
 		flag.PrintDefaults()
 	}
+	session := flag.String("session", "", "use two connections with resumption or zerortt")
+	chacha := flag.Bool("chacha20", false, "offer only ChaCha20 for TLS 1.3")
 	flag.Parse()
+	if *chacha {
+		tlsinterop.ChaChaOnly()
+	}
 	if flag.NArg() == 0 || *outDir == "" && flag.NArg() != 1 || *outDir != "" && *output != "-" {
 		flag.Usage()
 		os.Exit(2)
 	}
-	if err := fetch(flag.Args(), *output, *outDir, *root, *insecure, *smallWindow, *timeout); err != nil {
+	if err := fetch(flag.Args(), *output, *outDir, *root, *insecure, *smallWindow, *updateKeys, *waitClose, *session, *timeout); err != nil {
 		log.Fatal(err)
 	}
 }
@@ -99,7 +107,7 @@ func (f *outputFile) finish() error {
 	return f.close()
 }
 
-func fetch(targets []string, output, outDir, root string, insecure, smallWindow bool, timeout time.Duration) error {
+func fetch(targets []string, output, outDir, root string, insecure, smallWindow, updateKeys, waitClose bool, session string, timeout time.Duration) error {
 	u, authority, err := targetURL(targets[0])
 	if err != nil {
 		return err
@@ -120,6 +128,14 @@ func fetch(targets []string, output, outDir, root string, insecure, smallWindow 
 		return err
 	}
 	cfg := &tls.Config{ServerName: u.Hostname(), NextProtos: []string{hq.ALPN}, InsecureSkipVerify: insecure}
+	keyLog, err := tlsinterop.KeyLog()
+	if err != nil {
+		return err
+	}
+	if keyLog != nil {
+		defer keyLog.Close()
+		cfg.KeyLogWriter = keyLog
+	}
 	if root != "" {
 		pem, err := os.ReadFile(root)
 		if err != nil {
@@ -184,5 +200,23 @@ func fetch(targets []string, output, outDir, root string, insecure, smallWindow 
 		transport.InitialMaxData = 64 << 10
 		transport.InitialMaxStreamData = 32 << 10
 	}
-	return udp.FetchMany(ctx, sock, addr, transport, requests, nil)
+	options := udp.FetchOptions{UpdateKeys: updateKeys, WaitForPeerClose: waitClose}
+	if session != "" {
+		if (session != "resumption" && session != "zerortt") || len(requests) < 2 {
+			return fmt.Errorf("session scenarios require resumption or zerortt and at least two URLs")
+		}
+		cfg.ClientSessionCache = tls.NewLRUClientSessionCache(1)
+		transport.EnableSessions = true
+		transport.AllowEarlyData = session == "zerortt"
+		if transport.AllowEarlyData {
+			transport.StreamSlots = 40
+		}
+		if err := udp.FetchMany(ctx, sock, addr, transport, requests[:1], nil); err != nil {
+			return err
+		}
+		requests = requests[1:]
+		options.RequireResumption = true
+		options.RequireEarlyData = transport.AllowEarlyData
+	}
+	return udp.FetchManyWithOptions(ctx, sock, addr, transport, requests, nil, options)
 }

@@ -26,6 +26,7 @@ const streamLimit = 8 << 20
 
 // MaxConcurrentStreams is the connection's bounded number of active bidirectional streams.
 const MaxConcurrentStreams = 8
+const maxStreamSlots = 64
 const maxStreamCount = 1 << 60
 const maxOffset = 1<<62 - 1
 const cryptoLimit = 32 << 10
@@ -40,11 +41,18 @@ type Config struct {
 	TLS *tls.Config
 	// RequireRetry makes an Endpoint validate new paths with a Retry token.
 	RequireRetry bool
+	// EnableSessions enables TLS tickets. Configure a client session cache and
+	// provision stable server TLS ticket keys across accepted connections.
+	EnableSessions bool
+	// AllowEarlyData opts into replayable 0-RTT. Use only for replay-safe work.
+	AllowEarlyData bool
+	// StreamSlots defaults to MaxConcurrentStreams and can be raised to 64.
+	StreamSlots int
 	// MaxUDPPayloadSize defaults to DatagramSize.
 	MaxUDPPayloadSize int
 	// Random supplies connection IDs and all TLS randomness.
 	Random io.Reader
-	// WallTime supplies certificate verification time when TLS.Time is nil.
+	// WallTime supplies wall time at monotonic time zero when TLS.Time is nil.
 	WallTime time.Time
 	// Zero uses the full bounded receive capacity.
 	InitialMaxData, InitialMaxStreamData uint64
@@ -83,7 +91,7 @@ type space struct {
 	active                                              int
 	rxNext, rxOld, txNext                               packetKey
 	rxPhase, txPhase                                    bool
-	phaseStart                                          uint64
+	phaseStart, txPhaseStart                            uint64
 	rx, tx                                              packetKey
 	recv                                                ranges
 	ack, ackDeferred                                    bool
@@ -110,6 +118,12 @@ type stream struct {
 }
 type Conn struct {
 	close                                                    closeState
+	keyUpdatePing                                            bool
+	sessions, allowEarly, earlyRejected                      bool
+	early                                                    packetKey
+	earlyLimits                                              sessionLimits
+	earlyUntil                                               Time
+	session                                                  SessionInfo
 	streamCursor                                             int
 	nextBidi, localBidi, blockedAt                           uint64
 	advertiseBidi, advertiseBlocked                          bool
@@ -130,7 +144,8 @@ type Conn struct {
 	retryLen, retryTokenLen                                  int
 	retryToken                                               [512]byte
 	spaces                                                   [3]space
-	streams                                                  [MaxConcurrentStreams]stream
+	streams                                                  []stream
+	inlineStreams                                            [MaxConcurrentStreams]stream
 	peerData, peerStream, peerBidi, dataSent                 uint64
 	receivedBytes, sentBytes                                 int
 	inFlight, cwnd, ssthresh                                 int
@@ -169,7 +184,7 @@ func newServer(cfg Config, initial []byte, slot int, original []byte) (*Conn, er
 }
 
 func newConn(cfg Config, dst, src []byte, server bool, slot int, original []byte) (*Conn, error) {
-	if cfg.TLS == nil || cfg.Random == nil || cfg.InitialMaxData > MaxConcurrentStreams*streamLimit || cfg.InitialMaxStreamData > streamLimit {
+	if cfg.TLS == nil || cfg.Random == nil || cfg.StreamSlots < 0 || cfg.StreamSlots > maxStreamSlots || cfg.InitialMaxData > uint64(cfg.streamSlots()*streamLimit) || cfg.InitialMaxStreamData > streamLimit {
 		return nil, ErrProtocol
 	}
 	if cfg.MaxUDPPayloadSize == 0 {
@@ -179,17 +194,23 @@ func newConn(cfg Config, dst, src []byte, server bool, slot int, original []byte
 		return nil, ErrProtocol
 	}
 	c := &Conn{udpPayload: cfg.MaxUDPPayloadSize, peerPayload: MaxDatagramSize,
-		scratch: make([]byte, cfg.MaxUDPPayloadSize), server: server, localLen: 8, cwnd: min(10*cfg.MaxUDPPayloadSize, max(14720, 2*cfg.MaxUDPPayloadSize)), ssthresh: 1 << 30, recoveryStart: -1, cubicEpoch: -1, ackExponent: 3, maxAckDelay: 25e6, idlePeriod: 30e9, idleAt: 30e9, appLimitedSince: -1}
+		scratch: make([]byte, cfg.MaxUDPPayloadSize), server: server, localLen: 8, cwnd: initialCwnd(cfg.MaxUDPPayloadSize), ssthresh: 1 << 30, recoveryStart: -1, cubicEpoch: -1, ackExponent: 3, maxAckDelay: 25e6, idlePeriod: 30e9, idleAt: 30e9, appLimitedSince: -1}
+	c.sessions, c.allowEarly = cfg.EnableSessions, cfg.EnableSessions && cfg.AllowEarlyData
+	if slots := cfg.streamSlots(); slots <= len(c.inlineStreams) {
+		c.streams = c.inlineStreams[:slots]
+	} else {
+		c.streams = make([]stream, slots)
+	}
 	c.streamWindow, c.connWindow = cfg.InitialMaxStreamData, cfg.InitialMaxData
 	if c.streamWindow == 0 {
 		c.streamWindow = streamLimit
 	}
 	if c.connWindow == 0 {
-		c.connWindow = MaxConcurrentStreams * streamLimit
+		c.connWindow = uint64(len(c.streams) * streamLimit)
 	}
 	c.localData = c.connWindow
 	if server {
-		c.localBidi = MaxConcurrentStreams
+		c.localBidi = uint64(len(c.streams))
 	}
 
 	var prefix int
@@ -233,11 +254,11 @@ func newConn(cfg Config, dst, src []byte, server bool, slot int, original []byte
 	t.Rand = cfg.Random
 	if t.Time == nil {
 		wall := cfg.WallTime
-		t.Time = func() time.Time { return wall }
+		t.Time = func() time.Time { return wall.Add(time.Duration(c.now)) }
 	}
 	t.MinVersion = tls.VersionTLS13
-	t.SessionTicketsDisabled = true
-	tc := &tls.QUICConfig{TLSConfig: t}
+	t.SessionTicketsDisabled = t.SessionTicketsDisabled || !c.sessions
+	tc := &tls.QUICConfig{TLSConfig: t, EnableSessionEvents: c.sessions}
 	if server {
 		c.tls = tls.QUICServer(tc)
 	} else {
@@ -376,6 +397,14 @@ func (c *Conn) tlsEvents() error {
 		case tls.QUICNoEvent:
 			return nil
 		case tls.QUICSetReadSecret, tls.QUICSetWriteSecret:
+			if e.Level == tls.QUICEncryptionLevelEarly {
+				if c.allowEarly {
+					if err := c.early.init(e.Suite, e.Data); err != nil {
+						return err
+					}
+				}
+				continue
+			}
 			i := levelIndex(e.Level)
 			if i < 0 {
 				continue
@@ -410,16 +439,41 @@ func (c *Conn) tlsEvents() error {
 			if err := c.peerParameters(e.Data); err != nil {
 				return err
 			}
+		case tls.QUICResumeSession:
+			c.resumeSession(e.SessionState)
+		case tls.QUICStoreSession:
+			e.SessionState.Extra = append(e.SessionState.Extra, c.remoteLimits().encode())
+			if err := c.tls.StoreSession(e.SessionState); err != nil {
+				return err
+			}
+		case tls.QUICRejectedEarlyData:
+			c.discardEarly()
 		case tls.QUICHandshakeDone:
-			if c.tls.ConnectionState().NegotiatedProtocol == "" {
+			state := c.tls.ConnectionState()
+			if state.NegotiatedProtocol == "" {
+				return ErrProtocol
+			}
+			if !c.server && !c.earlyRejected && c.early.aead != nil && !c.remoteLimits().permits(c.earlyLimits) {
 				return ErrProtocol
 			}
 			c.ready = true
+			c.session.Resumed, c.session.CipherSuite = state.DidResume, state.CipherSuite
 			if c.server {
 				c.confirmed = true
 				c.handshakeDone = true
 				c.discard(1)
+				c.earlyUntil = c.now + 3*c.ptoPeriod(2)
+				if c.sessions {
+					opts := tls.QUICSessionTicketOptions{EarlyData: c.allowEarly, Extra: [][]byte{c.localLimits().encode()}}
+					if err := c.tls.SendSessionTicket(opts); err != nil {
+						return err
+					}
+				}
+			} else {
+				c.early = packetKey{}
 			}
+		case tls.QUICErrorEvent:
+			return e.Err
 		case tls.QUICTransportParametersRequired:
 			return ErrProtocol
 		}
@@ -434,6 +488,16 @@ func (c *Conn) MaxUDPPayloadSize() int {
 	return min(c.udpPayload, c.peerPayload)
 }
 
+// StreamSlots reports the number of local stream slots.
+func (c *Conn) StreamSlots() int { return len(c.streams) }
+
+func (cfg Config) streamSlots() int {
+	if cfg.StreamSlots == 0 {
+		return MaxConcurrentStreams
+	}
+	return cfg.StreamSlots
+}
+
 func (c *Conn) Ready() bool     { return c.ready }
 func (c *Conn) Confirmed() bool { return c.confirmed }
 func (c *Conn) Err() error      { return c.err }
@@ -441,7 +505,7 @@ func (c *Conn) LocalID() []byte { return c.local[:c.localLen:c.localLen] }
 
 // OpenStream opens the next client-initiated bidirectional stream.
 func (c *Conn) OpenStream() (uint64, error) {
-	if c.server || !c.ready || c.close.state != Active {
+	if c.server || (!c.ready && !c.EarlyReady()) || c.close.state != Active {
 		return 0, ErrStream
 	}
 	if c.nextBidi >= c.peerBidi {
@@ -612,7 +676,7 @@ func (c *Conn) Pending() bool {
 		return c.close.state == Closing && c.close.pending != 0
 	}
 
-	if c.inFlight != 0 || c.handshakeDone || c.advertiseData || c.advertiseBidi || c.advertiseBlocked {
+	if c.inFlight != 0 || c.keyUpdatePing || c.handshakeDone || c.advertiseData || c.advertiseBidi || c.advertiseBlocked {
 		return true
 	}
 	for i := range c.spaces {
@@ -636,6 +700,9 @@ func (c *Conn) setTime(now Time) {
 		c.started = true
 		c.lastSend = now
 		c.resetIdle()
+	}
+	if c.server && c.confirmed && c.early.aead != nil && now >= c.earlyUntil {
+		c.early = packetKey{}
 	}
 	s := &c.spaces[2]
 	if s.rxOld.aead != nil && now >= s.oldKeyUntil {

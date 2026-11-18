@@ -46,7 +46,7 @@ type Endpoint struct {
 // NewEndpoint makes a bounded listener. maxConnections includes closing
 // and draining connections whose CIDs are still registered.
 func NewEndpoint(cfg Config, maxConnections int) (*Endpoint, error) {
-	if cfg.TLS == nil || cfg.Random == nil || cfg.InitialMaxStreamData > streamLimit || cfg.InitialMaxData > MaxConcurrentStreams*streamLimit || maxConnections < 1 || maxConnections > 65535 ||
+	if cfg.TLS == nil || cfg.Random == nil || cfg.InitialMaxStreamData > streamLimit || cfg.StreamSlots < 0 || cfg.StreamSlots > maxStreamSlots || cfg.InitialMaxData > uint64(cfg.streamSlots()*streamLimit) || maxConnections < 1 || maxConnections > 65535 ||
 		(cfg.MaxUDPPayloadSize != 0 && (cfg.MaxUDPPayloadSize < minInitialSize || cfg.MaxUDPPayloadSize > MaxDatagramSize)) {
 		return nil, ErrProtocol
 	}
@@ -110,14 +110,18 @@ func (e *Endpoint) destination(d AddressedDatagram) (*Conn, initialRoute, bool) 
 	if c := e.route(dst, d.Addr); c != nil {
 		return c, initialRoute{}, false
 	}
-	// Only an Initial can use the original client's destination CID.
-	if len(b) < minInitialSize || b[0]&0xf0 != 0xc0 || len(dst) < 8 {
+	// Initials and 0-RTT packets can still target the client's first DCID.
+	kind := b[0] & 0xf0
+	if (kind != 0xc0 && kind != 0xd0) || len(dst) < 8 {
 		return nil, initialRoute{}, false
 	}
 	key := initialRoute{length: uint8(len(dst)), addr: d.Addr}
 	copy(key.id[:], dst)
 	if i, ok := e.initials[key]; ok {
 		return e.slots[i].conn, key, false
+	}
+	if kind != 0xc0 || len(b) < minInitialSize {
+		return nil, initialRoute{}, false
 	}
 	return nil, key, true
 }

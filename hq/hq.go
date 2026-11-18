@@ -35,12 +35,20 @@ type requestState struct {
 }
 
 type Responder struct {
-	Files    fs.FS
-	requests [quic.MaxConcurrentStreams]requestState
-	served   bool
+	Files          fs.FS
+	requests       []requestState
+	inlineRequests [quic.MaxConcurrentStreams]requestState
+	served         bool
 }
 
 func (r *Responder) Step(c *quic.Conn) error {
+	if r.requests == nil {
+		if slots := c.StreamSlots(); slots <= len(r.inlineRequests) {
+			r.requests = r.inlineRequests[:slots]
+		} else {
+			r.requests = make([]requestState, slots)
+		}
+	}
 	for i := range r.requests {
 		s := &r.requests[i]
 		if s.active && !c.StreamOpen(s.id) {

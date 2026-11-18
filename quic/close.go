@@ -106,3 +106,70 @@ func (c *Conn) appendClose(i int, b []byte) []byte {
 	b = varint(b, uint64(len(reason)))
 	return append(b, reason...)
 }
+
+// A closing connection may receive a close after other frames. Skip their
+// wire encodings without running the active connection's frame handlers.
+func (c *Conn) findPeerClose(i int, data []byte) {
+	r := reader{b: data}
+	for len(r.b) != 0 && !r.bad {
+		t := r.v()
+		switch {
+		case t == 0x1c || t == 0x1d:
+			c.receiveClose(i, t, &r)
+			return
+		case t == 0 || t == 1 || t == 0x1e:
+		case t == 2 || t == 3:
+			r.v()
+			r.v()
+			count := r.v()
+			r.v()
+			if count > uint64(len(r.b)/2) {
+				return
+			}
+			for range count {
+				r.v()
+				r.v()
+			}
+			if t == 3 {
+				r.v()
+				r.v()
+				r.v()
+			}
+		case t == 4:
+			r.v()
+			r.v()
+			r.v()
+		case t == 5 || t == 0x11 || t == 0x15:
+			r.v()
+			r.v()
+		case t == 6:
+			r.v()
+			r.take(r.v())
+		case t == 7:
+			r.take(r.v())
+		case t >= 8 && t <= 15:
+			r.v()
+			if t&4 != 0 {
+				r.v()
+			}
+			if t&2 == 0 {
+				return // this STREAM consumes the remainder
+			}
+			r.take(r.v())
+		case t == 0x10 || t >= 0x12 && t <= 0x17 || t == 0x19:
+			r.v()
+		case t == 0x18:
+			r.v()
+			r.v()
+			n := r.take(1)
+			if n == nil || n[0] == 0 || n[0] > 20 {
+				return
+			}
+			r.take(uint64(n[0]) + 16)
+		case t == 0x1a || t == 0x1b:
+			r.take(8)
+		default:
+			return
+		}
+	}
+}

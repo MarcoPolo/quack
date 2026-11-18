@@ -41,7 +41,7 @@ func (c *Conn) receiveRetry(b, dst, src []byte, off int) error {
 	if err := s.rx.init(tls.TLS_AES_128_GCM_SHA256, server); err != nil {
 		return err
 	}
-	c.retryLen = copy(c.retryID[:], src)
+	c.retryLen = copy(c.retryID, src)
 	c.remoteLen = copy(c.remote[:], src)
 	c.retryTokenLen = copy(c.retryToken[:], body[off:])
 	for _, p := range s.sent[:s.active] {
@@ -50,6 +50,13 @@ func (c *Conn) receiveRetry(b, dst, src []byte, off int) error {
 	s.active, s.retries, s.cryptoSent = 0, 0, 0
 	s.historyFloor, s.largestAck = s.next, s.next
 	c.ptoCount, c.probe = 0, 0
+	c.srtt, c.rttvar, c.minRTT, c.latestRTT = 0, 0, 0, 0
+	c.cwnd = initialCwnd(c.udpPayload)
+	c.ssthresh, c.recoveryStart, c.cubicEpoch = 1<<30, -1, -1
+	c.cubicPrior, c.cubicMax, c.cubicOrigin, c.cubicK, c.cubicCredit, c.renoWindow = 0, 0, 0, 0, 0, 0
+	if c.early.aead != nil {
+		c.rewindEarly()
+	}
 	return nil
 }
 
@@ -71,18 +78,19 @@ func (e *Endpoint) queueRetry(now Time, d AddressedDatagram, dst, src []byte) {
 	if e.versionCount == len(e.versions) {
 		return
 	}
-	var retryID [endpointCIDLen]byte
-	if _, err := io.ReadFull(e.config.Random, retryID[:]); err != nil {
+	var random [1 + endpointCIDLen]byte
+	if _, err := io.ReadFull(e.config.Random, random[:]); err != nil {
 		return
 	}
-	p := []byte{0xf0, 0, 0, 0, 1, byte(len(src))}
+	retryID := random[1:]
+	p := []byte{0xf0 | random[0]&0xf, 0, 0, 0, 1, byte(len(src))}
 	p = append(p, src...)
 	p = append(p, byte(len(retryID)))
-	p = append(p, retryID[:]...)
+	p = append(p, retryID...)
 	token := binary.BigEndian.AppendUint64(nil, uint64(now))
 	token = append(token, dst...)
 	p = append(p, token...)
-	p = append(p, retryMAC(e.retryKey[:], d.Addr, retryID[:], src, token)...)
+	p = append(p, retryMAC(e.retryKey[:], d.Addr, retryID, src, token)...)
 	p = append(p, retryTag(dst, p)...)
 	v := &e.versions[e.versionCount]
 	v.length, v.addr = copy(v.data[:], p), d.Addr

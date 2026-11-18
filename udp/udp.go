@@ -67,8 +67,19 @@ func Fetch(ctx context.Context, sock *net.UDPConn, peer netip.AddrPort, tlsConfi
 	return FetchMany(ctx, sock, peer, quic.Config{TLS: tlsConfig, Random: rand.Reader, WallTime: time.Now()}, []Request{{Path: path, Destination: dst}}, obs)
 }
 
+// FetchOptions configure behaviors specific to an hq client invocation.
+type FetchOptions struct {
+	WaitForPeerClose                    bool
+	UpdateKeys                          bool
+	RequireResumption, RequireEarlyData bool
+}
+
 // FetchMany opens one bidirectional stream per request on the same connection.
 func FetchMany(ctx context.Context, sock *net.UDPConn, peer netip.AddrPort, cfg quic.Config, requests []Request, obs Observer) error {
+	return FetchManyWithOptions(ctx, sock, peer, cfg, requests, obs, FetchOptions{})
+}
+
+func FetchManyWithOptions(ctx context.Context, sock *net.UDPConn, peer netip.AddrPort, cfg quic.Config, requests []Request, obs Observer, options FetchOptions) error {
 	if len(requests) == 0 {
 		return hq.ErrRequest
 	}
@@ -91,9 +102,23 @@ func FetchMany(ctx context.Context, sock *net.UDPConn, peer netip.AddrPort, cfg 
 	var buf [32 << 10]byte
 	requested, first := 0, 0
 	remaining := len(requests)
+	updateKeys := options.UpdateKeys
 	return run(ctx, sock, peer, c, func() (bool, error) {
-		if !c.Confirmed() {
+		if !c.Confirmed() && !c.EarlyReady() {
 			return false, nil
+		}
+		if c.Confirmed() && options.RequireResumption && !c.SessionInfo().Resumed {
+			return false, errors.New("QUIC session did not resume")
+		}
+		if c.Confirmed() && options.RequireEarlyData && !c.SessionInfo().EarlyData {
+			return false, errors.New("QUIC 0-RTT data was not sent and accepted")
+		}
+		if updateKeys && requested > 0 {
+			updated, err := c.UpdateKeys()
+			if err != nil {
+				return false, err
+			}
+			updateKeys = !updated
 		}
 		for i := first; i < requested; i++ {
 			r := &responses[i]
@@ -138,8 +163,14 @@ func FetchMany(ctx context.Context, sock *net.UDPConn, peer netip.AddrPort, cfg 
 			responses[requested].id = id
 			requested++
 		}
+		if remaining == 0 && options.UpdateKeys && !c.KeyUpdateConfirmed() {
+			if c.State() != quic.Active {
+				return false, errors.New("QUIC key update was not confirmed")
+			}
+			return false, nil
+		}
 		return remaining == 0, nil
-	}, obs)
+	}, obs, options.WaitForPeerClose)
 }
 
 func unmap(p netip.AddrPort) netip.AddrPort { return netip.AddrPortFrom(p.Addr().Unmap(), p.Port()) }
@@ -151,10 +182,10 @@ func readDeadline(ctx context.Context, t time.Time) time.Time {
 }
 func isTimeout(err error) bool { var e net.Error; return errors.As(err, &e) && e.Timeout() }
 
-func run(ctx context.Context, sock *net.UDPConn, peer netip.AddrPort, c *quic.Conn, app func() (bool, error), obs Observer) error {
+func run(ctx context.Context, sock *net.UDPConn, peer netip.AddrPort, c *quic.Conn, app func() (bool, error), obs Observer, waitForPeerClose bool) error {
 	start := time.Now()
 	var in, out batch
-	established := false
+	established, completed := false, false
 	peer = unmap(peer)
 	wire, err := newSocket(sock, peer)
 	if err != nil {
@@ -163,15 +194,20 @@ func run(ctx context.Context, sock *net.UDPConn, peer netip.AddrPort, c *quic.Co
 	defer wire.close()
 	for {
 		if err := ctx.Err(); err != nil {
+			if completed && !waitForPeerClose {
+				return nil
+			}
 			return err
 		}
 		if obs != nil && !established && c.Confirmed() {
 			obs.Established()
 			established = true
 		}
-		done, err := app()
-		if err != nil {
-			return err
+		if !completed {
+			completed, err = app()
+			if err != nil {
+				return err
+			}
 		}
 		now := quic.Time(time.Since(start))
 		if obs != nil {
@@ -200,18 +236,20 @@ func run(ctx context.Context, sock *net.UDPConn, peer netip.AddrPort, c *quic.Co
 				break
 			}
 		}
-		if c.Err() != nil {
+		if c.State() == quic.Closed {
+			if completed && (!waitForPeerClose || cleanPeerClose(c.Err())) {
+				return nil
+			}
 			return c.Err()
 		}
-		if done {
+		if completed && !waitForPeerClose && c.State() == quic.Active {
 			c.CloseWithError(now, 0, "")
-			out.reset()
-			if n := c.Send(now, out.packets[:]); n != 0 {
-				if err := wire.send(out.packets[:n]); err != nil {
-					return err
-				}
+			continue
+		}
+		if err := c.Err(); err != nil {
+			if !completed || !cleanPeerClose(err) {
+				return err
 			}
-			return nil
 		}
 		wake := time.Now().Add(100 * time.Millisecond)
 		if obs != nil {
@@ -249,4 +287,9 @@ func run(ctx context.Context, sock *net.UDPConn, peer netip.AddrPort, c *quic.Co
 			return err
 		}
 	}
+}
+
+func cleanPeerClose(err error) bool {
+	var close *quic.PeerClose
+	return errors.As(err, &close) && close.Code == 0
 }
