@@ -24,7 +24,10 @@ func (c *Conn) frames(i int, data []byte) (bool, error) {
 			if r.bad || end > cryptoLimit || !s.cryptoRanges.add(offset, end) {
 				return false, ErrProtocol
 			}
-			copy(s.cryptoIn[max(offset, s.cryptoRead):max(end, s.cryptoRead)], p[min(uint64(len(p)), max(offset, s.cryptoRead)-offset):])
+			if end > s.cryptoRead {
+				start := max(offset, s.cryptoRead)
+				copy(s.cryptoIn[start:end], p[start-offset:])
+			}
 			if until := s.cryptoRanges.contiguous(); until > s.cryptoRead {
 				if err := c.tls.HandleData(levels[i], s.cryptoIn[s.cryptoRead:until]); err != nil {
 					return false, err
@@ -53,11 +56,17 @@ func (c *Conn) frames(i int, data []byte) (bool, error) {
 				return false, ErrProtocol
 			}
 			if !s.opened {
-				if !c.server {
+				if !c.server || end > c.streamWindow {
 					return false, ErrProtocol
 				}
 				c.initStream(s, id)
 			}
+			delta := max(end, s.recvHigh) - s.recvHigh
+			if end > s.localLimit || delta > c.localData-c.recvTotal {
+				return false, ErrProtocol
+			}
+			c.recvTotal += delta
+			s.recvHigh += delta
 			if s.finReceived && (end > s.final || typ&1 != 0 && end != s.final) {
 				return false, ErrProtocol
 			}
@@ -113,6 +122,7 @@ func (c *Conn) frames(i int, data []byte) (bool, error) {
 				return false, ErrProtocol
 			}
 			c.confirmed = true
+			c.peerValidated = true
 			c.discard(1)
 		default:
 			return false, ErrProtocol

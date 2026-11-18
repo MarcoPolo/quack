@@ -8,17 +8,19 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"time"
 )
 
 type Time int64
 
 const Never Time = 1<<63 - 1
 const DatagramSize = 1200
-const streamLimit = 4 << 20
+const streamLimit = 8 << 20
 const maxStreams = 8
 const cryptoLimit = 32 << 10
 
 var ErrProtocol = errors.New("quic: protocol or capacity error")
+var ErrIdle = errors.New("quic: idle timeout")
 var ErrStream = errors.New("quic: unavailable stream")
 
 type Datagram struct{ Data []byte }
@@ -27,6 +29,10 @@ type Config struct {
 	TLS *tls.Config
 	// Random supplies connection IDs and all TLS randomness.
 	Random io.Reader
+	// WallTime supplies certificate verification time when TLS.Time is nil.
+	WallTime time.Time
+	// Zero uses the full bounded receive capacity.
+	InitialMaxData, InitialMaxStreamData uint64
 }
 
 type segment struct {
@@ -42,23 +48,42 @@ type sentPacket struct {
 	size int
 	body segment
 }
+type lossStatus uint8
+
+const (
+	packetOutstanding lossStatus = iota
+	packetAcked
+	packetLost
+)
+
+type packetHistory struct {
+	time     Time
+	status   lossStatus
+	rttKnown bool
+}
 type space struct {
-	rxNext, rxOld, txNext               packetKey
-	rxPhase, txPhase                    bool
-	phaseStart                          uint64
-	rx, tx                              packetKey
-	recv                                ranges
-	ack                                 bool
-	next, largestAck                    uint64 // largest acknowledged plus one
-	sent                                [512]sentPacket
-	retry                               [512]segment
-	retries                             int
-	cryptoIn, cryptoOut                 [cryptoLimit]byte
-	cryptoRanges                        ranges
-	cryptoRead, cryptoWrite, cryptoSent uint64
-	discarded                           bool
+	history                                             [1024]packetHistory
+	historyFloor, ackedThrough, persistentEnd, oldestPN uint64
+	oldKeyUntil, lastEliciting                          Time
+	active                                              int
+	rxNext, rxOld, txNext                               packetKey
+	rxPhase, txPhase                                    bool
+	phaseStart                                          uint64
+	rx, tx                                              packetKey
+	recv                                                ranges
+	ack                                                 bool
+	next, largestAck                                    uint64 // largest acknowledged plus one
+	sent                                                [512]sentPacket
+	retry                                               [512]segment
+	retries                                             int
+	cryptoIn, cryptoOut                                 [cryptoLimit]byte
+	cryptoRanges                                        ranges
+	cryptoRead, cryptoWrite, cryptoSent                 uint64
+	discarded                                           bool
 }
 type stream struct {
+	recvHigh, localLimit                 uint64
+	advertiseLimit                       bool
 	id                                   uint64
 	in, out                              []byte
 	recv                                 ranges
@@ -68,28 +93,36 @@ type stream struct {
 	opened, finish, finSent, finReceived bool
 }
 type Conn struct {
-	tls                                                *tls.QUICConn
-	server, ready, confirmed, handshakeDone, validated bool
-	local, remote, original                            [20]byte
-	localLen, remoteLen, originalLen                   int
-	gotRemote                                          bool
-	spaces                                             [3]space
-	streams                                            [maxStreams]stream
-	peerData, peerStream, peerBidi, dataSent           uint64
-	receivedBytes, sentBytes                           int
-	inFlight, cwnd, ssthresh                           int
-	recoveryStart, srtt, rttvar, minRTT, latestRTT     Time
-	cubicEpoch                                         Time
-	cubicMax, cubicOrigin, cubicK                      float64
-	renoWindow                                         float64
-	ptoCount                                           uint
-	ackExponent                                        uint
-	maxAckDelay                                        Time
-	probe                                              int
-	probeSpace                                         int
-	now                                                Time
-	err                                                error
-	scratch                                            [DatagramSize + 256]byte
+	streamCursor                                             int
+	recvTotal, consumed, localData, streamWindow, connWindow uint64
+	advertiseData                                            bool
+	started, peerValidated                                   bool
+	lastSend, appLimitedSince                                Time
+	cubicPrior, cubicCredit                                  float64
+	idleAt, idlePeriod                                       Time
+	sentSinceReceive                                         bool
+	tls                                                      *tls.QUICConn
+	server, ready, confirmed, handshakeDone, validated       bool
+	local, remote, original                                  [20]byte
+	localLen, remoteLen, originalLen                         int
+	gotRemote                                                bool
+	spaces                                                   [3]space
+	streams                                                  [maxStreams]stream
+	peerData, peerStream, peerBidi, dataSent                 uint64
+	receivedBytes, sentBytes                                 int
+	inFlight, cwnd, ssthresh                                 int
+	recoveryStart, srtt, rttvar, minRTT, latestRTT           Time
+	cubicEpoch                                               Time
+	cubicMax, cubicOrigin, cubicK                            float64
+	renoWindow                                               float64
+	ptoCount                                                 uint
+	ackExponent                                              uint
+	maxAckDelay                                              Time
+	probe                                                    int
+	probeSpace                                               int
+	now                                                      Time
+	err                                                      error
+	scratch                                                  [DatagramSize + 256]byte
 }
 
 func NewClient(cfg Config) (*Conn, error) { return newConn(cfg, nil, nil, false) }
@@ -108,10 +141,19 @@ func NewServer(cfg Config, initial []byte) (*Conn, error) {
 }
 
 func newConn(cfg Config, dst, src []byte, server bool) (*Conn, error) {
-	if cfg.TLS == nil || cfg.Random == nil {
+	if cfg.TLS == nil || cfg.Random == nil || cfg.InitialMaxData > maxStreams*streamLimit || cfg.InitialMaxStreamData > streamLimit {
 		return nil, ErrProtocol
 	}
-	c := &Conn{server: server, localLen: 8, cwnd: 10 * DatagramSize, ssthresh: 1 << 30, recoveryStart: -1, cubicEpoch: -1, ackExponent: 3, maxAckDelay: 25e6}
+	c := &Conn{server: server, localLen: 8, cwnd: 10 * DatagramSize, ssthresh: 1 << 30, recoveryStart: -1, cubicEpoch: -1, ackExponent: 3, maxAckDelay: 25e6, idlePeriod: 30e9, idleAt: 30e9, appLimitedSince: -1}
+	c.streamWindow, c.connWindow = cfg.InitialMaxStreamData, cfg.InitialMaxData
+	if c.streamWindow == 0 {
+		c.streamWindow = streamLimit
+	}
+	if c.connWindow == 0 {
+		c.connWindow = maxStreams * streamLimit
+	}
+	c.localData = c.connWindow
+
 	if _, err := io.ReadFull(cfg.Random, c.local[:c.localLen]); err != nil {
 		return nil, err
 	}
@@ -139,6 +181,10 @@ func newConn(cfg Config, dst, src []byte, server bool) (*Conn, error) {
 	}
 	t := cfg.TLS.Clone()
 	t.Rand = cfg.Random
+	if t.Time == nil {
+		wall := cfg.WallTime
+		t.Time = func() time.Time { return wall }
+	}
 	t.MinVersion = tls.VersionTLS13
 	t.SessionTicketsDisabled = true
 	tc := &tls.QUICConfig{TLSConfig: t}
@@ -149,9 +195,11 @@ func newConn(cfg Config, dst, src []byte, server bool) (*Conn, error) {
 	}
 	c.tls.SetTransportParameters(c.parameters())
 	if err := c.tls.Start(context.Background()); err != nil {
+		c.tls.Close()
 		return nil, err
 	}
 	if err := c.tlsEvents(); err != nil {
+		c.tls.Close()
 		return nil, err
 	}
 	return c, nil
@@ -166,7 +214,7 @@ func (c *Conn) parameters() []byte {
 	p = append(p, 15, byte(c.localLen))
 	p = append(p, c.local[:c.localLen]...)
 	for _, param := range [...]struct{ id, value uint64 }{
-		{1, 30000}, {3, DatagramSize}, {4, maxStreams * streamLimit}, {5, streamLimit}, {6, streamLimit},
+		{1, 30000}, {3, DatagramSize}, {4, c.connWindow}, {5, c.streamWindow}, {6, c.streamWindow},
 		{8, maxStreams}, {9, 0}, {10, 3}, {11, 0}, {14, 2},
 	} {
 		var buf [8]byte
@@ -199,13 +247,17 @@ func (c *Conn) peerParameters(p []byte) error {
 			if !bytes.Equal(data, c.remote[:c.remoteLen]) {
 				return ErrProtocol
 			}
-		case 4, 5, 6, 8, 10, 11:
+		case 1, 4, 5, 6, 8, 10, 11:
 			v := reader{b: data}
 			n := v.v()
 			if v.bad || len(v.b) != 0 {
 				return ErrProtocol
 			}
 			switch id {
+			case 1:
+				if n != 0 && n < 30000 {
+					c.idlePeriod = Time(n) * 1e6
+				}
 			case 4:
 				c.peerData = n
 			case 5:
@@ -293,6 +345,9 @@ func (c *Conn) tlsEvents() error {
 				return err
 			}
 		case tls.QUICHandshakeDone:
+			if c.tls.ConnectionState().NegotiatedProtocol == "" {
+				return ErrProtocol
+			}
 			c.ready = true
 			if c.server {
 				c.confirmed = true
@@ -327,6 +382,7 @@ func (c *Conn) OpenStream() (uint64, error) {
 func (c *Conn) initStream(s *stream, id uint64) {
 	s.id = id
 	s.opened = true
+	s.localLimit = c.streamWindow
 	s.in = make([]byte, streamLimit)
 	s.out = make([]byte, streamLimit)
 }
@@ -355,6 +411,17 @@ func (c *Conn) Read(id uint64, p []byte) (int, bool) {
 	end := s.recv.contiguous()
 	n := copy(p, s.in[s.read:end])
 	s.read += uint64(n)
+	if n > 0 {
+		c.consumed += uint64(n)
+		if s.localLimit < streamLimit && s.read+c.streamWindow/2 >= s.localLimit {
+			s.localLimit = min(streamLimit, s.read+c.streamWindow)
+			s.advertiseLimit = true
+		}
+		if c.localData < maxStreams*streamLimit && c.consumed+c.connWindow/2 >= c.localData {
+			c.localData = min(maxStreams*streamLimit, c.consumed+c.connWindow)
+			c.advertiseData = true
+		}
+	}
 	return n, s.finReceived && s.read == s.final
 }
 
@@ -381,7 +448,7 @@ func (c *Conn) Close() error { return c.tls.Close() }
 
 // Pending reports whether this connection has outstanding send work.
 func (c *Conn) Pending() bool {
-	if c.inFlight != 0 || c.handshakeDone {
+	if c.inFlight != 0 || c.handshakeDone || c.advertiseData {
 		return true
 	}
 	for i := range c.spaces {
@@ -392,9 +459,29 @@ func (c *Conn) Pending() bool {
 	}
 	for i := range c.streams {
 		s := &c.streams[i]
-		if s.opened && (s.sent < s.write || s.finish && !s.finSent) {
+		if s.opened && (s.advertiseLimit || s.sent < s.write || s.finish && !s.finSent) {
 			return true
 		}
 	}
 	return false
+}
+
+func (c *Conn) setTime(now Time) {
+	c.now = now
+	if !c.started {
+		c.started = true
+		c.lastSend = now
+		c.resetIdle()
+	}
+	s := &c.spaces[2]
+	if s.rxOld.aead != nil && now >= s.oldKeyUntil {
+		s.rxOld = packetKey{}
+	}
+}
+func (c *Conn) resetIdle() {
+	rtt, rttvar := c.srtt, c.rttvar
+	if rtt == 0 {
+		rtt, rttvar = 333e6, 166500000
+	}
+	c.idleAt = c.now + max(c.idlePeriod, 3*(rtt+max(4*rttvar, 1e6)+c.maxAckDelay))
 }

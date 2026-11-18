@@ -7,7 +7,7 @@ func (c *Conn) Receive(now Time, batch []Datagram) error {
 	if c.err != nil {
 		return c.err
 	}
-	c.now = now
+	c.setTime(now)
 	for _, d := range batch {
 		c.receivedBytes += len(d.Data)
 		for b := d.Data; len(b) > 0; {
@@ -81,7 +81,7 @@ func (c *Conn) receivePacket(b []byte) (int, error) {
 		expected = s.recv.a[s.recv.n-1].end
 	}
 	pn := decodePN(expected, truncated, uint(n*8))
-	if s.recv.contains(pn) {
+	if pn < s.oldestPN || s.recv.contains(pn) {
 		return end, nil
 	}
 	h := p[:off+n]
@@ -110,6 +110,7 @@ func (c *Conn) receivePacket(b []byte) (int, error) {
 			return end, ErrProtocol
 		}
 		s.rxOld, s.rx = s.rx, s.rxNext
+		s.oldKeyUntil = c.now + 3*c.ptoPeriod(2)
 		s.rxPhase = !s.rxPhase
 		s.phaseStart = pn
 		if err := s.rx.next(&s.rxNext); err != nil {
@@ -123,16 +124,29 @@ func (c *Conn) receivePacket(b []byte) (int, error) {
 			}
 		}
 	}
+	if i != 2 && c.gotRemote && !equalCID(src, c.remote[:c.remoteLen]) {
+		return end, nil
+	}
 	if !c.gotRemote && i == 0 {
 		c.remoteLen = copy(c.remote[:], src)
 		c.gotRemote = true
 	}
 	if c.server && i == 1 {
 		c.validated = true
+		c.peerValidated = true
 		c.discard(0)
 	}
+	c.resetIdle()
+	c.sentSinceReceive = false
 	if !s.recv.add(pn, pn+1) {
-		return end, ErrProtocol
+		old := s.recv.a[0]
+		if pn < old.start {
+			return end, nil
+		}
+		s.oldestPN = old.end
+		s.recv.n--
+		copy(s.recv.a[:], s.recv.a[1:])
+		s.recv.add(pn, pn+1)
 	}
 	eliciting, err := c.frames(i, data)
 	if !s.discarded {
@@ -158,7 +172,7 @@ func (c *Conn) Send(now Time, out []Datagram) int {
 	if c.err != nil {
 		return 0
 	}
-	c.now = now
+	c.setTime(now)
 	for j := range out {
 		if cap(out[j].Data) < DatagramSize {
 			return j
@@ -176,6 +190,9 @@ func (c *Conn) Send(now Time, out []Datagram) int {
 			}
 		}
 		if !written {
+			if c.inFlight == 0 && c.appLimitedSince < 0 {
+				c.appLimitedSince = c.now
+			}
 			return j
 		}
 	}
@@ -187,18 +204,9 @@ func (c *Conn) sendPacket(i int, b []byte) int {
 		return 0
 	}
 	var body segment
-	var slot *sentPacket
 	probing := c.probe > 0 && c.probeSpace == i
-	if c.inFlight+DatagramSize <= c.cwnd || probing {
-		for j := range s.sent {
-			if s.sent[j].size == 0 {
-				slot = &s.sent[j]
-				break
-			}
-		}
-		if slot != nil {
-			body = c.nextSegment(i, probing)
-		}
+	if probing && s.active < len(s.sent) || c.inFlight+DatagramSize <= c.cwnd && s.active < len(s.sent)-2 {
+		body = c.nextSegment(i, probing)
 	}
 	if !s.ack && body.kind == 0 {
 		return 0
@@ -227,6 +235,10 @@ func (c *Conn) sendPacket(i int, b []byte) int {
 	off := len(b)
 	pn := s.next
 	s.next++
+	if s.next > uint64(len(s.history)) {
+		s.historyFloor = s.next - uint64(len(s.history))
+	}
+	*s.previous(pn) = packetHistory{time: c.now, rttKnown: c.srtt != 0}
 	b = binary.BigEndian.AppendUint32(b, uint32(pn))
 	if s.ack {
 		b = appendAck(b, &s.recv)
@@ -252,8 +264,21 @@ func (c *Conn) sendPacket(i int, b []byte) int {
 		b[off+j] ^= mask[j+1]
 	}
 	if body.kind != 0 {
-		*slot = sentPacket{pn: pn, time: c.now, size: len(b), body: body}
+		s.sent[s.active] = sentPacket{pn: pn, time: c.now, size: len(b), body: body}
+		s.active++
+		s.lastEliciting = c.now
+		c.lastSend = c.now
+		if c.appLimitedSince >= 0 {
+			if c.cubicEpoch >= 0 {
+				c.cubicEpoch += c.now - c.appLimitedSince
+			}
+			c.appLimitedSince = -1
+		}
 		c.inFlight += len(b)
+		if !c.sentSinceReceive {
+			c.resetIdle()
+			c.sentSinceReceive = true
+		}
 		if probing {
 			c.probe--
 		}
@@ -296,7 +321,19 @@ func (c *Conn) nextSegment(i int, probing bool) segment {
 			c.handshakeDone = false
 			return segment{kind: 0x1e}
 		}
+		if c.advertiseData {
+			c.advertiseData = false
+			return segment{kind: 0x10, offset: c.localData}
+		}
 		for j := range c.streams {
+			t := &c.streams[j]
+			if t.advertiseLimit {
+				t.advertiseLimit = false
+				return segment{kind: 0x11, stream: uint8(j), offset: t.localLimit}
+			}
+		}
+		for k := range c.streams {
+			j := (c.streamCursor + k) % len(c.streams)
 			t := &c.streams[j]
 			if !t.opened || t.finSent {
 				continue
@@ -311,12 +348,13 @@ func (c *Conn) nextSegment(i int, probing bool) segment {
 			t.sent += n
 			c.dataSent += n
 			t.finSent = fin
+			c.streamCursor = (j + 1) % len(c.streams)
 			return p
 		}
 	}
 	if probing {
 		var oldest *sentPacket
-		for j := range s.sent {
+		for j := range s.sent[:s.active] {
 			p := &s.sent[j]
 			if p.size != 0 && (oldest == nil || p.pn < oldest.pn) {
 				oldest = p
@@ -349,6 +387,11 @@ func (c *Conn) appendSegment(i int, b []byte, p segment) []byte {
 		b = varint(b, p.offset)
 		b = varint(b, uint64(p.length))
 		return append(b, s.out[p.offset:p.offset+uint64(p.length)]...)
+	case 0x10:
+		return varint(append(b, p.kind), p.offset)
+	case 0x11:
+		b = varint(append(b, p.kind), c.streams[p.stream].id)
+		return varint(b, p.offset)
 	default:
 		return append(b, p.kind)
 	}

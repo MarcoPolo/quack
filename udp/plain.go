@@ -29,3 +29,5 @@ func (s *plainSocket) receive(in *batch) (int, error) {
 	in.packets[0].Data = in.storage[0][:n]
 	return 1, nil
 }
+
+func (s *plainSocket) close() {}

@@ -68,11 +68,13 @@ func (r *Responder) Step(c *quic.Conn) error {
 	}
 	return nil
 }
-func (r *Responder) Complete() bool {
-	for _, done := range r.done {
-		if done {
-			return true
+func (r *Responder) Complete(c *quic.Conn) bool {
+	haveResponse := false
+	for i, done := range r.done {
+		if c.StreamOpen(uint64(i)*4) && !done {
+			return false
 		}
+		haveResponse = haveResponse || done
 	}
-	return false
+	return haveResponse
 }

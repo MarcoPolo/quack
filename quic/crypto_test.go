@@ -1,0 +1,108 @@
+package quic
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"crypto/tls"
+	"encoding/hex"
+	"strings"
+	"testing"
+)
+
+func hexBytes(t *testing.T, s string) []byte {
+	t.Helper()
+	b, err := hex.DecodeString(strings.Join(strings.Fields(s), ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+func expectHex(t *testing.T, name string, got []byte, want string) {
+	t.Helper()
+	if !bytes.Equal(got, hexBytes(t, want)) {
+		t.Fatalf("%s = %x, want %s", name, got, want)
+	}
+}
+
+// RFC 9001, Appendices A.1 and A.2.
+func TestInitialVector(t *testing.T) {
+	client, server := initialSecrets(hexBytes(t, "8394c8f03e515708"))
+	expectHex(t, "client secret", client, "c00cf151ca5be075ed0ebfb5c80323c42d6b7db67881289af4008f1f6c357aea")
+	expectHex(t, "server secret", server, "3c199828fd139efd216c155ad844cc81fb82fa8d7446fa7d78be803acdda951b")
+	var k packetKey
+	if err := k.init(tls.TLS_AES_128_GCM_SHA256, client); err != nil {
+		t.Fatal(err)
+	}
+	expectHex(t, "client IV", k.iv[:], "fa044b2f42a3fd3b46fb255c")
+	header := hexBytes(t, "c300000001088394c8f03e5157080000449e00000002")
+	payload := make([]byte, 1162)
+	copy(payload, hexBytes(t, `
+		060040f1010000ed0303ebf8fa56f129 39b9584a3896472ec40bb863cfd3e868
+		04fe3a47f06a2b69484c000004130113 02010000c000000010000e00000b6578
+		616d706c652e636f6dff01000100000a 00080006001d00170018001000070005
+		04616c706e0005000501000000000033 00260024001d00209370b2c9caa47fba
+		baf4559fedba753de171fa71f50f1ce1 5d43e994ec74d748002b000302030400
+		0d0010000e0403050306030203080408 050806002d00020101001c0002400100
+		3900320408ffffffffffffffff050480 00ffff07048000ffff08011001048000
+		75300901100f088394c8f03e51570806 048000ffff
+	`))
+	packet := k.aead.Seal(bytes.Clone(header), k.packetNonce(2), payload, header)
+	sample := packet[len(header) : len(header)+16]
+	mask := k.headerMask(sample)
+	expectHex(t, "header mask", mask[:5], "437b9aec36")
+	packet[0] ^= mask[0] & 0xf
+	for i := range 4 {
+		packet[len(header)-4+i] ^= mask[1+i]
+	}
+	digest := sha256.Sum256(packet)
+	expectHex(t, "protected Initial SHA-256", digest[:], "73fa0210cb4a5a17dc10b9dc98e5cc359ba1c20fe7c0e93a9e1dcb473c37e097")
+	mask = k.headerMask(sample)
+	packet[0] ^= mask[0] & 0xf
+	for i := range 4 {
+		packet[len(header)-4+i] ^= mask[1+i]
+	}
+	plain, err := k.aead.Open(nil, k.packetNonce(2), packet[len(header):], packet[:len(header)])
+	if err != nil || !bytes.Equal(plain, payload) {
+		t.Fatalf("Initial unprotect: %v", err)
+	}
+}
+
+// RFC 9001, Appendix A.5.
+func TestChaChaVector(t *testing.T) {
+	var k, next packetKey
+	secret := hexBytes(t, "9ac312a7f877468ebe69422748ad00a15443f18203a07d6060f688f30f21632b")
+	if err := k.init(tls.TLS_CHACHA20_POLY1305_SHA256, secret); err != nil {
+		t.Fatal(err)
+	}
+	if err := k.next(&next); err != nil {
+		t.Fatal(err)
+	}
+	expectHex(t, "updated secret", next.secret[:32], "1223504755036d556342ee9361d253421a826c9ecdf3c7148684b36b714881f9")
+	pn := decodePN(654360560, 49140, 24)
+	if pn != 654360564 {
+		t.Fatalf("decoded packet number %d", pn)
+	}
+	header := hexBytes(t, "4200bff4")
+	packet := k.aead.Seal(bytes.Clone(header), k.packetNonce(pn), []byte{1}, header)
+	mask := k.headerMask(packet[5:])
+	expectHex(t, "header mask", mask[:5], "aefefe7d03")
+	packet[0] ^= mask[0] & 0x1f
+	for i := range 3 {
+		packet[1+i] ^= mask[1+i]
+	}
+	expectHex(t, "protected packet", packet, "4cfe4189655e5cd55c41f69080575d7999c25a5bfb")
+}
+func TestVarintVectors(t *testing.T) {
+	for _, v := range []struct {
+		value uint64
+		wire  string
+	}{
+		{37, "25"}, {15293, "7bbd"}, {494878333, "9d7f3e7d"}, {151288809941952652, "c2197c5eff14e88c"},
+	} {
+		expectHex(t, "encoded integer", varint(nil, v.value), v.wire)
+		r := reader{b: hexBytes(t, v.wire)}
+		if n := r.v(); r.bad || n != v.value || len(r.b) != 0 {
+			t.Fatalf("decoding %s returned %d", v.wire, n)
+		}
+	}
+}

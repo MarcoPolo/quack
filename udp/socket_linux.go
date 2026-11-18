@@ -293,3 +293,9 @@ func (s *linuxSocket) mmsg(read bool, count int) (int, error) {
 	}
 	return int(n), nil
 }
+
+func (s *linuxSocket) close() {
+	if s.gro {
+		s.raw.Control(func(fd uintptr) { unix.SetsockoptInt(int(fd), unix.IPPROTO_UDP, unix.UDP_GRO, 0) })
+	}
+}

@@ -8,10 +8,10 @@ func (c *Conn) discard(i int) {
 		return
 	}
 	s.discarded = true
-	for j := range s.sent {
+	for j := range s.sent[:s.active] {
 		c.inFlight -= s.sent[j].size
 	}
-	clear(s.sent[:])
+	s.active = 0
 	c.ptoCount = 0
 	if c.probeSpace == i {
 		c.probe = 0
@@ -26,15 +26,21 @@ func (c *Conn) acknowledge(i int, r *reader, ecn bool) error {
 	end, start := largest+1, largest-span
 	var sample Time
 	var haveSample, acked bool
+	if largest+1 > s.largestAck && largest >= s.historyFloor {
+		sample = max(1, c.now-s.previous(largest).time)
+		haveSample = true
+	}
 	for {
-		for j := range s.sent {
+		for pn := max(start, s.historyFloor, s.ackedThrough); pn < end; pn++ {
+			s.previous(pn).status = packetAcked
+		}
+		if start <= s.ackedThrough {
+			s.ackedThrough = max(s.ackedThrough, end)
+		}
+		for j := range s.sent[:s.active] {
 			p := &s.sent[j]
 			if p.size == 0 || p.pn < start || p.pn >= end {
 				continue
-			}
-			if p.pn == largest && largest+1 > s.largestAck {
-				sample = max(1, c.now-p.time)
-				haveSample = true
 			}
 			c.inFlight -= p.size
 			c.grow(p)
@@ -60,11 +66,15 @@ func (c *Conn) acknowledge(i int, r *reader, ecn bool) error {
 	if r.bad {
 		return ErrProtocol
 	}
+	s.compactSent()
 	s.largestAck = max(s.largestAck, largest+1)
-	if haveSample {
+	if !c.server && i == 1 {
+		c.peerValidated = true
+	}
+	if haveSample && acked {
 		c.updateRTT(i, sample, delay)
 	}
-	if acked && c.validated {
+	if acked && c.peerValidated {
 		c.ptoCount = 0
 	}
 	c.detectLoss(i)
@@ -78,7 +88,11 @@ func (c *Conn) updateRTT(i int, sample Time, delay uint64) {
 		c.rttvar = sample / 2
 		return
 	}
-	c.minRTT = min(c.minRTT, sample)
+	if c.minRTT == 0 {
+		c.minRTT = sample
+	} else {
+		c.minRTT = min(c.minRTT, sample)
+	}
 	if i == 2 && c.confirmed {
 		// Bound before shifting so malformed peer values cannot overflow.
 		d := Time(min(delay, uint64(c.maxAckDelay)/1000)) << c.ackExponent
@@ -110,13 +124,23 @@ func (c *Conn) grow(p *sentPacket) {
 		c.renoWindow = w
 	}
 	acked := float64(p.size) / DatagramSize
-	c.renoWindow += (3 * 0.3 / 1.7) * acked / c.renoWindow
-	t := float64(c.now-c.cubicEpoch+c.srtt)/1e9 - c.cubicK
-	target := c.cubicOrigin + 0.4*t*t*t
-	increase := max(target-w, c.renoWindow-w)
-	if increase > 0 {
-		c.cwnd += max(1, int(min(increase, w/2)*float64(p.size)/w))
+	alpha := 3 * 0.3 / 1.7
+	if c.renoWindow >= c.cubicPrior {
+		alpha = 1
 	}
+	c.renoWindow += alpha * acked / w
+	t := float64(c.now-c.cubicEpoch)/1e9 - c.cubicK
+	cubic := c.cubicOrigin + 0.4*t*t*t
+	if cubic < c.renoWindow {
+		c.cwnd = max(c.cwnd, int(c.renoWindow*DatagramSize))
+		return
+	}
+	t += float64(c.srtt) / 1e9
+	target := min(1.5*w, max(w, c.cubicOrigin+0.4*t*t*t))
+	c.cubicCredit += (target - w) * float64(p.size) / w
+	increment := int(c.cubicCredit)
+	c.cwnd += increment
+	c.cubicCredit -= float64(increment)
 }
 func (c *Conn) reduce(p *sentPacket) {
 	if p.time <= c.recoveryStart {
@@ -132,12 +156,28 @@ func (c *Conn) reduce(p *sentPacket) {
 	c.ssthresh = c.cwnd
 	c.recoveryStart = c.now
 	c.cubicEpoch = -1
+	c.cubicPrior = w
+	c.cubicCredit = 0
 }
 func (c *Conn) lossDelay() Time { return max(1e6, max(c.srtt, c.latestRTT)*9/8) }
+func (s *space) compactSent() {
+	n := 0
+	for _, p := range s.sent[:s.active] {
+		if p.size != 0 {
+			s.sent[n] = p
+			n++
+		}
+	}
+	s.active = n
+}
+func (s *space) previous(pn uint64) *packetHistory {
+	return &s.history[pn%uint64(len(s.history))]
+}
 func (c *Conn) detectLoss(i int) {
 	s := &c.spaces[i]
 	delay := c.lossDelay()
-	for j := range s.sent {
+	anyLost := false
+	for j := range s.sent[:s.active] {
 		p := &s.sent[j]
 		if p.size == 0 || p.pn+1 >= s.largestAck {
 			continue
@@ -146,6 +186,10 @@ func (c *Conn) detectLoss(i int) {
 			continue
 		}
 		c.reduce(p)
+		if p.pn >= s.historyFloor {
+			s.previous(p.pn).status = packetLost
+			anyLost = true
+		}
 		c.inFlight -= p.size
 		if p.body.kind != 1 {
 			if s.retries == len(s.retry) {
@@ -157,57 +201,108 @@ func (c *Conn) detectLoss(i int) {
 		}
 		p.size = 0
 	}
+	s.compactSent()
+	if anyLost {
+		c.persistentCongestion(s)
+	}
+}
+
+// Track loss across ACKs. RFC 9002 permits evaluating one packet
+// number space at a time. ACK-only packets can break a lost run.
+func (c *Conn) persistentCongestion(s *space) {
+	var first Time
+	haveFirst := false
+	threshold := 3 * c.ptoPeriod(2)
+	for pn := max(s.historyFloor, s.persistentEnd); pn < s.largestAck; pn++ {
+		p := s.previous(pn)
+		if p.status == packetAcked {
+			haveFirst = false
+			continue
+		}
+		if p.status != packetLost || !p.rttKnown {
+			continue
+		}
+		if !haveFirst {
+			first = p.time
+			haveFirst = true
+		} else if p.time-first > threshold {
+			c.cwnd = 2 * DatagramSize
+			c.cubicEpoch = -1
+			c.cubicCredit = 0
+			c.minRTT = 0
+			c.recoveryStart = c.now
+			s.persistentEnd = pn + 1
+			haveFirst = false
+		}
+	}
+}
+func (c *Conn) ptoPeriod(i int) Time {
+	srtt, rttvar := c.srtt, c.rttvar
+	if srtt == 0 {
+		srtt, rttvar = 333e6, 166500000
+	}
+	period := srtt + max(4*rttvar, 1e6)
+	if i == 2 {
+		period += c.maxAckDelay
+	}
+	return period
 }
 func (c *Conn) deadline() (Time, int, bool) {
-	if c.err != nil {
+	if c.err != nil || !c.started {
 		return Never, 0, false
 	}
 	loss, pto := Never, Never
 	lossSpace, ptoSpace := 0, 0
-	srtt, rttvar := c.srtt, c.rttvar
-	if srtt == 0 {
-		srtt = 333e6
-		rttvar = srtt / 2
-	}
 	for i := range c.spaces {
 		s := &c.spaces[i]
 		if s.discarded {
 			continue
 		}
-		last := Time(-1)
-		for j := range s.sent {
+		for j := range s.sent[:s.active] {
 			p := &s.sent[j]
 			if p.size == 0 {
 				continue
 			}
-			last = max(last, p.time)
 			if t := p.time + c.lossDelay(); p.pn+1 < s.largestAck && t < loss {
 				loss = t
 				lossSpace = i
 			}
 		}
-		if last < 0 || (i == 2 && !c.confirmed) {
+		if s.active == 0 || (i == 2 && !c.confirmed) {
 			continue
 		}
-		period := srtt + max(4*rttvar, 1e6)
-		if i == 2 {
-			period += c.maxAckDelay
-		}
-		if t := last + (period << min(c.ptoCount, 16)); t < pto {
+		if t := s.lastEliciting + (c.ptoPeriod(i) << min(c.ptoCount, 16)); t < pto {
 			pto = t
 			ptoSpace = i
 		}
 	}
+	if pto == Never && !c.server && !c.peerValidated && !c.confirmed {
+		ptoSpace = 0
+		if c.spaces[1].tx.aead != nil {
+			ptoSpace = 1
+		}
+		pto = c.lastSend + (c.ptoPeriod(ptoSpace) << min(c.ptoCount, 16))
+	}
 	if loss != Never {
-		return loss, lossSpace, true
+		if loss < c.idleAt {
+			return loss, lossSpace, true
+		}
+		return c.idleAt, -1, false
+	}
+	if c.idleAt <= pto {
+		return c.idleAt, -1, false
 	}
 	return pto, ptoSpace, false
 }
 func (c *Conn) NextTimeout() Time { deadline, _, _ := c.deadline(); return deadline }
 func (c *Conn) HandleTimeout(now Time) {
-	c.now = now
+	c.setTime(now)
 	t, i, loss := c.deadline()
 	if now < t || t == Never {
+		return
+	}
+	if i < 0 {
+		c.err = ErrIdle
 		return
 	}
 	if loss {
