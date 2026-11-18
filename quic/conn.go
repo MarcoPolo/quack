@@ -188,6 +188,7 @@ type Conn struct {
 	versions                                                 versionState
 	close                                                    closeState
 	path                                                     pathState
+	clientCIDs                                               clientCIDs
 	keyUpdatePing                                            bool
 	sessions, allowEarly, earlyRejected                      bool
 	early                                                    packetKey
@@ -321,6 +322,12 @@ func newConn(cfg Config, dst, src []byte, server bool, slot int, original []byte
 	if !server {
 		c.originalLen = 8
 		if _, err := io.ReadFull(cfg.Random, c.original[:c.originalLen]); err != nil {
+			return nil, err
+		}
+		c.path.random = cfg.Random
+		copy(c.clientCIDs.entries[0].id[:], c.local[:c.localLen])
+		c.clientCIDs.next = 1
+		if err := c.issueClientCID(1); err != nil {
 			return nil, err
 		}
 		dst = c.original[:c.originalLen]
@@ -820,7 +827,7 @@ func (c *Conn) Pending() bool {
 		return c.close.state == Closing && c.close.pending != 0
 	}
 
-	if c.inFlight != 0 || c.pmtuReady() || c.keyUpdatePing || c.handshakeDone || c.advertiseData || c.advertiseBidi || c.advertiseBlocked {
+	if c.inFlight != 0 || c.pmtuReady() || c.keyUpdatePing || c.handshakeDone || c.spaces[2].tx.aead != nil && c.clientCIDs.pending != 0 || c.advertiseData || c.advertiseBidi || c.advertiseBlocked {
 		return true
 	}
 	for i := range c.spaces {

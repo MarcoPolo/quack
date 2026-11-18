@@ -3,10 +3,10 @@ package quic
 import "encoding/binary"
 
 func (c *Conn) frames(i int, data []byte) (bool, error) {
-	return c.framesAt(i, data, false)
+	return c.framesAt(i, data, false, 0)
 }
 
-func (c *Conn) framesAt(i int, data []byte, early bool) (bool, error) {
+func (c *Conn) framesAt(i int, data []byte, early bool, localSequence uint64) (bool, error) {
 	r := reader{b: data}
 	eliciting := false
 	for len(r.b) > 0 && !r.bad {
@@ -155,7 +155,13 @@ func (c *Conn) framesAt(i int, data []byte, early bool) (bool, error) {
 			}
 			r.take(uint64(n[0]) + 16)
 		case typ == 0x19:
-			r.v()
+			sequence := r.v()
+			if i != 2 || r.bad {
+				return false, ErrProtocol
+			}
+			if err := c.retireClientCID(sequence, localSequence); err != nil {
+				return false, err
+			}
 		case typ == 0x1a:
 			c.receiveChallenge(r.take(8))
 		case typ == 0x1b:

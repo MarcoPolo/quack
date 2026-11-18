@@ -2,6 +2,7 @@ package quic
 
 import (
 	"encoding/binary"
+	"math/bits"
 	"net/netip"
 )
 
@@ -48,6 +49,7 @@ func (c *Conn) receiveFrom(now Time, batch []Datagram, source netip.AddrPort) er
 func (c *Conn) receivePacket(b []byte, ecn ECN) (int, error) {
 	i, off, end := 2, 1+c.localLen, len(b)
 	var src []byte
+	var localSequence uint64
 	early := false
 	version := c.versions.current
 	if b[0]&0x80 != 0 {
@@ -86,8 +88,25 @@ func (c *Conn) receivePacket(b []byte, ecn ECN) (int, error) {
 		}
 		off = len(b) - len(r.b)
 		end = off + int(n)
-	} else if len(b) < off || !equalCID(b[1:off], c.local[:c.localLen]) {
-		return 0, nil
+	} else {
+		if len(b) < off {
+			return 0, nil
+		}
+		if c.server || c.localLen != 8 {
+			if !equalCID(b[1:off], c.local[:c.localLen]) {
+				return 0, nil
+			}
+		} else {
+			id := [8]byte(b[1:off])
+			switch {
+			case id == c.clientCIDs.entries[0].id:
+				localSequence = c.clientCIDs.entries[0].sequence
+			case id == c.clientCIDs.entries[1].id:
+				localSequence = c.clientCIDs.entries[1].sequence
+			default:
+				return 0, nil
+			}
+		}
 	}
 	s := &c.spaces[i]
 	key := &s.rx
@@ -224,7 +243,7 @@ func (c *Conn) receivePacket(b []byte, ecn ECN) (int, error) {
 	}
 	c.path.nonProbing = false
 	confirmed := c.confirmed
-	eliciting, err := c.framesAt(i, data, early)
+	eliciting, err := c.framesAt(i, data, early, localSequence)
 	if err == nil && c.close.state == Active && c.path.source != c.path.peer &&
 		c.path.nonProbing && pn >= expected {
 		c.changePeer()
@@ -536,6 +555,11 @@ func (c *Conn) nextSegment(i int, probing bool, budget uint64) segment {
 		return p
 	}
 	if i == 2 {
+		if pending := c.clientCIDs.pending; pending != 0 && s.tx.aead != nil && budget >= 34 {
+			index := bits.TrailingZeros8(pending)
+			c.clientCIDs.pending &^= 1 << index
+			return segment{kind: 0x18, offset: c.clientCIDs.entries[index].sequence}
+		}
 		if c.keyUpdatePing {
 			c.keyUpdatePing = false
 			return segment{kind: 1}
@@ -615,6 +639,9 @@ func (c *Conn) nextSegment(i int, probing bool, budget uint64) segment {
 // A duplicate PTO transmission can still reference bytes already released
 // from the send ring. Only serialize the retained suffix, or a pending FIN.
 func (c *Conn) trimStreamSegment(p segment) segment {
+	if p.kind == 0x18 && c.clientCID(p.offset) == nil {
+		return segment{kind: 1}
+	}
 	if p.kind == 8 {
 		s := &c.streams[p.stream]
 		end := p.offset + uint64(p.length)
@@ -659,6 +686,12 @@ func (c *Conn) appendSegment(i int, b []byte, p segment) []byte {
 		b = b[:start+int(p.length)]
 		ringRead(b[start:], s.out, p.offset)
 		return b
+	case 0x18:
+		entry := c.clientCID(p.offset)
+		b = varint(append(b, p.kind), p.offset)
+		b = append(b, 0, byte(len(entry.id)))
+		b = append(b, entry.id[:]...)
+		return append(b, entry.token[:]...)
 	case 0x10, 0x12, 0x16:
 		return varint(append(b, p.kind), p.offset)
 	case 0x11:
