@@ -47,7 +47,12 @@ func (c *Conn) acknowledge(i int, r *reader, ecn bool) error {
 			}
 			c.inFlight -= p.size
 			ackThrough = max(ackThrough, p.ackThrough)
-			c.grow(p)
+			if i == 2 && c.mtu.size != 0 {
+				c.pmtuACK(p)
+			}
+			if p.body.kind != pmtuPing {
+				c.grow(p)
+			}
 			if p.body.kind == 8 {
 				b := p.body
 				stream := &c.streams[b.stream]
@@ -196,7 +201,7 @@ func (s *space) previous(pn uint64) *packetHistory {
 func (c *Conn) detectLoss(i int) {
 	s := &c.spaces[i]
 	delay := c.lossDelay()
-	anyLost := false
+	anyLost, blackHole := false, false
 	for j := range s.sent[:s.active] {
 		p := &s.sent[j]
 		if p.size == 0 || p.pn+1 >= s.largestAck {
@@ -205,7 +210,17 @@ func (c *Conn) detectLoss(i int) {
 		if s.largestAck-(p.pn+1) < 3 && c.now-p.time < delay {
 			continue
 		}
+		if p.body.kind == pmtuPing {
+			c.pmtuFailed(p)
+			c.inFlight -= p.size
+			p.size = 0
+			continue
+		}
 		c.reduce(p)
+		if i == 2 && c.largePMTUPacket(p) && p.pn+1 > c.mtu.lastLargeACK {
+			c.mtu.largeLosses++
+			blackHole = c.mtu.largeLosses >= 3
+		}
 		if p.pn >= s.historyFloor {
 			s.previous(p.pn).status = packetLost
 			anyLost = true
@@ -223,6 +238,9 @@ func (c *Conn) detectLoss(i int) {
 		p.size = 0
 	}
 	s.compactSent()
+	if blackHole {
+		c.resetPMTU()
+	}
 	if anyLost {
 		c.persistentCongestion(s)
 	}
@@ -292,7 +310,7 @@ func (c *Conn) deadline() (Time, int, bool) {
 				lossSpace = i
 			}
 		}
-		if s.active == 0 || (i == 2 && !c.confirmed) {
+		if !c.hasRecoveryPackets(i) || (i == 2 && !c.confirmed) {
 			continue
 		}
 		if t := s.lastEliciting + (c.ptoPeriod(i) << min(c.ptoCount, 16)); t < pto {
@@ -318,9 +336,13 @@ func (c *Conn) deadline() (Time, int, bool) {
 	}
 	return pto, ptoSpace, false
 }
-func (c *Conn) NextTimeout() Time { deadline, _, _ := c.deadline(); return deadline }
+func (c *Conn) NextTimeout() Time {
+	deadline, _, _ := c.deadline()
+	return min(deadline, c.pmtuTimeout())
+}
 func (c *Conn) HandleTimeout(now Time) {
 	c.setTime(now)
+	c.handlePMTUTimeout()
 	t, i, loss := c.deadline()
 	if now < t || t == Never {
 		return
@@ -335,6 +357,12 @@ func (c *Conn) HandleTimeout(now Time) {
 	if loss {
 		c.detectLoss(i)
 		return
+	}
+	if i == 2 && c.hasLargePMTUPacket() {
+		c.mtu.largePTOs++
+		if c.mtu.largePTOs >= 3 {
+			c.resetPMTU()
+		}
 	}
 	c.ptoCount++
 	c.probeSpace = i

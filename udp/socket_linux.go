@@ -52,18 +52,27 @@ func newSocket(conn *net.UDPConn, peer netip.AddrPort) (*linuxSocket, error) {
 		return s, nil
 	}
 	var ipv6 bool
+	var dfErr error
 	var familyKnown bool
 	if err := raw.Control(func(fd uintptr) {
 		addr, _ := unix.Getsockname(int(fd))
 		switch addr.(type) {
 		case *unix.SockaddrInet4:
 			familyKnown = true
+			dfErr = unix.SetsockoptInt(int(fd), unix.IPPROTO_IP, unix.IP_MTU_DISCOVER, unix.IP_PMTUDISC_PROBE)
 		case *unix.SockaddrInet6:
 			familyKnown = true
 			ipv6 = true
+			dfErr = unix.SetsockoptInt(int(fd), unix.IPPROTO_IPV6, unix.IPV6_MTU_DISCOVER, unix.IPV6_PMTUDISC_PROBE)
+			if only, err := unix.GetsockoptInt(int(fd), unix.IPPROTO_IPV6, unix.IPV6_V6ONLY); dfErr == nil && err == nil && only == 0 {
+				dfErr = unix.SetsockoptInt(int(fd), unix.IPPROTO_IP, unix.IP_MTU_DISCOVER, unix.IP_PMTUDISC_PROBE)
+			}
 		}
 	}); err != nil || !familyKnown {
 		return s, nil
+	}
+	if dfErr != nil {
+		return nil, dfErr
 	}
 	s.ipv6 = ipv6
 	if err := s.setPeer(peer); err != nil {
@@ -152,14 +161,15 @@ func (s *linuxSocket) send(out []quic.Datagram) error {
 		for n < min(len(out), maxGSOSegments, len(s.gsoData)/size) && len(out[n].Data) == size {
 			n++
 		}
-		if s.gso && n > 1 {
+		if s.gso && n > 1 && s.conn.RemoteAddr() == nil {
 			if err := s.sendGSO(out[:n], size); err == nil {
 				out = out[n:]
 				continue
-			} else if !unsupported(err) {
+			} else if unsupported(err) {
+				s.gso = false
+			} else if !errors.Is(err, unix.EMSGSIZE) {
 				return err
 			}
-			s.gso = false
 		}
 		if !s.sendBatch {
 			return s.plainSocket.send(out)
@@ -167,6 +177,11 @@ func (s *linuxSocket) send(out []quic.Datagram) error {
 		n, err := s.sendMessages(out)
 		if unsupported(err) {
 			s.sendBatch = false
+			continue
+		}
+		if errors.Is(err, unix.EMSGSIZE) {
+			out[0].ReportTooLarge()
+			out = out[1:]
 			continue
 		}
 		if err != nil {
@@ -319,4 +334,44 @@ func (s *linuxSocket) close() {
 	if s.gro {
 		s.raw.Control(func(fd uintptr) { unix.SetsockoptInt(int(fd), unix.IPPROTO_UDP, unix.UDP_GRO, 0) })
 	}
+}
+
+// routeUDPPayload queries the route selected for the peer without connecting a
+// shared listener. Preserve a specifically bound source address.
+func routeUDPPayload(conn *net.UDPConn, peer netip.AddrPort) int {
+	if !peer.IsValid() {
+		return 0
+	}
+	level, opt, header := unix.IPPROTO_IPV6, unix.IPV6_MTU, 48
+	network := "udp6"
+	if peer.Addr().Is4() {
+		level, opt, header = unix.IPPROTO_IP, unix.IP_MTU, 28
+		network = "udp4"
+	}
+	route := conn
+	if conn.RemoteAddr() == nil {
+		local := *conn.LocalAddr().(*net.UDPAddr)
+		local.Port = 0
+		if local.IP.IsUnspecified() {
+			local.IP, local.Zone = nil, ""
+		}
+		var err error
+		route, err = net.DialUDP(network, &local, net.UDPAddrFromAddrPort(peer))
+		if err != nil {
+			return 0
+		}
+		defer route.Close()
+	}
+	raw, err := route.SyscallConn()
+	if err != nil {
+		return 0
+	}
+	var mtu int
+	err = raw.Control(func(fd uintptr) {
+		mtu, _ = unix.GetsockoptInt(int(fd), level, opt)
+	})
+	if err != nil || mtu <= header {
+		return 0
+	}
+	return mtu - header
 }

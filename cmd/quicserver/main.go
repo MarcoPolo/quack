@@ -30,6 +30,8 @@ func main() {
 	trace := flag.Bool("trace", false, "log interop connection state")
 	chacha := flag.Bool("chacha20", false, "offer only ChaCha20 for TLS 1.3")
 	v2 := flag.Bool("v2", false, "enable QUIC v2 and prefer it in compatible negotiation")
+	maxPayload := flag.Int("max-udp-payload", 0, "maximum UDP payload in bytes (default 1452)")
+	pathPayload := flag.Int("path-udp-payload", 0, "override the route UDP payload ceiling in bytes")
 	flag.Parse()
 	if *chacha {
 		tlsinterop.ChaChaOnly()
@@ -71,24 +73,24 @@ func main() {
 		cfg.KeyLogWriter = keyLog
 	}
 	log.Printf("serving hq-interop on %s", sock.LocalAddr())
-	if *once {
-		err = udp.ServeOne(ctx, sock, cfg, root.FS(), nil)
-	} else {
-		var report func(udp.ServerEvent)
-		if *trace {
-			report = func(e udp.ServerEvent) {
-				log.Printf("connection id=%x confirmed=%t resumed=%t early=%t cipher=%#x version=%#x streams=%d retry=%t key-update=%t state=%d",
-					e.ID, e.Confirmed, e.Session.Resumed, e.Session.EarlyData, e.Session.CipherSuite, e.Version, e.Streams, e.Retry, e.KeyUpdated, e.State)
-				if e.PeerClose != nil {
-					log.Printf("peer close code=%#x application=%t reason=%q", e.PeerClose.Code, e.PeerClose.Application, e.PeerClose.Reason)
-				}
+	var report func(udp.ServerEvent)
+	if *trace {
+		report = func(e udp.ServerEvent) {
+			log.Printf("connection id=%x confirmed=%t resumed=%t early=%t cipher=%#x version=%#x streams=%d retry=%t key-update=%t state=%d plpmtu=%d",
+				e.ID, e.Confirmed, e.Session.Resumed, e.Session.EarlyData, e.Session.CipherSuite, e.Version, e.Streams, e.Retry, e.KeyUpdated, e.State, e.PLPMTU)
+			if e.PeerClose != nil {
+				log.Printf("peer close code=%#x application=%t reason=%q", e.PeerClose.Code, e.PeerClose.Application, e.PeerClose.Reason)
 			}
 		}
-		transport := quic.Config{TLS: cfg, EnableVersion2: *v2, RequireRetry: *retry, EnableSessions: *sessions || *early,
-			AllowEarlyData: *early, Random: rand.Reader, WallTime: time.Now()}
-		if *early {
-			transport.StreamSlots = 40
-		}
+	}
+	transport := quic.Config{TLS: cfg, EnableVersion2: *v2, RequireRetry: *retry, EnableSessions: *sessions || *early,
+		AllowEarlyData: *early, Random: rand.Reader, WallTime: time.Now(), MaxUDPPayloadSize: *maxPayload, PathUDPPayloadLimit: *pathPayload}
+	if *early {
+		transport.StreamSlots = 40
+	}
+	if *once {
+		err = udp.ServeOneWithConfig(ctx, sock, transport, root.FS(), nil, report)
+	} else {
 		err = udp.ServeWithEvents(ctx, sock, transport, root.FS(), report)
 	}
 	if err != nil && ctx.Err() == nil {

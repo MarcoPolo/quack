@@ -42,13 +42,15 @@ func main() {
 	trace := flag.Bool("trace", false, "log interop connection state")
 	v2 := flag.Bool("v2", false, "offer compatible negotiation from QUIC v1 to v2")
 	startV2 := flag.Bool("start-v2", false, "start directly with QUIC v2")
+	maxPayload := flag.Int("max-udp-payload", 0, "maximum UDP payload in bytes (default 1452)")
+	pathPayload := flag.Int("path-udp-payload", 0, "override the route UDP payload ceiling in bytes")
 	flag.Parse()
-	transport := quic.Config{EnableVersion2: *v2 || *startV2, StartVersion2: *startV2}
+	transport := quic.Config{EnableVersion2: *v2 || *startV2, StartVersion2: *startV2, MaxUDPPayloadSize: *maxPayload, PathUDPPayloadLimit: *pathPayload}
 	options := udp.FetchOptions{UpdateKeys: *updateKeys, WaitForPeerClose: *waitClose}
 	if *trace {
 		options.Report = func(e udp.ClientEvent) {
-			log.Printf("connection id=%x confirmed=%t resumed=%t early=%t cipher=%#x version=%#x streams=%d retry=%t key-update-initiated=%t key-update=%t",
-				e.ID, e.Confirmed, e.Session.Resumed, e.Session.EarlyData, e.Session.CipherSuite, e.Version, e.Streams, e.Retry, e.KeyUpdateInitiated, e.KeyUpdateConfirmed)
+			log.Printf("connection id=%x confirmed=%t resumed=%t early=%t cipher=%#x version=%#x streams=%d retry=%t key-update-initiated=%t key-update=%t plpmtu=%d",
+				e.ID, e.Confirmed, e.Session.Resumed, e.Session.EarlyData, e.Session.CipherSuite, e.Version, e.Streams, e.Retry, e.KeyUpdateInitiated, e.KeyUpdateConfirmed, e.PLPMTU)
 		}
 	}
 	if *chacha {

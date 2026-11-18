@@ -35,7 +35,11 @@ var ErrProtocol = errors.New("quic: protocol or capacity error")
 var ErrIdle = errors.New("quic: idle timeout")
 var ErrStream = errors.New("quic: unavailable stream")
 
-type Datagram struct{ Data []byte }
+type Datagram struct {
+	Data        []byte
+	probeOwner  *Conn
+	probeNumber uint64
+}
 
 type Config struct {
 	// EnableVersion2 advertises v2 and lets servers prefer it over v1.
@@ -54,6 +58,8 @@ type Config struct {
 	StreamSlots int
 	// MaxUDPPayloadSize defaults to DatagramSize.
 	MaxUDPPayloadSize int
+	// PathUDPPayloadLimit overrides the route-derived outgoing ceiling when nonzero.
+	PathUDPPayloadLimit int
 	// Random supplies connection IDs and all TLS randomness.
 	Random io.Reader
 	// WallTime supplies wall time at monotonic time zero when TLS.Time is nil.
@@ -166,6 +172,7 @@ type Conn struct {
 	now                                                      Time
 	err                                                      error
 	scratch                                                  []byte
+	mtu                                                      pathMTU
 	udpPayload, peerPayload                                  int
 }
 
@@ -208,11 +215,13 @@ func newConn(cfg Config, dst, src []byte, server bool, slot int, original []byte
 	if cfg.MaxUDPPayloadSize == 0 {
 		cfg.MaxUDPPayloadSize = DatagramSize
 	}
-	if cfg.MaxUDPPayloadSize < minInitialSize || cfg.MaxUDPPayloadSize > MaxDatagramSize {
+	if cfg.MaxUDPPayloadSize < minInitialSize || cfg.MaxUDPPayloadSize > MaxDatagramSize ||
+		cfg.PathUDPPayloadLimit != 0 && cfg.PathUDPPayloadLimit < minInitialSize {
 		return nil, ErrProtocol
 	}
 	c := &Conn{udpPayload: cfg.MaxUDPPayloadSize, peerPayload: MaxDatagramSize,
-		scratch: make([]byte, cfg.MaxUDPPayloadSize), server: server, localLen: 8, cwnd: initialCwnd(cfg.MaxUDPPayloadSize), ssthresh: 1 << 30, recoveryStart: -1, cubicEpoch: -1, ackExponent: 3, maxAckDelay: 25e6, idlePeriod: 30e9, idleAt: 30e9, appLimitedSince: -1}
+		mtu:     pathMTU{size: minInitialSize, route: pathPayloadLimit(cfg.PathUDPPayloadLimit), target: minInitialSize},
+		scratch: make([]byte, cfg.MaxUDPPayloadSize), server: server, localLen: 8, cwnd: initialCwnd(minInitialSize), ssthresh: 1 << 30, recoveryStart: -1, cubicEpoch: -1, ackExponent: 3, maxAckDelay: 25e6, idlePeriod: 30e9, idleAt: 30e9, appLimitedSince: -1}
 	c.versions = versionState{original: version, current: version, enabled: cfg.EnableVersion2}
 	c.sessions, c.allowEarly = cfg.EnableSessions, cfg.EnableSessions && cfg.AllowEarlyData
 	if slots := cfg.streamSlots(); slots <= len(c.inlineStreams) {
@@ -517,7 +526,7 @@ func (c *Conn) MaxUDPPayloadSize() int {
 	if c.udpPayload == 0 {
 		return DatagramSize
 	}
-	return min(c.udpPayload, c.peerPayload)
+	return c.mtu.size
 }
 
 // StreamSlots reports the number of local stream slots.
@@ -708,7 +717,7 @@ func (c *Conn) Pending() bool {
 		return c.close.state == Closing && c.close.pending != 0
 	}
 
-	if c.inFlight != 0 || c.keyUpdatePing || c.handshakeDone || c.advertiseData || c.advertiseBidi || c.advertiseBlocked {
+	if c.inFlight != 0 || c.pmtuReady() || c.keyUpdatePing || c.handshakeDone || c.advertiseData || c.advertiseBidi || c.advertiseBlocked {
 		return true
 	}
 	for i := range c.spaces {

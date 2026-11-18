@@ -22,6 +22,7 @@ type corePair struct {
 	packets        [32]Datagram
 	addressed      [32]AddressedDatagram
 	maxPayload     int
+	drop           func(fromClient bool, d Datagram) bool
 }
 
 func newCorePair(t *testing.T, endpoint bool, clientMax, serverMax int) *corePair {
@@ -88,7 +89,22 @@ func (p *corePair) prepare() {
 	}
 }
 
+func (p *corePair) filter(fromClient bool, n int) int {
+	if p.drop == nil {
+		return n
+	}
+	count := 0
+	for _, d := range p.packets[:n] {
+		if !p.drop(fromClient, d) {
+			p.packets[count] = d
+			count++
+		}
+	}
+	return count
+}
+
 func (p *corePair) receiveServer(n int) {
+	n = p.filter(true, n)
 	if p.endpoint != nil {
 		for i := range n {
 			p.addressed[i] = AddressedDatagram{Datagram: p.packets[i], Addr: p.peer}
@@ -118,6 +134,7 @@ func (p *corePair) sendServer() {
 	} else {
 		n = p.server.Send(p.now, p.packets[:])
 	}
+	n = p.filter(false, n)
 	if err := p.client.Receive(p.now, p.packets[:n]); err != nil {
 		p.t.Fatal(err)
 	}
@@ -138,6 +155,9 @@ func TestEstablishedAllocs(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			p := newCorePair(t, routed, DatagramSize, DatagramSize)
+			if p.client.mtu.state != pmtuComplete || p.server.mtu.state != pmtuComplete {
+				t.Fatal("allocation check requires completed PMTU search")
+			}
 			id, err := p.client.OpenStream()
 			if err != nil {
 				t.Fatal(err)
@@ -230,8 +250,8 @@ func TestEndpointVersionNegotiation(t *testing.T) {
 	peer := netip.MustParseAddrPort("127.0.0.1:12345")
 	in := make([]byte, minInitialSize)
 	copy(in, []byte{0xc0, 0x1a, 0x2a, 0x3a, 0x4a, 8, 1, 2, 3, 4, 5, 6, 7, 8, 3, 9, 10, 11})
-	e.Receive(0, []AddressedDatagram{{Datagram{in}, peer}})
-	out := []AddressedDatagram{{Datagram: Datagram{make([]byte, 0, DatagramSize)}}}
+	e.Receive(0, []AddressedDatagram{{Datagram{Data: in}, peer}})
+	out := []AddressedDatagram{{Datagram: Datagram{Data: make([]byte, 0, DatagramSize)}}}
 	want := []byte{0, 0, 0, 0, 3, 9, 10, 11, 8, 1, 2, 3, 4, 5, 6, 7, 8, 0, 0, 0, 1}
 	if e.Send(0, out) != 1 || out[0].Addr != peer || out[0].Data[0]&0x80 == 0 || !bytes.Equal(out[0].Data[1:], want) {
 		t.Fatalf("wrong version negotiation: %x", out[0].Data)
@@ -259,7 +279,7 @@ func TestCloseAndIdle(t *testing.T) {
 		t.Fatal("drained connection retained by endpoint")
 	}
 	q := newCorePair(t, false, DatagramSize, DatagramSize)
-	q.client.HandleTimeout(q.client.NextTimeout())
+	q.client.HandleTimeout(q.client.idleAt)
 	if q.client.State() != Closed || !errors.Is(q.client.Err(), ErrIdle) {
 		t.Fatal("idle did not close silently")
 	}

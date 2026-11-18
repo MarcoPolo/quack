@@ -68,11 +68,11 @@ func TestRetryAuthenticatesCIDAndAddress(t *testing.T) {
 	retry := p.addressed[0].Data
 	tag := retry[len(retry)-1]
 	retry[len(retry)-1] ^= 1
-	if err := p.client.Receive(p.now, []Datagram{{retry}}); err != nil || p.client.retryLen != 0 {
+	if err := p.client.Receive(p.now, []Datagram{{Data: retry}}); err != nil || p.client.retryLen != 0 {
 		t.Fatalf("invalid Retry was acted upon: %v", err)
 	}
 	retry[len(retry)-1] = tag
-	if err := p.client.Receive(p.now, []Datagram{{retry}}); err != nil || p.client.retryLen == 0 {
+	if err := p.client.Receive(p.now, []Datagram{{Data: retry}}); err != nil || p.client.retryLen == 0 {
 		t.Fatalf("valid Retry was ignored: %v", err)
 	}
 	if p.client.spaces[0].next != pn {
@@ -148,6 +148,8 @@ func TestEarlyDataAcceptanceAndReplay(t *testing.T) {
 
 func TestInitiatedKeyUpdateRequiresNewPhaseAck(t *testing.T) {
 	p := newCorePair(t, true, DatagramSize, DatagramSize)
+	// Discovery already elicited 1-RTT ACKs. Start the test at a fresh epoch boundary.
+	p.client.spaces[2].txPhaseStart = p.client.spaces[2].next
 	if ok, err := p.client.UpdateKeys(); err != nil || ok {
 		t.Fatalf("allowed update before 1-RTT ACK: %t, %v", ok, err)
 	}

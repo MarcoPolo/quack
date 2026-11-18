@@ -1,8 +1,10 @@
 package udp
 
 import (
+	"errors"
 	"net"
 	"net/netip"
+	"syscall"
 
 	"origin.cursor.com/marcopolo/m-quic/quic"
 )
@@ -19,7 +21,17 @@ func (s *plainSocket) setPeer(peer netip.AddrPort) error {
 
 func (s *plainSocket) send(out []quic.Datagram) error {
 	for _, d := range out {
-		if _, err := s.conn.WriteToUDPAddrPort(d.Data, s.peer); err != nil {
+		var err error
+		if s.conn.RemoteAddr() != nil {
+			_, err = s.conn.Write(d.Data)
+		} else {
+			_, err = s.conn.WriteToUDPAddrPort(d.Data, s.peer)
+		}
+		if errors.Is(err, syscall.EMSGSIZE) {
+			d.ReportTooLarge()
+			continue
+		}
+		if err != nil {
 			return err
 		}
 	}

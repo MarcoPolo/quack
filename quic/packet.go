@@ -228,8 +228,19 @@ func (c *Conn) Send(now Time, out []Datagram) int {
 		return 0
 	}
 	c.setTime(now)
+	c.handlePMTUTimeout()
 	limit := c.MaxUDPPayloadSize()
 	for j := range out {
+		out[j].probeOwner = nil
+		if size := c.mtu.target; c.pmtuReady() && cap(out[j].Data) >= size &&
+			c.inFlight+size <= c.cwnd && c.spaces[2].active < len(c.spaces[2].sent)-2 {
+			if n := c.sendPacket(2, out[j].Data[:0:size], true); n != 0 {
+				out[j].Data = out[j].Data[:n]
+				out[j].probeOwner, out[j].probeNumber = c, c.mtu.probe
+				c.sentBytes += n
+				continue
+			}
+		}
 		if cap(out[j].Data) < limit {
 			return j
 		}
@@ -238,7 +249,7 @@ func (c *Conn) Send(now Time, out []Datagram) int {
 		}
 		written := false
 		for i := range c.spaces {
-			if n := c.sendPacket(i, out[j].Data[:0:limit]); n > 0 {
+			if n := c.sendPacket(i, out[j].Data[:0:limit], false); n > 0 {
 				out[j].Data = out[j].Data[:n]
 				c.sentBytes += n
 				written = true
@@ -254,7 +265,7 @@ func (c *Conn) Send(now Time, out []Datagram) int {
 	}
 	return len(out)
 }
-func (c *Conn) sendPacket(i int, b []byte) int {
+func (c *Conn) sendPacket(i int, b []byte, mtuProbe bool) int {
 	s := &c.spaces[i]
 	key := &s.tx
 	early := i == 2 && key.aead == nil && c.EarlyReady()
@@ -297,7 +308,9 @@ func (c *Conn) sendPacket(i int, b []byte) int {
 		return 0
 	}
 	probing := !closing && c.probe > 0 && c.probeSpace == i
-	if !closing && !s.ackDeferred && (probing && s.active < len(s.sent) || c.inFlight+cap(b) <= c.cwnd && s.active < len(s.sent)-2) {
+	if mtuProbe {
+		body.kind = pmtuPing
+	} else if !closing && !s.ackDeferred && (probing && s.active < len(s.sent) || c.inFlight+cap(b) <= c.cwnd && s.active < len(s.sent)-2) {
 		body = c.nextSegment(i, probing, uint64(cap(b)-off-4-16))
 	}
 	if !closing && !s.ack && body.kind == 0 {
@@ -313,11 +326,15 @@ func (c *Conn) sendPacket(i int, b []byte) int {
 	if closing {
 		b = c.appendClose(i, b)
 		c.close.pending &^= 1 << i
+	} else if mtuProbe {
+		b = b[:cap(b)-16]
+		clear(b[off+4:])
+		b[off+4] = 1
 	} else {
 		b = c.appendSegment(i, b, body)
 	}
 	var ackThrough uint64
-	if !closing && s.ack {
+	if !closing && !mtuProbe && s.ack {
 		var scratch [136]byte
 		ack := appendAck(scratch[:0], &s.recv)
 		if len(b)+len(ack)+16 <= cap(b) {
@@ -349,7 +366,13 @@ func (c *Conn) sendPacket(i int, b []byte) int {
 	if body.kind != 0 {
 		s.sent[s.active] = sentPacket{pn: pn, ackThrough: ackThrough, time: c.now, size: len(b), body: body}
 		s.active++
-		s.lastEliciting = c.now
+		if mtuProbe {
+			c.mtu.probe = pn + 1
+			c.mtu.attempts++
+			c.mtu.next = c.now + max(1e9, 3*c.ptoPeriod(2))
+		} else {
+			s.lastEliciting = c.now
+		}
 		c.lastSend = c.now
 		if c.appLimitedSince >= 0 {
 			if c.cubicEpoch >= 0 {
@@ -362,7 +385,7 @@ func (c *Conn) sendPacket(i int, b []byte) int {
 			c.resetIdle()
 			c.sentSinceReceive = true
 		}
-		if probing {
+		if probing && !mtuProbe {
 			c.probe--
 		}
 	}
@@ -397,7 +420,14 @@ func (c *Conn) nextSegment(i int, probing bool, budget uint64) segment {
 		s.retries--
 		p := s.retry[s.retries]
 		if p.kind != 0x16 || p.offset == c.peerBidi {
-			return p
+			head := fitSegment(p, budget)
+			if head.length < p.length {
+				p.offset += uint64(head.length)
+				p.length -= head.length
+				s.retry[s.retries] = p
+				s.retries++
+			}
+			return head
 		}
 	}
 	if s.cryptoSent < s.cryptoWrite {
@@ -461,17 +491,25 @@ func (c *Conn) nextSegment(i int, probing bool, budget uint64) segment {
 		var oldest *sentPacket
 		for j := range s.sent[:s.active] {
 			p := &s.sent[j]
-			if p.size != 0 && (oldest == nil || p.pn < oldest.pn) {
+			if p.size != 0 && p.body.kind != pmtuPing && (oldest == nil || p.pn < oldest.pn) {
 				oldest = p
 			}
 		}
 		if oldest != nil {
-			return oldest.body
+			return fitSegment(oldest.body, budget)
 		}
 		return segment{kind: 1}
 	}
 	return segment{}
 }
+func fitSegment(p segment, budget uint64) segment {
+	if (p.kind == 8 || p.kind == 6) && uint64(p.length) > budget-19 {
+		p.length = uint16(budget - 19)
+		p.fin = false
+	}
+	return p
+}
+
 func (c *Conn) appendSegment(i int, b []byte, p segment) []byte {
 	switch p.kind {
 	case 0:

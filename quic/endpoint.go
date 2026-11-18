@@ -47,6 +47,7 @@ type Endpoint struct {
 // and draining connections whose CIDs are still registered.
 func NewEndpoint(cfg Config, maxConnections int) (*Endpoint, error) {
 	if cfg.TLS == nil || cfg.Random == nil || cfg.InitialMaxStreamData > streamLimit || cfg.StreamSlots < 0 || cfg.StreamSlots > maxStreamSlots || cfg.InitialMaxData > uint64(cfg.streamSlots()*streamLimit) || maxConnections < 1 || maxConnections > 65535 ||
+		cfg.PathUDPPayloadLimit != 0 && cfg.PathUDPPayloadLimit < minInitialSize ||
 		(cfg.MaxUDPPayloadSize != 0 && (cfg.MaxUDPPayloadSize < minInitialSize || cfg.MaxUDPPayloadSize > MaxDatagramSize)) {
 		return nil, ErrProtocol
 	}
@@ -65,6 +66,17 @@ func NewEndpoint(cfg Config, maxConnections int) (*Endpoint, error) {
 		e.free[i] = maxConnections - 1 - i
 	}
 	return e, nil
+}
+
+// PeerAddress returns the address of a connection currently owned by e.
+func (e *Endpoint) PeerAddress(c *Conn) netip.AddrPort {
+	if c.localLen == endpointCIDLen {
+		i := int(binary.BigEndian.Uint16(c.local[:2])) - 1
+		if i >= 0 && i < len(e.slots) && e.slots[i].conn == c {
+			return e.slots[i].route.addr
+		}
+	}
+	return netip.AddrPort{}
 }
 
 func (e *Endpoint) Connections() iter.Seq[*Conn] {
@@ -230,7 +242,7 @@ func (e *Endpoint) Send(now Time, out []AddressedDatagram) int {
 		if cap(out[n].Data) < v.length {
 			break
 		}
-		out[n].Data = append(out[n].Data[:0], v.data[:v.length]...)
+		out[n].Datagram = Datagram{Data: append(out[n].Data[:0], v.data[:v.length]...)}
 		out[n].Addr = v.addr
 		n++
 	}

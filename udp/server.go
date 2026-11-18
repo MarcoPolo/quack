@@ -22,6 +22,7 @@ func Serve(ctx context.Context, sock *net.UDPConn, cfg quic.Config, files fs.FS)
 
 // ServerEvent describes a change in the observed connection state.
 type ServerEvent struct {
+	PLPMTU                int
 	ID                    string
 	Version               uint32
 	Streams               int
@@ -39,7 +40,12 @@ func ServeWithEvents(ctx context.Context, sock *net.UDPConn, cfg quic.Config, fi
 // ServeOne is the single-transfer entry point for the CLI's -once mode and benchmarks.
 func ServeOne(ctx context.Context, sock *net.UDPConn, tlsConfig *tls.Config, files fs.FS, obs Observer) error {
 	cfg := quic.Config{TLS: tlsConfig, Random: rand.Reader, WallTime: time.Now()}
-	return serve(ctx, sock, cfg, files, 1, obs, true, nil)
+	return ServeOneWithConfig(ctx, sock, cfg, files, obs, nil)
+}
+
+// ServeOneWithConfig serves one connection with explicit transport settings.
+func ServeOneWithConfig(ctx context.Context, sock *net.UDPConn, cfg quic.Config, files fs.FS, obs Observer, report func(ServerEvent)) error {
+	return serve(ctx, sock, cfg, files, 1, obs, true, report)
 }
 
 func serve(ctx context.Context, sock *net.UDPConn, cfg quic.Config, files fs.FS, capacity int, obs Observer, once bool, report func(ServerEvent)) error {
@@ -86,7 +92,15 @@ func serve(ctx context.Context, sock *net.UDPConn, cfg quic.Config, files fs.FS,
 		confirmed := false
 		for c := range endpoint.Connections() {
 			confirmed = confirmed || c.Confirmed()
-			entry := apps[c]
+			entry, seen := apps[c]
+			if !seen && cfg.PathUDPPayloadLimit == 0 {
+				if err := c.SetPathUDPPayloadLimit(routeUDPPayload(sock, endpoint.PeerAddress(c))); err != nil {
+					if once {
+						return err
+					}
+					c.CloseWithError(now, 1, "route MTU below QUIC minimum")
+				}
+			}
 			r := entry.responder
 			if c.State() == quic.Active && c.Ready() {
 				if r == nil {
@@ -104,7 +118,7 @@ func serve(ctx context.Context, sock *net.UDPConn, cfg quic.Config, files fs.FS,
 				if entry.id == "" {
 					entry.id = string(c.LocalID())
 				}
-				event := ServerEvent{ID: entry.id, Version: c.Version(), Retry: c.RetryValidated(), State: c.State(), Session: c.SessionInfo(), Confirmed: c.Confirmed(), KeyUpdated: c.KeyUpdateConfirmed()}
+				event := ServerEvent{ID: entry.id, Version: c.Version(), PLPMTU: c.PLPMTU(), Retry: c.RetryValidated(), State: c.State(), Session: c.SessionInfo(), Confirmed: c.Confirmed(), KeyUpdated: c.KeyUpdateConfirmed()}
 				if r != nil {
 					event.Streams = r.Served()
 				}

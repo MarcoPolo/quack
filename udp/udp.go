@@ -70,6 +70,7 @@ func Fetch(ctx context.Context, sock *net.UDPConn, peer netip.AddrPort, tlsConfi
 // FetchOptions configure behaviors specific to an hq client invocation.
 // ClientEvent describes a connection attempt when the fetch driver exits.
 type ClientEvent struct {
+	PLPMTU                                                   int
 	ID                                                       string
 	Version                                                  uint32
 	Streams                                                  int
@@ -115,10 +116,15 @@ func FetchManyWithOptions(ctx context.Context, sock *net.UDPConn, peer netip.Add
 	updateKeys := options.UpdateKeys
 	if options.Report != nil {
 		defer func() {
-			options.Report(ClientEvent{ID: string(c.LocalID()), Version: c.Version(), Streams: requested - remaining,
+			options.Report(ClientEvent{ID: string(c.LocalID()), Version: c.Version(), PLPMTU: c.PLPMTU(), Streams: requested - remaining,
 				Session: c.SessionInfo(), Confirmed: c.Confirmed(), Retry: c.RetryReceived(),
 				KeyUpdateInitiated: options.UpdateKeys && !updateKeys, KeyUpdateConfirmed: c.KeyUpdateConfirmed()})
 		}()
+	}
+	if cfg.PathUDPPayloadLimit == 0 {
+		if err := c.SetPathUDPPayloadLimit(routeUDPPayload(sock, unmap(peer))); err != nil {
+			return err
+		}
 	}
 	return run(ctx, sock, peer, c, func() (bool, error) {
 		if !c.Confirmed() && !c.EarlyReady() {
