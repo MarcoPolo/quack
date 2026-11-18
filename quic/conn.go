@@ -64,8 +64,26 @@ type Config struct {
 	Random io.Reader
 	// WallTime supplies wall time at monotonic time zero when TLS.Time is nil.
 	WallTime time.Time
+	// MaxStreamBytes bounds each stream's send and receive buffers.
+	// Zero retains the default of 8 MiB.
+	MaxStreamBytes int
 	// Zero uses the full bounded receive capacity.
 	InitialMaxData, InitialMaxStreamData uint64
+}
+
+func (cfg Config) streamCapacity() int {
+	if cfg.MaxStreamBytes == 0 {
+		return streamLimit
+	}
+	return cfg.MaxStreamBytes
+}
+
+func (cfg Config) validStreamLimits() bool {
+	if cfg.StreamSlots < 0 || cfg.StreamSlots > maxStreamSlots || cfg.MaxStreamBytes < 0 {
+		return false
+	}
+	capacity, slots := uint64(cfg.streamCapacity()), uint64(cfg.streamSlots())
+	return capacity <= maxOffset/slots && cfg.InitialMaxData <= capacity*slots && cfg.InitialMaxStreamData <= capacity
 }
 
 type segment struct {
@@ -140,6 +158,7 @@ type Conn struct {
 	advertiseBidi, advertiseBlocked                          bool
 	retired                                                  ranges
 	recvTotal, consumed, localData, streamWindow, connWindow uint64
+	streamCapacity                                           uint64
 	advertiseData                                            bool
 	started, peerValidated                                   bool
 	lastSend, appLimitedSince                                Time
@@ -209,7 +228,7 @@ func newServer(cfg Config, initial []byte, slot int, original []byte) (*Conn, er
 }
 
 func newConn(cfg Config, dst, src []byte, server bool, slot int, original []byte, version uint32) (*Conn, error) {
-	if cfg.TLS == nil || cfg.Random == nil || cfg.StreamSlots < 0 || cfg.StreamSlots > maxStreamSlots || cfg.InitialMaxData > uint64(cfg.streamSlots()*streamLimit) || cfg.InitialMaxStreamData > streamLimit {
+	if cfg.TLS == nil || cfg.Random == nil || !cfg.validStreamLimits() {
 		return nil, ErrProtocol
 	}
 	if cfg.MaxUDPPayloadSize == 0 {
@@ -229,12 +248,13 @@ func newConn(cfg Config, dst, src []byte, server bool, slot int, original []byte
 	} else {
 		c.streams = make([]stream, slots)
 	}
+	c.streamCapacity = uint64(cfg.streamCapacity())
 	c.streamWindow, c.connWindow = cfg.InitialMaxStreamData, cfg.InitialMaxData
 	if c.streamWindow == 0 {
-		c.streamWindow = streamLimit
+		c.streamWindow = c.streamCapacity
 	}
 	if c.connWindow == 0 {
-		c.connWindow = uint64(len(c.streams) * streamLimit)
+		c.connWindow = uint64(len(c.streams)) * c.streamCapacity
 	}
 	c.localData = c.connWindow
 	if server {
@@ -571,8 +591,8 @@ func (c *Conn) initStream(id uint64) *stream {
 			continue
 		}
 		if s.in == nil {
-			s.in = make([]byte, streamLimit)
-			s.out = make([]byte, streamLimit)
+			s.in = make([]byte, c.streamCapacity)
+			s.out = make([]byte, c.streamCapacity)
 		}
 		s.id, s.opened, s.localLimit = id, true, c.streamWindow
 		return s
@@ -660,8 +680,8 @@ func (c *Conn) Read(id uint64, p []byte) (int, bool) {
 	s.read += uint64(n)
 	if n > 0 {
 		c.consumed += uint64(n)
-		if s.localLimit < streamLimit && s.read+c.streamWindow/2 >= s.localLimit {
-			s.localLimit = min(streamLimit, s.read+c.streamWindow)
+		if s.localLimit < c.streamCapacity && s.read+c.streamWindow/2 >= s.localLimit {
+			s.localLimit = min(c.streamCapacity, s.read+c.streamWindow)
 			s.advertiseLimit = true
 		}
 		if c.localData < maxOffset && c.consumed+c.connWindow/2 >= c.localData {
