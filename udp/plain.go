@@ -76,12 +76,32 @@ func packetRouteUDPPayload(conn net.PacketConn, peer netip.AddrPort) int {
 type plainPacketSocket struct {
 	conn net.PacketConn
 	peer *net.UDPAddr
+	// PacketConn may retain the address after WriteTo returns. Cache
+	// immutable addresses and bound the storage used by changing peers.
+	peers [64]struct {
+		key  netip.AddrPort
+		addr *net.UDPAddr
+	}
+	current netip.AddrPort
+	next    int
 }
 
 func (s *plainPacketSocket) setPeer(peer netip.AddrPort) error {
-	if peer.IsValid() && (s.peer == nil || unmap(s.peer.AddrPort()) != peer) {
-		s.peer = net.UDPAddrFromAddrPort(peer)
+	if peer == s.current {
+		return nil
 	}
+	s.current = peer
+	for _, entry := range s.peers {
+		if entry.key == peer {
+			s.peer = entry.addr
+			return nil
+		}
+	}
+	addr := net.UDPAddrFromAddrPort(peer)
+	s.peers[s.next].key = peer
+	s.peers[s.next].addr = addr
+	s.next = (s.next + 1) % len(s.peers)
+	s.peer = addr
 	return nil
 }
 
