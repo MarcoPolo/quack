@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/tls"
 	"encoding/gob"
 	"errors"
@@ -25,14 +26,17 @@ import (
 
 	"origin.cursor.com/marcopolo/m-quic/internal/perfcount"
 	"origin.cursor.com/marcopolo/m-quic/internal/testutil"
+	"origin.cursor.com/marcopolo/m-quic/quic"
 	"origin.cursor.com/marcopolo/m-quic/udp"
 )
 
 const callgrindBase = 0x43540000
 
 type meter struct {
-	mode  string
-	start time.Time
+	mode        string
+	start       time.Time
+	phase       int
+	maxDatagram [2]int
 }
 
 func (m *meter) begin() {
@@ -58,8 +62,14 @@ func (m *meter) end() {
 }
 func (*meter) Begin(udp.Call) {}
 func (*meter) End(udp.Call)   {}
+func (m *meter) ObserveSend(batch []quic.Datagram) {
+	for _, d := range batch {
+		m.maxDatagram[m.phase] = max(m.maxDatagram[m.phase], len(d.Data))
+	}
+}
 func (m *meter) Established() {
 	m.end()
+	m.phase = 1
 	m.begin()
 }
 
@@ -85,7 +95,7 @@ func benchmarkTLS() (client, server *tls.Config, err error) {
 	return
 }
 
-func worker(mode, path, side, peer string) error {
+func worker(mode, path, side, peer, packetSizeFile string, socketCap int) error {
 	clientTLS, serverTLS, err := benchmarkTLS()
 	if err != nil {
 		return err
@@ -113,13 +123,22 @@ func worker(mode, path, side, peer string) error {
 	var dst bytes.Buffer
 	dst.Grow(len(payload))
 	files := fstest.MapFS{"file": &fstest.MapFile{Data: payload}}
+	cfg := quic.Config{TLS: clientTLS, Random: rand.Reader, WallTime: time.Now(), MaxUDPPayloadSize: socketCap}
+	var plpmtu int
 	measure.begin()
 	if server {
-		err = udp.ServeOne(ctx, sock, serverTLS, files, measure)
+		cfg.TLS = serverTLS
+		err = udp.ServeOneWithConfig(ctx, sock, cfg, files, measure, func(e udp.ServerEvent) { plpmtu = e.PLPMTU })
 	} else {
-		err = udp.Fetch(ctx, sock, netip.MustParseAddrPort(peer), clientTLS, "/file", &dst, measure)
+		requests := []udp.Request{{Path: "/file", Destination: &dst}}
+		options := udp.FetchOptions{Report: func(e udp.ClientEvent) { plpmtu = e.PLPMTU }}
+		err = udp.FetchManyWithOptions(ctx, sock, netip.MustParseAddrPort(peer), cfg, requests, measure, options)
 	}
 	measure.end()
+	if err == nil {
+		sizes := fmt.Sprintf("%d %d %d\n", measure.maxDatagram[0], measure.maxDatagram[1], plpmtu)
+		err = os.WriteFile(packetSizeFile, []byte(sizes), 0600)
+	}
 	if err == nil && !server && !bytes.Equal(payload, dst.Bytes()) {
 		err = errors.New("socket response differs from fixture")
 	}
@@ -145,13 +164,13 @@ func profileTotal(path string) (uint64, error) {
 	return 0, fmt.Errorf("missing Ir total in %s: %v", path, scan.Err())
 }
 
-func runWorker(mode, prefix, path, side, peer string, fd *os.File) ([2]uint64, error) {
+func runWorker(mode, prefix, path, side, peer, packetSizeFile string, socketCap int, fd *os.File) ([2]uint64, error) {
 	var counts [2]uint64
 	binary, err := os.Executable()
 	if err != nil {
 		return counts, err
 	}
-	args := []string{binary, "-worker", side, "-counter", mode, "-trace", path, "-peer", peer}
+	args := []string{binary, "-worker", side, "-counter", mode, "-trace", path, "-peer", peer, "-packet-size-file", packetSizeFile, "-socket-cap", strconv.Itoa(socketCap)}
 	if mode == "perf" {
 		return perfWorker(args, fd)
 	}
@@ -182,7 +201,7 @@ func runWorker(mode, prefix, path, side, peer string, fd *os.File) ([2]uint64, e
 
 type sample [2][2]uint64 // side, phase
 
-func loopback(mode, prefix string) (sample, error) {
+func loopback(mode, prefix, sizePrefix string, cap int, sizes *[2][3]packetRange) (sample, error) {
 	var result sample
 	server, err := listen()
 	if err != nil {
@@ -207,12 +226,50 @@ func loopback(mode, prefix string) (sample, error) {
 	ch := make(chan error, 1)
 	go func() {
 		var err error
-		result[1], err = runWorker(mode, prefix+"-server", "", "server", "", sf)
+		result[1], err = runWorker(mode, prefix+"-server", "", "server", "", sizePrefix+"-server", cap, sf)
 		ch <- err
 	}()
-	result[0], err = runWorker(mode, prefix+"-client", "", "client", server.LocalAddr().String(), cf)
+	result[0], err = runWorker(mode, prefix+"-client", "", "client", server.LocalAddr().String(), sizePrefix+"-client", cap, cf)
 	err = errors.Join(err, <-ch)
-	return result, err
+	if err != nil {
+		return result, err
+	}
+	for i, role := range []string{"client", "server"} {
+		data, err := os.ReadFile(sizePrefix + "-" + role)
+		if err != nil {
+			return result, err
+		}
+		var handshake, download, plpmtu int
+		if _, err := fmt.Sscan(string(data), &handshake, &download, &plpmtu); err != nil {
+			return result, err
+		}
+		for metric, size := range []int{handshake, download, plpmtu} {
+			sizes[i][metric].add(size)
+		}
+	}
+	return result, nil
+}
+
+type packetRange struct{ low, high int }
+
+func (r *packetRange) add(size int) {
+	if r.low == 0 || size < r.low {
+		r.low = size
+	}
+	r.high = max(r.high, size)
+}
+
+func (r packetRange) String() string {
+	if r.low == r.high {
+		return strconv.Itoa(r.low)
+	}
+	return fmt.Sprintf("%d..%d", r.low, r.high)
+}
+
+func reportPacketSizes(path string, sizes [2][3]packetRange) {
+	for side, role := range []string{"client", "server"} {
+		fmt.Printf("%s\t%s\t%s\t%s\t%s\n", path, role, sizes[side][0], sizes[side][1], sizes[side][2])
+	}
 }
 
 func report(path, unit string, samples []sample) {
@@ -264,6 +321,8 @@ func main() {
 	role := flag.String("worker", "", "internal: isolated worker role")
 	trace := flag.String("trace", "", "internal: memory transcript")
 	peer := flag.String("peer", "", "internal: loopback server address")
+	packetSizeFile := flag.String("packet-size-file", "", "internal: worker packet statistics output")
+	socketCap := flag.Int("socket-cap", quic.DatagramSize, "internal: worker maximum UDP payload")
 	flag.Parse()
 	if err := os.Setenv("GODEBUG", os.Getenv("GODEBUG")+",cryptocustomrand=1,asyncpreemptoff=1"); err != nil {
 		log.Fatal(err)
@@ -271,7 +330,7 @@ func main() {
 	if *role != "" {
 		runtime.GOMAXPROCS(1)
 		debug.SetGCPercent(-1)
-		if err := worker(*mode, *trace, *role, *peer); err != nil {
+		if err := worker(*mode, *trace, *role, *peer, *packetSizeFile, *socketCap); err != nil {
 			log.Fatal(err)
 		}
 		return
@@ -280,15 +339,10 @@ func main() {
 		log.Fatal("n must be positive")
 	}
 	if *mode == "auto" {
-		if err := availablePerf(); err == nil {
-			*mode = "perf"
+		if _, err := exec.LookPath("valgrind"); err == nil && callgrindSupported {
+			*mode = "callgrind"
 		} else {
-			fmt.Printf("perf unavailable: %v\n", err)
-			if _, err := exec.LookPath("valgrind"); err == nil && callgrindSupported {
-				*mode = "callgrind"
-			} else {
-				*mode = "time"
-			}
+			*mode = "time"
 		}
 	}
 	switch *mode {
@@ -325,7 +379,8 @@ func benchmark(n int, mode, profiles string) error {
 	if err != nil {
 		return err
 	}
-	traces, err := record(client, server, testutil.Payload())
+	var memoryPLPMTU [2]int
+	traces, err := record(client, server, testutil.Payload(), &memoryPLPMTU)
 	if err != nil {
 		return err
 	}
@@ -342,18 +397,44 @@ func benchmark(n int, mode, profiles string) error {
 			return err
 		}
 	}
-	memory, socket := make([]sample, n), make([]sample, n)
+	memory := make([]sample, n)
+	var memorySizes [2][3]packetRange
+	for side, trace := range traces {
+		for phase, steps := range trace {
+			var largest int
+			for _, st := range steps {
+				for _, d := range st.Out {
+					largest = max(largest, len(d.Data))
+				}
+			}
+			memorySizes[side][phase].add(largest)
+		}
+		memorySizes[side][2].add(memoryPLPMTU[side])
+	}
+	sockets := []struct {
+		name    string
+		cap     int
+		samples []sample
+		sizes   [2][3]packetRange
+	}{
+		{name: "loopback", cap: quic.DatagramSize, samples: make([]sample, n)},
+		{name: "loopback-jumbo", cap: quic.MaxDatagramSize, samples: make([]sample, n)},
+	}
 	for i := range n {
 		for side, name := range names {
 			prefix := filepath.Join(profiles, fmt.Sprintf("memory-%d-%s", i+1, name))
-			memory[i][side], err = runWorker(mode, prefix, paths[side], name, "", nil)
+			memory[i][side], err = runWorker(mode, prefix, paths[side], name, "", "", 0, nil)
 			if err != nil {
 				return fmt.Errorf("memory %s iteration %d: %w", name, i+1, err)
 			}
 		}
-		socket[i], err = loopback(mode, filepath.Join(profiles, fmt.Sprintf("loopback-%d", i+1)))
-		if err != nil {
-			return fmt.Errorf("loopback iteration %d: %w", i+1, err)
+		for j := range sockets {
+			s := &sockets[j]
+			name := fmt.Sprintf("%s-%d", s.name, i+1)
+			s.samples[i], err = loopback(mode, filepath.Join(profiles, name), filepath.Join(temp, name), s.cap, &s.sizes)
+			if err != nil {
+				return fmt.Errorf("%s iteration %d: %w", s.name, i+1, err)
+			}
 		}
 	}
 	unit := "instructions"
@@ -363,6 +444,14 @@ func benchmark(n int, mode, profiles string) error {
 	fmt.Printf("counter=%s iterations=%d unit=%s download_bytes=%d\n", mode, n, unit, testutil.Size)
 	fmt.Println("path\tscenario\tside\tmedian\tmin\tmedian_instructions_per_byte")
 	report("memory", unit, memory)
-	report("loopback", unit, socket)
+	for _, s := range sockets {
+		report(s.name, unit, s.samples)
+	}
+	fmt.Printf("memory_ip_mtu=%d memory_udp_ceiling=%d\n", memoryIPMTU, memoryUDPBudget)
+	fmt.Println("path\tside\tmax_handshake_datagram\tmax_download_datagram\tfinal_plpmtu")
+	reportPacketSizes("memory", memorySizes)
+	for _, s := range sockets {
+		reportPacketSizes(s.name, s.sizes)
+	}
 	return nil
 }

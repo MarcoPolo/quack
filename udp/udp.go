@@ -55,6 +55,12 @@ type Observer interface {
 	Established()
 }
 
+// SendObserver optionally observes nonempty outgoing datagram batches.
+// The datagram buffers are only valid during the call.
+type SendObserver interface {
+	ObserveSend([]quic.Datagram)
+}
+
 // Request binds an hq request path to its response writer.
 type Request struct {
 	Path        string
@@ -215,6 +221,7 @@ func run(ctx context.Context, sock *net.UDPConn, peer netip.AddrPort, c *quic.Co
 		return err
 	}
 	defer wire.close()
+	sends, _ := obs.(SendObserver)
 	for {
 		if err := ctx.Err(); err != nil {
 			if completed && !waitForPeerClose {
@@ -251,6 +258,9 @@ func run(ctx context.Context, sock *net.UDPConn, peer netip.AddrPort, c *quic.Co
 			}
 			if n == 0 {
 				break
+			}
+			if sends != nil {
+				sends.ObserveSend(out.packets[:n])
 			}
 			if err := wire.send(out.packets[:n]); err != nil {
 				return err

@@ -14,6 +14,8 @@ import (
 )
 
 const batchSize = 32
+const memoryIPMTU = 1500
+const memoryUDPBudget = memoryIPMTU - 48 // IPv6 plus UDP
 const benchRequest = "GET /file\r\n"
 
 type step struct {
@@ -54,7 +56,7 @@ func newMemorySide(t *tls.Config, server bool, payload []byte) *memorySide {
 		seed = 2
 	}
 	return &memorySide{
-		cfg:    quic.Config{TLS: t, Random: replayRandom{rand.New(rand.NewSource(seed))}},
+		cfg:    quic.Config{TLS: t, Random: replayRandom{rand.New(rand.NewSource(seed))}, PathUDPPayloadLimit: memoryUDPBudget},
 		server: server, dst: make([]byte, len(payload)),
 		payload: payload,
 	}
@@ -128,7 +130,7 @@ func (b *packetBatch) prepare() []quic.Datagram {
 	return b.packets[:]
 }
 
-func record(client, server *tls.Config, payload []byte) ([2]transcript, error) {
+func record(client, server *tls.Config, payload []byte, plpmtu *[2]int) ([2]transcript, error) {
 	var traces [2]transcript
 	sides := [2]*memorySide{newMemorySide(client, false, payload), newMemorySide(server, true, payload)}
 	defer func() {
@@ -153,6 +155,9 @@ func record(client, server *tls.Config, payload []byte) ([2]transcript, error) {
 				}
 				st.Out = make([]quic.Datagram, n)
 				for j := range st.Out {
+					if len(batch.packets[j].Data) > memoryUDPBudget {
+						return traces, errors.New("datagram exceeded simulated path MTU")
+					}
 					st.Out[j].Data = bytes.Clone(batch.packets[j].Data)
 				}
 				traces[i][phase] = append(traces[i][phase], st)
@@ -178,6 +183,9 @@ func record(client, server *tls.Config, payload []byte) ([2]transcript, error) {
 	}
 	if !bytes.Equal(sides[0].dst, payload) || sides[0].read != len(payload) {
 		return traces, errors.New("reference response differs from fixture")
+	}
+	for i, side := range sides {
+		plpmtu[i] = side.conn.PLPMTU()
 	}
 	return traces, nil
 }

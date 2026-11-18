@@ -59,6 +59,7 @@ func serve(ctx context.Context, sock *net.UDPConn, cfg quic.Config, files fs.FS,
 		return err
 	}
 	defer wire.close()
+	sends, _ := obs.(SendObserver)
 	type connection struct {
 		responder *hq.Responder
 		id        string
@@ -161,6 +162,9 @@ func serve(ctx context.Context, sock *net.UDPConn, cfg quic.Config, files fs.FS,
 				}
 				if err := wire.setPeer(addr); err != nil {
 					return err
+				}
+				if sends != nil {
+					sends.ObserveSend(out.packets[sent:end])
 				}
 				if err := wire.send(out.packets[sent:end]); err != nil {
 					return err
