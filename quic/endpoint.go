@@ -46,7 +46,7 @@ type Endpoint struct {
 // NewEndpoint makes a bounded listener. maxConnections includes closing
 // and draining connections whose CIDs are still registered.
 func NewEndpoint(cfg Config, maxConnections int) (*Endpoint, error) {
-	if cfg.TLS == nil || cfg.Random == nil || cfg.InitialMaxStreamData > streamLimit || cfg.StreamSlots < 0 || cfg.StreamSlots > maxStreamSlots || cfg.InitialMaxData > uint64(cfg.streamSlots()*streamLimit) || maxConnections < 1 || maxConnections > 65535 ||
+	if cfg.TLS == nil || cfg.Random == nil || !cfg.validStreamLimits() || maxConnections < 1 || maxConnections > 65535 ||
 		cfg.PathUDPPayloadLimit != 0 && cfg.PathUDPPayloadLimit < minInitialSize ||
 		(cfg.MaxUDPPayloadSize != 0 && (cfg.MaxUDPPayloadSize < minInitialSize || cfg.MaxUDPPayloadSize > MaxDatagramSize)) {
 		return nil, ErrProtocol

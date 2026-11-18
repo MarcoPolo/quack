@@ -75,7 +75,7 @@ func (c *Conn) framesAt(i int, data []byte, early bool) (bool, error) {
 			p := r.take(n)
 			s := c.streamFor(id)
 			end := offset + uint64(len(p))
-			if r.bad || id%4 != 0 || end > streamLimit {
+			if r.bad || id%4 != 0 || end > c.streamCapacity {
 				return false, ErrProtocol
 			}
 			if s == nil {

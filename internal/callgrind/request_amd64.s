@@ -2,7 +2,7 @@
 
 // Valgrind amd64 client request ABI: AX points at six machine words,
 // DX holds the default result, and BX identifies a client request.
-TEXT ·callgrindRequest(SB), NOSPLIT, $48-8
+TEXT ·Request(SB), NOSPLIT, $48-8
 	MOVQ request+0(FP), AX
 	MOVQ AX, 0(SP)
 	XORQ DX, DX
