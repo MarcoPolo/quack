@@ -8,6 +8,7 @@ const (
 	pmtuComplete
 	pmtuError
 	maxPMTUProbes       = 3
+	pmtuSearchStep      = 8 // bytes between candidate sizes after the ceiling fails
 	pmtuRaiseTimer Time = 600e9
 )
 
@@ -96,6 +97,14 @@ func (c *Conn) selectPMTU(target int) {
 	}
 }
 
+func (c *Conn) bisectPMTU() {
+	m := &c.mtu
+	// Look for the highest working multiple of pmtuSearchStep. The
+	// ceiling itself is always probed exactly by beginPMTUSearch.
+	lower, upper := m.size/pmtuSearchStep, m.upper/pmtuSearchStep
+	c.selectPMTU((lower + (upper-lower+1)/2) * pmtuSearchStep)
+}
+
 func (c *Conn) pmtuACK(p *sentPacket) {
 	m := &c.mtu
 	if p.body.kind != pmtuPing {
@@ -120,7 +129,7 @@ func (c *Conn) pmtuACK(p *sentPacket) {
 		return
 	}
 	m.attempts, m.next = 0, 0
-	c.selectPMTU(m.size + (m.upper-m.size+1)/2)
+	c.bisectPMTU()
 }
 
 func (c *Conn) pmtuFailed(p *sentPacket) {
@@ -141,7 +150,7 @@ func (c *Conn) pmtuFailed(p *sentPacket) {
 		return
 	}
 	m.upper = p.size - 1
-	c.selectPMTU(m.size + (m.upper-m.size+1)/2)
+	c.bisectPMTU()
 }
 
 func (c *Conn) expirePMTUProbe() {

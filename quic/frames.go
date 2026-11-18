@@ -1,5 +1,7 @@
 package quic
 
+import "encoding/binary"
+
 func (c *Conn) frames(i int, data []byte) (bool, error) {
 	return c.framesAt(i, data, false)
 }
@@ -8,6 +10,16 @@ func (c *Conn) framesAt(i int, data []byte, early bool) (bool, error) {
 	r := reader{b: data}
 	eliciting := false
 	for len(r.b) > 0 && !r.bad {
+		if r.b[0] == 0 {
+			// Initials and PMTU probes can carry long runs of PADDING.
+			for len(r.b) >= 8 && binary.LittleEndian.Uint64(r.b) == 0 {
+				r.b = r.b[8:]
+			}
+			for len(r.b) > 0 && r.b[0] == 0 {
+				r.b = r.b[1:]
+			}
+			continue
+		}
 		typ := r.v()
 		if early && (typ == 2 || typ == 3 || typ == 6 || typ == 7 || typ == 0x1a || typ == 0x1b || typ == 0x1e) {
 			return false, ErrProtocol

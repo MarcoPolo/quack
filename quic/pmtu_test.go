@@ -20,11 +20,12 @@ func TestPMTUDiscovery(t *testing.T) {
 	for _, tc := range []struct {
 		ipMTU, local, peer, route, want, maxProbes int
 	}{
-		{1400, 1452, 1452, 0, 1352, 35},
+		{1400, 1452, 1452, 0, 1352, 13},
+		{1407, 1452, 1452, 0, 1352, 13},
 		{1500, 1452, 1452, 0, 1452, 2},
-		{1500, 9000, 9000, 1452, 1452, 2},
+		{1500, 9000, 9000, 1451, 1451, 2},
 		{9000, 1452, 9000, 0, 1452, 2},
-		{9000, 9000, 9000, 0, 8952, 42},
+		{9000, 9000, 9000, 0, 8952, 18},
 		{9000, 9000, 2000, 0, 2000, 2},
 	} {
 		t.Run(fmt.Sprint(tc), func(t *testing.T) {
@@ -51,6 +52,7 @@ func TestPMTUDiscovery(t *testing.T) {
 			for i := 0; i < 250 && (p.client.mtu.state != pmtuComplete || p.server.mtu.state != pmtuComplete); i++ {
 				p.pmtuStep()
 			}
+			t.Logf("PLPMTU=%d probes=%d", p.client.PLPMTU(), probes)
 			if p.client.mtu.state != pmtuComplete || p.client.PLPMTU() != tc.want || probes < 2 || probes > tc.maxProbes {
 				t.Fatalf("state %v, PLPMTU %d, probes %d; want %d in at most %d probes", p.client.mtu.state, p.client.PLPMTU(), probes, tc.want, tc.maxProbes)
 			}

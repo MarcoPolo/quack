@@ -165,8 +165,12 @@ func record(client, server *tls.Config, payload []byte, plpmtu *[2]int) ([2]tran
 				progress = progress || n != 0
 			}
 			c, s := sides[0].conn, sides[1].conn
-			if s != nil && len(incoming) == 0 && !c.Pending() && !s.Pending() {
-				done = (phase == 0 && c.Confirmed() && s.Confirmed()) || (phase == 1 && sides[0].finished)
+			if s != nil {
+				if phase == 0 {
+					done = c.Confirmed() && s.Confirmed()
+				} else {
+					done = sides[0].finished && len(incoming) == 0 && !c.Pending() && !s.Pending()
+				}
 			}
 			now += 100000
 			if !progress && !done && s != nil {
