@@ -1,0 +1,59 @@
+diff --git a/include/quicly.h b/include/quicly.h
+index 06578230..bff54a3d 100644
+--- a/include/quicly.h
++++ b/include/quicly.h
+@@ -300,6 +300,10 @@ struct st_quicly_context_t {
+      * tls context to use
+      */
+     ptls_context_t *tls;
++    /**
++     * Optional AES-128-GCM implementation for Initial packets, independent of the TLS offer.
++     */
++    ptls_cipher_suite_t *initial_cipher;
+     /**
+      * Maximum size of packets that we are willing to send when path-specific information is unavailable. As a
+      * path-specific optimization, quicly acting as a server sets this value to `min(remote.tp.max_udp_payload_size,
+diff --git a/lib/quicly.c b/lib/quicly.c
+index 9e0c7f50..7d29dc66 100644
+--- a/lib/quicly.c
++++ b/lib/quicly.c
+@@ -688,6 +688,8 @@ static ptls_cipher_suite_t *get_aes128gcmsha256(quicly_context_t *ctx)
+ {
+     ptls_cipher_suite_t **cs;
+
++    if (ctx->initial_cipher != NULL)
++        return ctx->initial_cipher;
+     for (cs = ctx->tls->cipher_suites;; ++cs) {
+         assert(*cs != NULL);
+         if ((*cs)->id == PTLS_CIPHER_SUITE_AES_128_GCM_SHA256)
+diff --git a/src/cli.c b/src/cli.c
+index a567cdc2..e9d28758 100644
+--- a/src/cli.c
++++ b/src/cli.c
+@@ -2021,8 +2021,8 @@ int main(int argc, char **argv)
+     if (key_exchanges[0] == NULL)
+         key_exchanges[0] = &ptls_openssl_secp256r1;
+
+-    /* Amend cipher-suites. Copy the defaults when `-y` option is not used. Otherwise, complain if aes128gcmsha256 is not specified
+-     */
++    /* Initial packets always use AES-128-GCM, even with a ChaCha20-only TLS offer. */
++    ctx.initial_cipher = &ptls_openssl_aes128gcmsha256;
+     if (cipher_suites[0] == NULL) {
+         size_t i;
+         for (i = 0; ptls_openssl_cipher_suites[i] != NULL; ++i) {
+@@ -2035,15 +2035,6 @@ int main(int argc, char **argv)
+             }
+ #endif
+         }
+-    } else {
+-        size_t i;
+-        for (i = 0; cipher_suites[i] != NULL; ++i) {
+-            if (cipher_suites[i]->id == PTLS_CIPHER_SUITE_AES_128_GCM_SHA256)
+-                goto MandatoryCipherFound;
+-        }
+-        fprintf(stderr, "aes128gcmsha256 MUST be one of the cipher-suites specified using `-y`\n");
+-        return 1;
+-    MandatoryCipherFound:;
+     }
+
+     /* make adjustments for datagram frame support */

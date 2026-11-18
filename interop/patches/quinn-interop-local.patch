@@ -1,8 +1,24 @@
 diff --git a/quinn-interop/src/bin/client.rs b/quinn-interop/src/bin/client.rs
-index 41be89f..680fe57 100644
+index 41be89f..e04bd58 100644
 --- a/quinn-interop/src/bin/client.rs
 +++ b/quinn-interop/src/bin/client.rs
-@@ -150,7 +150,7 @@ async fn hq_download(conn: Connection, req: http::Uri) -> anyhow::Result<()> {
+@@ -121,7 +121,14 @@ async fn main() -> anyhow::Result<()> {
+         hq_download_key_update(&connection, requests.pop().unwrap()).await?;
+     }
+
+-    let res = hq_download_all(connection, &requests).await;
++    let res = if std::env::var_os("INTEROP_WAIT_CLOSE").is_some() {
++        hq_download_all(connection.clone(), &requests).await?;
++        h3_quinn_interop::check_clean_close(connection.closed().await)?;
++        drop(connection);
++        Ok(())
++    } else {
++        hq_download_all(connection, &requests).await
++    };
+     endpoint.wait_idle().await;
+     res
+ }
+@@ -150,7 +157,7 @@ async fn hq_download(conn: Connection, req: http::Uri) -> anyhow::Result<()> {
      let hq_req = format!("GET {}\r\n", req.path());
      send.write_all(hq_req.as_bytes()).await?;
      send.finish()?;
@@ -11,28 +27,28 @@ index 41be89f..680fe57 100644
      tokio::io::copy(&mut recv, &mut out).await?;
      Ok(())
  }
-@@ -169,7 +169,7 @@ async fn hq_download_key_update(conn: &Connection, req: http::Uri) -> anyhow::Re
+@@ -169,7 +176,7 @@ async fn hq_download_key_update(conn: &Connection, req: http::Uri) -> anyhow::Re
      conn.force_key_update();
- 
+
      // Write output, including the initial `buf`
 -    let mut out = File::create(format!("/downloads/{}", req.path())).await?;
 +    let mut out = File::create(download_path(req.path())).await?;
      out.write_all(&buf[..n]).await?;
      tokio::io::copy(&mut recv, &mut out).await?;
      Ok(())
-@@ -210,7 +210,7 @@ async fn h3_download(
+@@ -210,7 +217,7 @@ async fn h3_download(
  ) -> anyhow::Result<()> {
      info!("Sending request \"{}\"...", req);
- 
+
 -    let path = format!("/downloads/{}", req.path());
 +    let path = download_path(req.path());
      let req = http::Request::builder().uri(req).body(())?;
      let mut stream = send_request.send_request(req).await?;
      stream.finish().await?;
-@@ -229,6 +229,12 @@ async fn h3_download(
+@@ -229,6 +236,12 @@ async fn h3_download(
      Ok(())
  }
- 
+
 +fn download_path(path: &str) -> std::path::PathBuf {
 +    std::env::var_os("INTEROP_DOWNLOADS")
 +        .map_or_else(|| std::path::PathBuf::from("/downloads"), std::path::PathBuf::from)
@@ -43,30 +59,30 @@ index 41be89f..680fe57 100644
      let mut provider = rustls::crypto::ring::default_provider();
      if let CipherSuite::Chacha20 = suites {
 diff --git a/quinn-interop/src/bin/server.rs b/quinn-interop/src/bin/server.rs
-index 4c49dbe..342091b 100644
+index 4c49dbe..2061126 100644
 --- a/quinn-interop/src/bin/server.rs
 +++ b/quinn-interop/src/bin/server.rs
 @@ -17,7 +17,9 @@ use tracing::{debug, error, info, trace};
- 
+
  static ALPN: &[&[u8]] = &[b"hq-interop", b"h3"];
  static BUF_SIZE: usize = 4096 * 1000;
 -static WWW: &str = "/www";
 +fn www() -> PathBuf {
 +    std::env::var_os("INTEROP_WWW").map_or_else(|| PathBuf::from("/www"), PathBuf::from)
 +}
- 
+
  #[tokio::main(flavor = "multi_thread")]
  async fn main() -> anyhow::Result<()> {
 @@ -49,7 +51,9 @@ async fn main() -> anyhow::Result<()> {
      let mut server_config = h3_quinn::quinn::ServerConfig::with_crypto(Arc::new(crypto));
      server_config.transport_config(h3_quinn_interop::transport_config());
- 
+
 -    let addr = "[::]:443".parse()?;
 +    let addr = std::env::var("INTEROP_ADDR")
 +        .unwrap_or_else(|_| "[::]:443".into())
 +        .parse()?;
      let endpoint = quinn::Endpoint::server(server_config, addr)?;
- 
+
      info!(
 @@ -109,7 +113,7 @@ async fn serve_hq(conn: Connection) -> anyhow::Result<()> {
              let mut words = req.split(' ');
@@ -75,9 +91,19 @@ index 4c49dbe..342091b 100644
 -                    let path = PathBuf::from(WWW).join(path.trim_start_matches('/').trim_end());
 +                    let path = www().join(path.trim_start_matches('/').trim_end());
                      info!("serving {}", path.display());
- 
+
                      match File::open(&path).await {
-@@ -153,7 +157,7 @@ async fn handle_request<T>(
+@@ -124,6 +128,9 @@ async fn serve_hq(conn: Connection) -> anyhow::Result<()> {
+             debug!("connection requested: {:#?}", req);
+         });
+     }
++    if std::env::var_os("INTEROP_CHECK_CLOSE").is_some() {
++        h3_quinn_interop::check_clean_close(conn.closed().await)?;
++    }
+     Ok(())
+ }
+
+@@ -153,7 +160,7 @@ async fn handle_request<T>(
  where
      T: BidiStream<Bytes>,
  {
@@ -86,9 +112,9 @@ index 4c49dbe..342091b 100644
      info!("serving {}", path.display());
      let (status, to_serve) = match File::open(&path).await {
          Ok(file) => (StatusCode::OK, Some(file)),
-@@ -188,8 +192,9 @@ where
+@@ -188,8 +195,9 @@ where
  }
- 
+
  async fn load_crypto() -> anyhow::Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)> {
 -    let mut cert_file = File::open("/certs/cert.pem").await?;
 -    let mut key_file = File::open("/certs/priv.key").await?;
@@ -98,3 +124,21 @@ index 4c49dbe..342091b 100644
      let mut cert_buf = Vec::new();
      let mut key_buf = Vec::new();
      cert_file.read_to_end(&mut cert_buf).await?;
+diff --git a/quinn-interop/src/lib.rs b/quinn-interop/src/lib.rs
+index 7b60881..f07610b 100644
+--- a/quinn-interop/src/lib.rs
++++ b/quinn-interop/src/lib.rs
+@@ -39,3 +39,13 @@ pub const SUPPORTED_TESTS: &[&str] = &[
+     "keyupdate",
+     "crosstraffic",
+ ];
++
++pub fn check_clean_close(err: quinn::ConnectionError) -> anyhow::Result<()> {
++    match err {
++        quinn::ConnectionError::ApplicationClosed(close) if close.error_code.into_inner() == 0 => {
++            eprintln!("clean peer close");
++            Ok(())
++        }
++        other => Err(anyhow::anyhow!("expected a clean peer close: {other}")),
++    }
++}

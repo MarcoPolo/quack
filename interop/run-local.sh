@@ -3,10 +3,16 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/quic-interop.XXXXXXXX")
 echo "Logs and fixtures: $scratch"
+relay_pid=
 server_pid=
+server_signal=TERM
 cleanup() {
+    if [[ -n $relay_pid ]]; then
+        kill "$relay_pid" 2>/dev/null || true
+        wait "$relay_pid" 2>/dev/null || true
+    fi
     if [[ -n $server_pid ]]; then
-        kill -INT "$server_pid" 2>/dev/null || true
+        kill -KILL "$server_pid" 2>/dev/null || true
         wait "$server_pid" 2>/dev/null || true
     fi
 }
@@ -18,30 +24,48 @@ go build -o "$scratch/client" ./cmd/quicclient
 go build -o "$scratch/server" ./cmd/quicserver
 go build -o "$scratch/quic-go" ./interop/peer
 
-cases=(handshake transfer multiplexing chacha20 retry resumption zerortt keyupdate v2 http3)
+cases=(handshake transfer multiplexing chacha20 retry resumption zerortt keyupdate v2 http3 close transfer-lossy)
 pairs=(ours:ours ours:quicly quicly:ours ours:quinn quinn:ours ours:quic-go quic-go:ours)
 failed=0
 printf 'date=%s commit=%s\n' "$(date -u +%FT%TZ)" "$(git rev-parse HEAD)"
 printf 'quicly=%s quinn-interop=%s quinn=%s quic-go=%s\n' \
     "$(git -C "$peers/quicly" rev-parse HEAD)" \
     "$(git -C "$peers/quinn-interop" rev-parse HEAD)" \
-    "$(git -C "$peers/quinn" rev-parse HEAD)" \
-    "$(go list -m -f '{{.Version}}' github.com/quic-go/quic-go)"
+    "0.11.4@c26e8cd2f781e2cf83aa6cac09fd051ddc25a4e8" \
+    "$(go list -m -f '{{.Version}}' github.com/quic-go/quic-go)@aa265c3fc6489e3bfa8071b333be95e0e887a51d"
 printf 'client -> server'; printf '\t%s' "${cases[@]}"; printf '\n'
+
+udp_port() {
+    python3 -c 'import socket; s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])'
+}
+
+wait_for_bind() {
+    local pid=$1 port=$2
+    for ((attempt=0;attempt<100;attempt++)); do
+        kill -0 "$pid" 2>/dev/null || return 1
+        if [[ -n $(ss -Hlun "sport = :$port") ]]; then return 0; fi
+        sleep .02
+    done
+    return 1
+}
 
 run_case() {
     local client=$1 server=$2 test=$3 dir=$scratch/$1-$2-$3
-    local addr port file url rc server_rc=0 count=1 length=12
-    local -a sizes paths urls client_cmd server_cmd
+    local addr port client_port file role rc server_rc=0 count=1 length=12 size i
+    local -a sizes paths urls client_cmd server_cmd priming_cmd
+    priming_cmd=()
     paths=() urls=()
     case $test in
-        handshake|v2) sizes=(1024);;
+        handshake|v2|close) sizes=(1024);;
+        transfer-lossy) sizes=(2097152);;
         transfer) sizes=(2097152 3145728 5242880);;
         multiplexing) sizes=(32); count=1999;;
         chacha20|keyupdate) sizes=(3145728);;
         retry) sizes=(10240);;
         resumption) sizes=(5120 10240);;
-        zerortt) sizes=(32); count=40; length=250;;
+        zerortt)
+            sizes=(32); count=40; length=250
+            [[ $client != quicly ]] || length=244;;
         http3) sizes=(5120 10240 512000);;
     esac
     mkdir -p "$dir"/{www,downloads,certs}
@@ -49,68 +73,128 @@ run_case() {
         -keyout "$dir/certs/priv.key" -out "$dir/certs/cert.pem" -subj /CN=localhost \
         -addext subjectAltName=IP:127.0.0.1 >"$dir/cert.log" 2>&1 || return 1
 
-    if [[ $test == http3 || $test == v2 || $test == zerortt || $test == resumption ||
-          ( $test == chacha20 && $client == ours ) ||
-          ( $test == keyupdate && $client != quinn && $client != quicly ) ]]; then
-        if TESTCASE=$test ROLE=client ./run_endpoint.sh >"$dir/client.log" 2>&1; then
-            return 1
-        else
-            return "$?"
-        fi
+    if [[ $test == http3 || $test == v2 ]]; then
+        for role in client server; do
+            rc=0
+            TESTCASE=$test ROLE=$role ./run_endpoint.sh >"$dir/$role.log" 2>&1 || rc=$?
+            [[ $rc == 127 ]] || return 1
+        done
+        return 127
     fi
 
-    port=$(python3 -c 'import socket; s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')
+    port=$(udp_port)
+    client_port=$port
+    if [[ $test == retry || $test == zerortt || $test == transfer-lossy ]]; then
+        while [[ $client_port == "$port" ]]; do client_port=$(udp_port); done
+    fi
     addr=127.0.0.1:$port
     for size in "${sizes[@]}"; do
         for ((i=0;i<count;i++)); do
             printf -v file "f%0$((length-1))d" "${#paths[@]}"
             head -c "$size" /dev/urandom >"$dir/www/$file" || return 1
             paths+=("/$file")
-            urls+=("https://$addr/$file")
+            urls+=("https://127.0.0.1:$client_port/$file")
         done
     done
+    unset INTEROP_WAIT_CLOSE INTEROP_CHECK_CLOSE
     export TESTCASE=$test REQUESTS="${urls[*]}" INTEROP_ADDR=$addr
     export INTEROP_WWW=$dir/www INTEROP_DOWNLOADS=$dir/downloads INTEROP_CERTS=$dir/certs
+    if [[ $test == close ]]; then
+        if [[ $server == ours ]]; then
+            export INTEROP_WAIT_CLOSE=1
+        else
+            export INTEROP_CHECK_CLOSE=1
+        fi
+        # Close is a local verification workload using one hq request.
+        if [[ $server == quinn || $client == quinn ]]; then export TESTCASE=handshake; fi
+    elif [[ $test == transfer-lossy && ( $client == quinn || $server == quinn ) ]]; then
+        export TESTCASE=transfer
+    fi
     local cert=$dir/certs/cert.pem key=$dir/certs/priv.key
     case $server in
         ours)
             server_cmd=("$scratch/server" -addr "$addr" -root "$INTEROP_WWW" -cert "$cert" -key "$key")
-            [[ $test != retry ]] || server_cmd+=(-retry);;
+            [[ $test != retry ]] || server_cmd+=(-retry)
+            [[ $test != chacha20 ]] || server_cmd+=(-chacha20)
+            [[ $test != resumption ]] || server_cmd+=(-sessions)
+            [[ $test != zerortt ]] || server_cmd+=(-early-data)
+            [[ $test != close ]] || server_cmd+=(-once)
+            server_cmd+=(-trace);;
         quinn) server_cmd=("$quinn/server");;
         quic-go) server_cmd=("$scratch/quic-go" server);;
         quicly)
-            server_cmd=("$quicly" -a hq-interop -c "$cert" -k "$key")
+            server_cmd=("$quicly" -a hq-interop -x x25519 -x secp256r1 -c "$cert" -k "$key" -e "$dir/server.events")
             [[ $test != retry ]] || server_cmd+=(-R)
+            [[ $test != chacha20 ]] || server_cmd+=(-y chacha20poly1305sha256)
             server_cmd+=(127.0.0.1 "$port");;
     esac
     case $client in
-        ours) client_cmd=("$scratch/client" -timeout 20s -ca "$cert" -out-dir "$INTEROP_DOWNLOADS" "${urls[@]}");;
+        ours)
+            client_cmd=("$scratch/client" -timeout 20s -ca "$cert" -out-dir "$INTEROP_DOWNLOADS")
+            [[ $test != keyupdate ]] || client_cmd+=(-key-update)
+            [[ $test != chacha20 ]] || client_cmd+=(-chacha20)
+            [[ $test != transfer && $test != transfer-lossy ]] || client_cmd+=(-small-window)
+            [[ $test != close || $server != ours ]] || client_cmd+=(-wait-close)
+            if [[ $test == resumption || $test == zerortt ]]; then client_cmd+=(-session "$test"); fi
+            client_cmd+=("${urls[@]}");;
         quinn) client_cmd=("$quinn/client");;
         quic-go) client_cmd=("$scratch/quic-go" client);;
         quicly)
-            client_cmd=("$quicly" -a hq-interop -I 12000)
+            client_cmd=("$quicly" -a hq-interop -x x25519 -x secp256r1 -I 12000 -e "$dir/client.events")
             [[ $test != chacha20 ]] || client_cmd+=(-y chacha20poly1305sha256)
-            [[ $test != keyupdate ]] || client_cmd+=(-K 32)
-            for file in "${paths[@]}"; do client_cmd+=(-P "$file"); done
-            client_cmd+=(127.0.0.1 "$port");;
+            [[ $test != keyupdate ]] || client_cmd+=(-K 4)
+            [[ $test != close ]] || client_cmd+=(-i 60000)
+            if [[ $test == transfer ]]; then client_cmd+=(-M 32768 -m 65536); fi
+            if [[ $test == resumption || $test == zerortt ]]; then
+                client_cmd+=(-s "$dir/session.bin")
+                priming_cmd=("${client_cmd[@]}" -P "${paths[0]}" 127.0.0.1 "$client_port")
+                for file in "${paths[@]:1}"; do client_cmd+=(-P "$file"); done
+            else
+                for file in "${paths[@]}"; do client_cmd+=(-P "$file"); done
+            fi
+            client_cmd+=(127.0.0.1 "$client_port");;
     esac
+    server_signal=TERM
+    [[ $server != quicly && $server != quic-go ]] || server_signal=INT
     (cd "$INTEROP_WWW" && exec "${server_cmd[@]}") >"$dir/server.log" 2>&1 &
     server_pid=$!
-    # Wait for the UDP bind without sending a datagram to the endpoint.
+    rc=0
+    if ! wait_for_bind "$server_pid" "$port"; then
+        rc=1
+    elif [[ $client_port != "$port" ]]; then
+        local delay=0 loss=0
+        [[ $test != zerortt ]] || delay=5
+        [[ $test != transfer-lossy ]] || loss=2
+        python3 interop/relay.py "$client_port" "$port" "$delay" "$loss" >"$dir/relay.log" 2>&1 &
+        relay_pid=$!
+        wait_for_bind "$relay_pid" "$client_port" || rc=1
+    fi
+    if ((rc == 0)); then
+        (
+            cd "$INTEROP_DOWNLOADS"
+            if ((${#priming_cmd[@]})); then
+                timeout -k 2s 25s "${priming_cmd[@]}" || exit "$?"
+            fi
+            exec timeout -k 2s 25s "${client_cmd[@]}"
+        ) >"$dir/client.log" 2>&1 || rc=$?
+    fi
+    if [[ -n $relay_pid ]]; then
+        kill "$relay_pid" 2>/dev/null || true
+        wait "$relay_pid" 2>/dev/null || true
+        relay_pid=
+    fi
+    local stopped=0
+    if kill -"$server_signal" "$server_pid" 2>/dev/null; then stopped=1; fi
+    # Put a bound on shutdown even for a stalled or incompatible peer.
     for ((i=0;i<100;i++)); do
         kill -0 "$server_pid" 2>/dev/null || break
-        if [[ -n $(ss -Hlun "sport = :$port") ]]; then break; fi
         sleep .02
     done
-    rc=0
-    if kill -0 "$server_pid" 2>/dev/null; then
-        (cd "$INTEROP_DOWNLOADS" && exec timeout -k 2s 25s "${client_cmd[@]}") >"$dir/client.log" 2>&1 || rc=$?
-        kill -INT "$server_pid" 2>/dev/null || true
-    fi
-    wait "$server_pid" || server_rc=$?
+    kill -KILL "$server_pid" 2>/dev/null || true
+    wait "$server_pid" 2>/dev/null || server_rc=$?
     server_pid=
     if ((rc == 127 || server_rc == 127)); then return 127; fi
-    if ((rc != 0 || (server_rc != 0 && server_rc != 130))); then
+    if ((rc != 0)) || { ((server_rc != 0)) && ! [[ $server_rc == 143 && $stopped == 1 && $server_signal == TERM ]]; }; then
         echo "$client -> $server $test: client exit $rc, server exit $server_rc" >&2
         return 1
     fi
@@ -122,6 +206,50 @@ run_case() {
             return 1
         fi
     done
+    if [[ $test == retry ]] && ! rg -q '^server Retry$' "$dir/relay.log"; then
+        echo "$client -> $server $test: missing Retry packet" >&2
+        return 1
+    fi
+    if [[ $test == zerortt ]] && ! rg -q '^client 0-RTT$' "$dir/relay.log"; then
+        echo "$client -> $server $test: missing 0-RTT packets" >&2
+        return 1
+    fi
+    if [[ $test == transfer-lossy ]] && ! rg -q '^dropped short-header' "$dir/relay.log"; then
+        echo "$client -> $server $test: relay did not drop a packet" >&2
+        return 1
+    fi
+    if [[ $test == close ]]; then
+        local evidence log_file
+        log_file=$dir/server.log
+        local receiver=$server
+        if [[ $server == ours ]]; then
+            log_file=$dir/client.log
+            receiver=$client
+            # A successful -wait-close invocation validates the condition itself.
+            [[ $receiver != ours ]] || return 0
+        fi
+        case $receiver in
+            quicly) evidence='application close:code=0x0;reason=$';;
+            quinn|quic-go) evidence='clean peer close|Application error 0x0 \(remote\)';;
+        esac
+        if ! rg -q "$evidence" "$log_file"; then
+            echo "$client -> $server $test: peer did not report a clean close" >&2
+            return 1
+        fi
+    fi
+    if [[ $server == ours ]]; then
+        local expected=
+        case $test in
+            chacha20) expected='cipher=0x1303';;
+            resumption) expected='confirmed=true resumed=true early=false';;
+            zerortt) expected='confirmed=true resumed=true early=true';;
+            keyupdate) expected='key-update=true';;
+        esac
+        if [[ -n $expected ]] && ! rg -q "$expected" "$dir/server.log"; then
+            echo "$client -> $server $test: missing protocol evidence ($expected)" >&2
+            return 1
+        fi
+    fi
 }
 
 for pair in "${pairs[@]}"; do
