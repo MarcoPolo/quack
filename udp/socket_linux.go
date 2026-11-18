@@ -39,7 +39,7 @@ type linuxSocket struct {
 	vec                            [batchSize]unix.Iovec
 	messages                       [batchSize]multiHeader
 	from                           [batchSize]unix.RawSockaddrAny
-	oob                            [batchSize][32]byte
+	oob                            [batchSize][96]byte
 	groData                        [batchSize][]byte
 	gsoData                        [65507]byte
 	cursor, queued, offset         int
@@ -59,10 +59,13 @@ func newSocket(conn *net.UDPConn, peer netip.AddrPort) (*linuxSocket, error) {
 		switch addr.(type) {
 		case *unix.SockaddrInet4:
 			familyKnown = true
+			_ = unix.SetsockoptInt(int(fd), unix.IPPROTO_IP, unix.IP_RECVTOS, 1)
 			dfErr = unix.SetsockoptInt(int(fd), unix.IPPROTO_IP, unix.IP_MTU_DISCOVER, unix.IP_PMTUDISC_PROBE)
 		case *unix.SockaddrInet6:
 			familyKnown = true
 			ipv6 = true
+			_ = unix.SetsockoptInt(int(fd), unix.IPPROTO_IPV6, unix.IPV6_RECVTCLASS, 1)
+			_ = unix.SetsockoptInt(int(fd), unix.IPPROTO_IP, unix.IP_RECVTOS, 1)
 			dfErr = unix.SetsockoptInt(int(fd), unix.IPPROTO_IPV6, unix.IPV6_MTU_DISCOVER, unix.IPV6_PMTUDISC_PROBE)
 			if only, err := unix.GetsockoptInt(int(fd), unix.IPPROTO_IPV6, unix.IPV6_V6ONLY); dfErr == nil && err == nil && only == 0 {
 				dfErr = unix.SetsockoptInt(int(fd), unix.IPPROTO_IP, unix.IP_MTU_DISCOVER, unix.IP_PMTUDISC_PROBE)
@@ -235,7 +238,17 @@ func (s *linuxSocket) receive(in *batch) (int, error) {
 				}
 				s.gro = false
 			}
-			return s.plainSocket.receive(in)
+			if s.raw == nil {
+				return s.plainSocket.receive(in)
+			}
+			n, oobn, _, peer, err := s.conn.ReadMsgUDPAddrPort(in.storage[0][:], s.oob[0][:])
+			if err != nil {
+				return 0, err
+			}
+			ecn, _ := receiveControl(s.oob[0][:oobn])
+			in.addresses[0] = unmap(peer)
+			in.packets[0] = quic.Datagram{Data: in.storage[0][:n], ECN: ecn}
+			return 1, nil
 		}
 		for i := range s.vec {
 			p := in.storage[i][:]
@@ -246,10 +259,8 @@ func (s *linuxSocket) receive(in *batch) (int, error) {
 			s.vec[i].SetLen(len(p))
 			h := unix.Msghdr{Name: (*byte)(unsafe.Pointer(&s.from[i])), Namelen: unix.SizeofSockaddrAny, Iov: &s.vec[i]}
 			h.SetIovlen(1)
-			if s.gro {
-				h.Control = &s.oob[i][0]
-				h.SetControllen(len(s.oob[i]))
-			}
+			h.Control = &s.oob[i][0]
+			h.SetControllen(len(s.oob[i]))
 			s.messages[i] = multiHeader{header: h}
 		}
 		n, err := s.mmsg(true, batchSize)
@@ -263,6 +274,25 @@ func (s *linuxSocket) receive(in *batch) (int, error) {
 		s.cursor, s.queued, s.offset = 0, n, 0
 	}
 }
+func receiveControl(oob []byte) (ecn quic.ECN, stride int) {
+	for len(oob) >= unix.CmsgLen(0) {
+		h, data, rest, err := unix.ParseOneSocketControlMessage(oob)
+		if err != nil {
+			break
+		}
+		switch {
+		case h.Level == unix.IPPROTO_IP && h.Type == unix.IP_TOS && len(data) >= 1:
+			ecn = quic.ECN(data[0] & 3)
+		case h.Level == unix.IPPROTO_IPV6 && h.Type == unix.IPV6_TCLASS && len(data) >= 4:
+			ecn = quic.ECN(binary.NativeEndian.Uint32(data) & 3)
+		case h.Level == unix.IPPROTO_UDP && h.Type == unix.UDP_GRO && len(data) >= 2:
+			stride = int(binary.NativeEndian.Uint16(data))
+		}
+		oob = rest
+	}
+	return
+}
+
 func (s *linuxSocket) unpack(in *batch) int {
 	n := 0
 	for n < batchSize && s.cursor < s.queued {
@@ -274,17 +304,13 @@ func (s *linuxSocket) unpack(in *batch) int {
 			s.offset = 0
 			continue
 		}
+		ecn, groStride := receiveControl(s.oob[i][:m.header.Controllen])
 		var p []byte
 		stride := size
 		if s.gro {
 			p = s.groData[i][:size]
-			if int(m.header.Controllen) >= unix.CmsgLen(2) {
-				h := (*unix.Cmsghdr)(unsafe.Pointer(&s.oob[i][0]))
-				if h.Level == unix.IPPROTO_UDP && h.Type == unix.UDP_GRO {
-					if v := int(binary.NativeEndian.Uint16(s.oob[i][unix.CmsgLen(0):])); v > 0 {
-						stride = v
-					}
-				}
+			if groStride > 0 {
+				stride = groStride
 			}
 		}
 		if !s.gro {
@@ -294,7 +320,7 @@ func (s *linuxSocket) unpack(in *batch) int {
 		for n < batchSize && s.offset < size {
 			end := min(size, s.offset+stride)
 			in.addresses[n] = peer
-			in.packets[n].Data = p[s.offset:end]
+			in.packets[n] = quic.Datagram{Data: p[s.offset:end], ECN: ecn}
 			n++
 			s.offset = end
 		}

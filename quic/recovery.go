@@ -27,7 +27,7 @@ func (c *Conn) acknowledge(i int, r *reader, ecn bool) error {
 	}
 	end, start := largest+1, largest-span
 	var sample Time
-	var haveSample, acked bool
+	var haveSample, acked, newlyAckedEliciting bool
 	var ackThrough uint64
 	if largest+1 > s.largestAck && largest >= s.historyFloor && (i != 2 || largest >= c.path.recoveryPN) {
 		sample = max(1, c.now-s.previous(largest).time)
@@ -35,7 +35,9 @@ func (c *Conn) acknowledge(i int, r *reader, ecn bool) error {
 	}
 	for {
 		for pn := max(start, s.historyFloor, s.ackedThrough); pn < end; pn++ {
-			s.previous(pn).status = packetAcked
+			p := s.previous(pn)
+			newlyAckedEliciting = newlyAckedEliciting || p.eliciting && p.status != packetAcked
+			p.status = packetAcked
 		}
 		if start <= s.ackedThrough {
 			s.ackedThrough = max(s.ackedThrough, end)
@@ -89,14 +91,14 @@ func (c *Conn) acknowledge(i int, r *reader, ecn bool) error {
 		s.oldestPN = ackThrough
 		s.recv.discardBefore(ackThrough)
 		if s.recv.n == 0 {
-			s.ack, s.ackDeferred = false, false
+			s.ack, s.ackDeferred, s.ackCount = false, false, 0
 		}
 	}
 	s.largestAck = max(s.largestAck, largest+1)
 	if !c.server && i == 1 {
 		c.peerValidated = true
 	}
-	if haveSample && acked {
+	if haveSample && (acked || newlyAckedEliciting) {
 		c.updateRTT(i, sample, delay)
 	}
 	if acked && c.peerValidated {
@@ -338,6 +340,14 @@ func (c *Conn) deadline() (Time, int, bool) {
 }
 func (c *Conn) NextTimeout() Time {
 	deadline, _, _ := c.deadline()
+	if c.close.state == Active {
+		for i := range c.spaces {
+			s := &c.spaces[i]
+			if !s.discarded && s.tx.aead != nil && s.ackCount != 0 && !s.ack {
+				deadline = min(deadline, s.ackAt)
+			}
+		}
+	}
 	return min(deadline, c.pmtuTimeout(), c.pathTimeout())
 }
 func (c *Conn) HandleTimeout(now Time) {

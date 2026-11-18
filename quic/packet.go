@@ -24,7 +24,7 @@ func (c *Conn) receiveFrom(now Time, batch []Datagram, source netip.AddrPort) er
 			c.receivedBytes += len(d.Data)
 		}
 		for b := d.Data; len(b) > 0; {
-			n, err := c.receivePacket(b)
+			n, err := c.receivePacket(b, d.ECN)
 			if err != nil {
 				c.err = err
 				code := uint64(0xa)
@@ -45,7 +45,7 @@ func (c *Conn) receiveFrom(now Time, batch []Datagram, source netip.AddrPort) er
 	}
 	return nil
 }
-func (c *Conn) receivePacket(b []byte) (int, error) {
+func (c *Conn) receivePacket(b []byte, ecn ECN) (int, error) {
 	i, off, end := 2, 1+c.localLen, len(b)
 	var src []byte
 	early := false
@@ -206,6 +206,9 @@ func (c *Conn) receivePacket(b []byte) (int, error) {
 	}
 	c.resetIdle()
 	c.sentSinceReceive = false
+	if pn >= expected {
+		s.largestReceivedAt = c.now
+	}
 	if !s.recv.add(pn, pn+1) {
 		old := s.recv.a[0]
 		if pn < old.start {
@@ -220,13 +223,19 @@ func (c *Conn) receivePacket(b []byte) (int, error) {
 		c.session.EarlyData = true
 	}
 	c.path.nonProbing = false
+	confirmed := c.confirmed
 	eliciting, err := c.framesAt(i, data, early)
 	if err == nil && c.close.state == Active && c.path.source != c.path.peer &&
 		c.path.nonProbing && pn >= expected {
 		c.changePeer()
 	}
 	if !s.discarded && s.recv.n > 0 {
-		s.ack = s.ack || eliciting
+		if ecn >= ECT1 && ecn <= CE {
+			s.receivedECN[ecn]++
+		}
+		if eliciting {
+			s.scheduleACK(c.now, i != 2 || !confirmed || pn != expected || ecn == CE)
+		}
 	}
 	return end, err
 }
@@ -252,6 +261,7 @@ func (c *Conn) Send(now Time, out []Datagram) int {
 	c.handlePMTUTimeout()
 	limit := c.MaxUDPPayloadSize()
 	for j := range out {
+		out[j].ECN = NotECT
 		out[j].probeOwner = nil
 		out[j].pathAddr = netip.AddrPort{}
 		if c.sendPath(&out[j]) {
@@ -340,7 +350,8 @@ func (c *Conn) sendPacket(i int, b []byte, mtuProbe bool, pathKind byte, pathTok
 	} else if !closing && !s.ackDeferred && (probing && s.active < len(s.sent) || c.inFlight+cap(b) <= c.cwnd && s.active < len(s.sent)-2) {
 		body = c.nextSegment(i, probing, uint64(cap(b)-off-4-16))
 	}
-	if !closing && !s.ack && body.kind == 0 {
+	ackDue := !early && (s.ack || s.ackCount != 0 && (c.now >= s.ackAt || body.kind != 0))
+	if !closing && !ackDue && body.kind == 0 {
 		return 0
 	}
 	pn := s.next
@@ -348,7 +359,7 @@ func (c *Conn) sendPacket(i int, b []byte, mtuProbe bool, pathKind byte, pathTok
 	if s.next > uint64(len(s.history)) {
 		s.historyFloor = s.next - uint64(len(s.history))
 	}
-	*s.previous(pn) = packetHistory{time: c.now, rttKnown: c.srtt != 0}
+	*s.previous(pn) = packetHistory{time: c.now, rttKnown: c.srtt != 0, eliciting: body.kind != 0}
 	b = binary.BigEndian.AppendUint32(b, uint32(pn))
 	if closing {
 		b = c.appendClose(i, b)
@@ -368,13 +379,17 @@ func (c *Conn) sendPacket(i int, b []byte, mtuProbe bool, pathKind byte, pathTok
 		b = c.appendSegment(i, b, body)
 	}
 	var ackThrough uint64
-	if !closing && !mtuProbe && pathKind == 0 && s.ack {
-		var scratch [136]byte
-		ack := appendAck(scratch[:0], &s.recv)
+	if !closing && !mtuProbe && pathKind == 0 && ackDue {
+		var scratch [160]byte
+		var delay uint64
+		if i == 2 {
+			delay = uint64(max(0, c.now-s.largestReceivedAt)) / 8000
+		}
+		ack := appendAck(scratch[:0], &s.recv, delay, s.receivedECN)
 		if len(b)+len(ack)+16 <= cap(b) {
 			b = append(b, ack...)
 			ackThrough = s.recv.a[s.recv.n-1].end
-			s.ack, s.ackDeferred = false, false
+			s.ack, s.ackDeferred, s.ackCount = false, false, 0
 		} else {
 			s.ackDeferred = true
 		}
@@ -432,19 +447,29 @@ func (c *Conn) sendPacket(i int, b []byte, mtuProbe bool, pathKind byte, pathTok
 	}
 	return len(b)
 }
-func appendAck(b []byte, s *ranges) []byte {
+func appendAck(b []byte, s *ranges, delay uint64, ecn [4]uint64) []byte {
 	last := s.a[s.n-1]
 	// Keep the ACK frame bounded so there is always room for a segment.
 	n := min(s.n, 8)
-	b = append(b, 2)
+	typ := byte(2)
+	if ecn[ECT0]|ecn[ECT1]|ecn[CE] != 0 {
+		typ = 3
+	}
+	b = append(b, typ)
 	b = varint(b, last.end-1)
-	b = append(b, 0, byte(n-1))
+	b = varint(b, delay)
+	b = append(b, byte(n-1))
 	b = varint(b, last.end-last.start-1)
 	for i := s.n - 2; i >= s.n-n; i-- {
 		p := s.a[i]
 		b = varint(b, last.start-p.end-1)
 		b = varint(b, p.end-p.start-1)
 		last = p
+	}
+	if typ == 3 {
+		b = varint(b, ecn[ECT0])
+		b = varint(b, ecn[ECT1])
+		b = varint(b, ecn[CE])
 	}
 	return b
 }

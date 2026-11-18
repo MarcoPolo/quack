@@ -59,14 +59,22 @@ func TestSteadyStateAllocs(t *testing.T) {
 				if err := rx.Receive(now+10000, batch[start:n]); err != nil {
 					t.Fatal(err)
 				}
-				n = rx.Send(now+10000, ack[:])
+				ackTime := now + 10000
+				n = rx.Send(ackTime, ack[:])
+				if n == 0 {
+					ackTime += localMaxAckDelay
+					if rx.NextTimeout() != ackTime {
+						t.Fatal("missing delayed ACK deadline")
+					}
+					n = rx.Send(ackTime, ack[:])
+				}
 				if n != 1 {
 					t.Fatal("missing ACK")
 				}
-				if err := tx.Receive(now+20000, ack[:n]); err != nil {
+				if err := tx.Receive(ackTime+10000, ack[:n]); err != nil {
 					t.Fatal(err)
 				}
-				now += 30000
+				now = ackTime + 20000
 			}
 			allocs := testing.AllocsPerRun(100, func() {
 				// Reset only the fixture's congestion window so each iteration sends five

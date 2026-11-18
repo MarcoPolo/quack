@@ -145,6 +145,15 @@ func (p *corePair) exchange() {
 	p.sendClient()
 	p.now += 100000
 	p.sendServer()
+	// Deliver timer-driven ACKs before the next scripted exchange.
+	if s := &p.client.spaces[2]; s.ackCount != 0 {
+		p.now = max(p.now, s.ackAt)
+		p.sendClient()
+	}
+	if p.server != nil && p.server.spaces[2].ackCount != 0 {
+		p.now = max(p.now, p.server.spaces[2].ackAt)
+		p.sendServer()
+	}
 }
 
 func TestEstablishedAllocs(t *testing.T) {

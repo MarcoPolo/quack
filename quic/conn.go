@@ -36,7 +36,20 @@ var ErrProtocol = errors.New("quic: protocol or capacity error")
 var ErrIdle = errors.New("quic: idle timeout")
 var ErrStream = errors.New("quic: unavailable stream")
 
+// ECN is the IP Explicit Congestion Notification codepoint on receive.
+type ECN uint8
+
+const (
+	NotECT ECN = iota
+	ECT1
+	ECT0
+	CE
+)
+
+const localMaxAckDelay Time = 25e6
+
 type Datagram struct {
+	ECN         ECN
 	Data        []byte
 	probeOwner  *Conn
 	probeNumber uint64
@@ -128,9 +141,10 @@ const (
 )
 
 type packetHistory struct {
-	time     Time
-	status   lossStatus
-	rttKnown bool
+	time      Time
+	status    lossStatus
+	rttKnown  bool
+	eliciting bool
 }
 type space struct {
 	history                                             [1024]packetHistory
@@ -143,6 +157,9 @@ type space struct {
 	rx, tx                                              packetKey
 	recv                                                ranges
 	ack, ackDeferred                                    bool
+	ackCount                                            uint8
+	ackAt, largestReceivedAt                            Time
+	receivedECN                                         [4]uint64
 	next, largestAck                                    uint64 // largest acknowledged plus one
 	sent                                                [512]sentPacket
 	retry                                               [512]segment
@@ -799,7 +816,7 @@ func (c *Conn) Pending() bool {
 	}
 	for i := range c.spaces {
 		s := &c.spaces[i]
-		if !s.discarded && (s.ack || s.retries != 0 || s.cryptoSent < s.cryptoWrite) {
+		if !s.discarded && (s.ack || s.ackCount != 0 || s.retries != 0 || s.cryptoSent < s.cryptoWrite) {
 			return true
 		}
 	}
