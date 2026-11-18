@@ -4,7 +4,7 @@ The harness reports the median and minimum for each role and phase. Download tot
 
 ## Measurement boundaries
 
-- **Memory** records a complete two-sided handshake and hq-format 1 MiB transfer using simulated time. Each measured worker replays only one side from that transcript, using the original timestamps and batches. Both role replays check every outbound datagram for byte equality, including handshake ciphertext, and the client checks all 1 MiB of plaintext. The timer, receive, send, and stream calls run inside the window along with the small replay driver. The fixture, transcript decoding, per-phase output buffers, and replay comparisons sit outside the window. The download opens a fresh stream on the established connection and includes first-use stream buffer allocation.
+- **Memory** records a complete two-sided handshake and hq-format 1 MiB transfer using simulated time. Each measured worker replays only one side from that transcript, using the original timestamps and batches. The handshake phase ends after the round in which both endpoints confirm. A confirmation batch can already carry a probe, and the download phase includes any remaining discovery. Both role replays check every outbound datagram for byte equality, including handshake ciphertext, and the client checks all 1 MiB of plaintext. The timer, receive, send, and stream calls run inside the window along with the small replay driver. The fixture, transcript decoding, per-phase output buffers, and replay comparisons sit outside the window. The download opens a fresh stream on the established connection and includes first-use stream buffer allocation.
 - **Loopback** runs isolated client and server workers on real IPv4 loopback UDP sockets. Socket creation and fixture generation precede measurement. The server uses the production endpoint loop in one-connection mode. The handshake window includes connection construction, endpoint and adapter setup, and all TLS operations. The client switches phases at HANDSHAKE_DONE and the server switches after sending confirmation. The windows include userspace UDP batching, deadline handling and hq work. The client flushes its final ACK and drives the closing period. The single-transfer server drives closing or draining after the final response is acknowledged. Kernel-side syscall and network processing execute outside the counted guest userspace.
 - Both paths use TLS 1.3 with X25519, an Ed25519 certificate, and a fixed certificate verification time. The memory fixture supplies seeded randomness with a separate response to Go's optional one-byte RNG probe. Go 1.27 requires `GODEBUG=cryptocustomrand=1` to use that reader for X25519. The default hybrid exchange uses process-global randomness, so the harness explicitly selects X25519. Workers use one Go scheduler processor with automatic GC and asynchronous preemption disabled to reduce runtime variation and avoid Callgrind's signal handling failure. The fixture is for measurement only.
 
@@ -18,7 +18,7 @@ Valgrind Callgrind Ir (executed user-space instructions) is the official instruc
 
 ## DPLPMTUD benchmark comparison
 
-Both runs used `quicbench -counter=auto -n 15` on 2026-11-18 UTC with Go 1.27.3 linux/amd64, Valgrind 3.24.0 and Linux 6.12.113+. The loopback interface MTU was 65,536 bytes. The after harness models a 1,500-byte IPv6 path in memory, corresponding to a 1,452-byte UDP payload ceiling. Loopback uses the discovered payload size with local caps of 1,452 and 9,000 bytes. The packet-size columns report the largest outgoing UDP datagram per role and phase, and the final PLPMTU. A range spans the observed per-run maxima. Loopback packet-size observation runs inside the counted windows. Memory settles discovery before switching to the download phase. The loopback phase boundary remains handshake confirmation, so discovery can continue during the download.
+The original before and after runs used `quicbench -counter=auto -n 15` on 2026-11-18 UTC with Go 1.27.3 linux/amd64, Valgrind 3.24.0 and Linux 6.12.113+. The loopback interface MTU was 65,536 bytes. The after harness models a 1,500-byte IPv6 path in memory, corresponding to a 1,452-byte UDP payload ceiling. Loopback uses the discovered payload size with local caps of 1,452 and 9,000 bytes. The packet-size columns report the largest outgoing UDP datagram per role and phase, and the final PLPMTU. A range spans the observed per-run maxima. Loopback packet-size observation runs inside the counted windows. In the original DPLPMTUD run below, memory settled discovery before switching to the download phase. The loopback phase boundary remains handshake confirmation, so discovery can continue during the download.
 
 ### Before DPLPMTUD
 
@@ -65,6 +65,67 @@ loopback-jumbo	download	total	9210030	8945253	8.783
 memory_ip_mtu=1500 memory_udp_ceiling=1452
 path	side	max_handshake_datagram	max_download_datagram	final_plpmtu
 memory	client	1452	44	1452
+memory	server	1452	1443	1452
+loopback	client	1200	1452	1452
+loopback	server	1200	1452	1452
+loopback-jumbo	client	1200	9000	9000
+loopback-jumbo	server	1200	9000	9000
+```
+
+### Handshake regression analysis
+
+A fresh single-iteration Callgrind run with profiles at `ddf3e71` and `06bda3a` reproduced the increase. Sample 1 grew from 3,255,226 to 3,457,426 Ir on the client and from 2,801,105 to 3,012,397 Ir on the server. The table uses `callgrind_annotate --inclusive=no --show-percs=no --threshold=100 --auto=no` on `memory-1-{client,server}.1` from each revision, summing symbol rows across source files and duplicate symbol suffixes.
+
+| Function | Client before | Client after | Client delta | Server before | Server after | Server delta |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `(*reader).v` | 51,990 | 174,378 | +122,388 | 97,157 | 219,310 | +122,153 |
+| `(*Conn).framesAt` | 21,632 | 73,708 | +52,076 | 40,666 | 92,681 | +52,015 |
+| `gcm.gcmAesEnc.abi0` | 6,162 | 12,774 | +6,612 | 4,352 | 11,120 | +6,768 |
+| `gcm.gcmAesDec.abi0` | 4,259 | 10,866 | +6,607 | 6,018 | 12,470 | +6,452 |
+| `(*Conn).sendPacket` | 16,996 | 20,776 | +3,780 | 9,890 | 13,151 | +3,261 |
+| `(*Conn).receivePacket` | 1,636 | 3,672 | +2,036 | 2,384 | 3,911 | +1,527 |
+
+The parser accounts for +174,464 client Ir and +174,168 server Ir. Each side received a 1,200-byte base probe and a 1,452-byte ceiling probe after confirmation. Each probe encodes one PING followed by a long run of PADDING. The old parser decoded each zero as a separate frame type. The AES-GCM and packet-processing increases reflect the additional protected probes and ACKs. The old memory phase's `Pending()` check waited for discovery to settle.
+
+Running the same annotation with `--inclusive=yes` puts the growth on the receive path. Inclusive `Receive` grew by 388,936 Ir on the client and 386,419 on the server. Inclusive `framesAt` grew by 376,588 and 375,542 Ir. These overlapping call trees include work on other goroutines when TLS yields, so the exclusive figures quantify the individual function costs.
+
+The fix skips ordinary zero PADDING in eight-byte chunks and retains variable-length decoding for other encodings. A control build of the fix with the original memory boundary still counted discovery and measured 3,225,264 client Ir and 2,705,611 server Ir in sample 1. The combined exclusive parser costs fell by 236,266 and 298,001 Ir in that control, including savings on Initial PADDING. Probe encryption, authentication, and acknowledgment still cost instructions. The new boundary counts confirmation and any probes sent in the same round, and the download phase counts subsequent discovery.
+
+### Probe convergence
+
+The search already bisected at byte precision and retried a failed candidate up to three times. The exact ceiling is still tried first. After a failed ceiling, the search bisects over eight-byte candidates. This leaves at most seven bytes below the largest usable payload on a stable path without incidental probe loss. Successful sizes need one probe. A nonresponding size requires three attempts before the bound is lowered. At the configured ceilings of 1,452 and 9,000 bytes, the eight-byte search has at most 5 and 10 midpoint sizes after the ceiling fails, respectively, plus base validation and the ceiling attempt.
+
+| Simulated IPv6 path MTU | Confirmed UDP payload | Client probes before | Client probes after |
+| ---: | ---: | ---: | ---: |
+| 1,400 | 1,352 | 18 | 13 |
+| 9,000 | 8,952 | 23 | 18 |
+| Path at or above configured ceiling | Exact ceiling | 2 | 2 |
+
+### After the handshake and probe fixes
+
+Measured commit `60969fa39df144355a129fe0ba996fb3a3755dfa` with `quicbench -counter=auto -n 15` on 2026-11-18 UTC with Go 1.27.3 linux/amd64, Valgrind 3.24.0 and Linux 6.12.113+. The memory handshake boundary is confirmation as described above. The full local interop matrix returned 73 passes, four peer-unsupported cells, and seven project-unsupported HTTP/3 cells.
+
+```text
+counter=callgrind iterations=15 unit=instructions download_bytes=1048576
+path	scenario	side	median	min	median_instructions_per_byte
+memory	handshake	client	3199644	3195973	-
+memory	handshake	server	2698510	2697977	-
+memory	download	client	4545125	4491923	4.335
+memory	download	server	4451279	4407020	4.245
+memory	download	total	8988657	8904434	8.572
+loopback	handshake	client	3429145	3345897	-
+loopback	handshake	server	2890282	2809003	-
+loopback	download	client	5388321	5303597	5.139
+loopback	download	server	5618540	5514606	5.358
+loopback	download	total	10962721	10856620	10.455
+loopback-jumbo	handshake	client	3388720	3335223	-
+loopback-jumbo	handshake	server	2909415	2814923	-
+loopback-jumbo	download	client	3894557	3790063	3.714
+loopback-jumbo	download	server	4057634	3838594	3.870
+loopback-jumbo	download	total	7965344	7682030	7.596
+memory_ip_mtu=1500 memory_udp_ceiling=1452
+path	side	max_handshake_datagram	max_download_datagram	final_plpmtu
+memory	client	1200	1452	1452
 memory	server	1452	1443	1452
 loopback	client	1200	1452	1452
 loopback	server	1200	1452	1452
