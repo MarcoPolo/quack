@@ -2,44 +2,31 @@
 
 The local fixtures exercise IPv4 UDP loopback. The official runner uses Docker and the ns-3 simulator.
 
-## Official Docker runner
+## Official runner results at baebf37
 
-The endpoint image was built on November 18, 2026 at `184dfa9110ce3e58fa66fba15b16b504e50fce43`. The runner checkout was `f4d1e9350e24e394cf0d795908a1ef4a041e4a77` with local implementation image mappings for m-quic and quicly. The wrapper runs one matrix at a time because the simulator and endpoint container names are shared.
+The full matrix used m-quic image `932b6ba`. Targeted reruns at `baebf37` covered every failing cell. The table uses the rerun result for each retested cell and the full matrix result for the others.
 
-| Docker image | Digest | Version or role |
-| --- | --- | --- |
-| `m-quic:local` | `sha256:5d926b2c8a2d64ac32c7d5a624938e8ea5e88745fa23db0955f99b7fcca00c43` | m-quic `184dfa9110ce3e58fa66fba15b16b504e50fce43` |
-| `martenseemann/quic-go-interop:latest` | `sha256:158b31de1175bd79e639b71fc993948a10fcf6eebec872da0ae479bb4258a3bb` | quic-go `12625b6bba51acce92e0809a91f0d7cd94fa2ede` from the image's `commit.txt` |
-| `stammw/quinn-interop:latest` | `sha256:5205c84e200ef1a999be602ed6eeec9a216f25ce27d5eac690fa1540ec73f355` | Quinn 0.11.4 and quinn-proto 0.11.7 from the image's client binary |
-| `quicly-interop-local:latest` | `sha256:783058aef243df6392c474c9ad0b01d2d164dc23756b942206f6eec6009a726e` | quicly `e3aa7e94d31118765e712c67af638e4299fee557` rebuilt against OpenSSL 3 |
-| `qir-env:latest` | `sha256:fec4bda2d2b2b3dbb353679e7bdb9e4d412d2f413997639bc49c28b55e437563` | Docker runner environment |
-| `martenseemann/quic-network-simulator:latest` | `sha256:c23d82a55caffe681b1bdae65d4d30d23e1283141a414a7f02ee56cf15f9c6b9` | ns-3 simulator |
-| `martenseemann/quic-interop-iperf-endpoint:latest` | `sha256:cb50cc8019d45d9cad5faecbe46a3c21dd5e871949819a5175423755a9045106` | TCP CUBIC background flow endpoint |
+| Client → server | Pass | Unsupported | Fail |
+| --- | --- | --- | --- |
+| m-quic → m-quic | H, DC, LR, C20, M, S, R, Z, B, U, A, L1, L2, C1, C2, 6, V2, BP, BA | 3, E, CM | — |
+| quic-go → m-quic | H, DC, LR, C20, M, S, R, Z, B, U, L1, L2, C1, C2, 6, BP, BA | 3, E, V2, CM | A |
+| quinn → m-quic | H, DC, LR, C20, M, S, R, Z, B, U, A, L1, L2, C1, C2, 6, BP, BA | 3, E, CM | V2 |
+| quicly → m-quic | H, DC, LR, M, S, R, B, A, L1, L2, C1, C2, BP, BA | C20, Z, 3, U, E, V2, CM | 6 |
+| m-quic → quic-go | H, DC, LR, C20, M, S, R, Z, B, U, A, L1, L2, C1, C2, 6, BP, BA | 3, E, V2, CM | — |
+| m-quic → quinn | H, DC, LR, C20, M, S, R, Z, B, U, A, L1, L2, C1, C2, 6, BP, BA | 3, E, V2, CM | — |
+| m-quic → quicly | H, DC, LR, M, S, R, B, U, A, L1, L2, C1, C2, BP, BA | C20, Z, 3, E, V2, CM | 6 |
 
-```sh
-sudo docker build -t m-quic:local /workspace/quic
-/workspace/qir-env/run.sh -s m-quic -c m-quic,quic-go,quinn,quicly -l /workspace/quic-logs/qir/final-srv -j /workspace/quic-logs/qir/final-srv.json -m
-/workspace/qir-env/run.sh -s quic-go,quinn,quicly -c m-quic -l /workspace/quic-logs/qir/final-cli -j /workspace/quic-logs/qir/final-cli.json -m
-```
+The test abbreviations are H (handshake), DC (data transfer and clean close), LR (long RTT), C20 (ChaCha20), M (multiplexing), S (Retry), R (resumption), Z (0-RTT), 3 (HTTP/3), B (blackhole), U (key update), E (ECN), A (anti-amplification), L1 (handshake loss), L2 (transfer loss), C1 (handshake corruption), C2 (transfer corruption), 6 (IPv6), V2 (compatible v2 negotiation), BP (port rebinding), BA (address rebinding), and CM (active migration).
 
-The runner mounts `/logs` and sets `SSLKEYLOGFILE=/logs/keys.log` in both roles. Local loopback checks and official packet captures verified key logs from both m-quic roles.
+m-quic marks HTTP/3 (3), ECN (E), and connection migration (CM) unsupported. V2 and Z are unsupported where the peer image declares them unsupported.
 
-`✓` denotes success, `?` denotes unsupported, and `✕` denotes failure. The test abbreviations are H (handshake), DC (data transfer and clean close), LR (long RTT), C20 (ChaCha20), M (multiplexing), S (Retry), R (resumption), Z (0-RTT), 3 (HTTP/3), B (blackhole), U (key update), E (ECN), A (anti-amplification), L1 (handshake loss), L2 (transfer loss), C1 (handshake corruption), C2 (transfer corruption), 6 (IPv6), V2 (compatible v2 negotiation), BP (port rebinding), BA (address rebinding), and CM (active migration). G measures goodput and C measures goodput with competing TCP CUBIC traffic. The runner expresses the two measurements as the mean and sample standard deviation of five runs in kbps.
+- **PEER · Quinn client → m-quic, V2.** The pinned Quinn client omits `version_information`, so the connection stays on v1. The local Quinn row also marks v2 peer-unsupported.
+- **PEER · quicly ↔ m-quic, IPv6.** The quicly image binds and resolves IPv4 only. Its client resolved `server6` to `198.18.0.1`.
+- **RUNNER · quic-go client → m-quic, amplificationlimit.** The rerun's server-side simulator capture (`trace_node_right.pcap`) was truncated at 5.3 KB, versus 16 KB on the client side. The runner reported 0 / 4500 bytes of Handshake CRYPTO. The client received all ~9.9 KB. The earlier handshake error `Expected exactly one version. Got []` came from the same capture issue. Handshake passed in the rerun.
 
+The reruns verified the 0-RTT 1-RTT payload fixes (`8ebd408` and `a0fd2d5`), the receive deadline fix for quicly client port rebinding (`6317370`), and spare client CIDs for BP and BA with quic-go and quicly servers (`235f267`). The C1 verification in `94b06d8` confirmed that quic-go issued the extra server CID after peer expiry.
 
-### Targeted verification
-
-The official self-pair ran `rebind-port,rebind-addr,handshakecorruption` against the image listed above.
-
-|        |           m-quic          |
-| :----: | :-----------------------: |
-| m-quic | ✓(BP,BA,C1)<br>?()<br>✕() |
-
-Both rebinding tests verified downloaded files and matching path challenge and response tokens. The port test observed five peer ports at one IP. The address test observed five peer IPs. The corruption test verified 50 handshakes after the PTO change.
-
-The earlier Quinn v2 failure is reproducible from the baseline packet capture. Quinn's Client Initial uses v1 and its ClientHello lacks the `version_information` transport parameter. The server stays on v1, the file transfer completes, and the Quinn endpoint exits with code 0. The runner expects the server to switch to v2, so it scores the case as a failure. Unsupported cases require a 127 exit, which this Quinn image does not emit for `v2`.
-
-The in-memory packet simulator compared SHA-256 digests of sparse files of 52,428,800 and 1,073,741,824 bytes. Run `go test -count=1 -run TestSparseFileTransfer -v ./internal/sim` for the 50 MiB case and set `MQUIC_LARGE_TRANSFER=1` for the 1 GiB case. The default CLI configuration also downloaded both sizes over IPv4 loopback and passed byte-for-byte comparison. The local interop script passed all 73 applicable cells at the tested revision.
+Logs are under `/workspace/quic-logs/qir` in `head-932b6ba-srv.txt`, `head-932b6ba-cli.txt`, `rerun-baebf37-srv.txt`, and `rerun-baebf37-cli.txt`. See [BENCHMARKS.md](BENCHMARKS.md#official-runner-goodput) for the runner measurements.
 
 ## Run locally
 
@@ -57,6 +44,8 @@ INTEROP_PAIR=quinn:ours INTEROP_CASE=zerortt interop/run-local.sh
 Run from a clean checkout to associate the result with its reported commit. The temporary directory printed on the first line holds certificates, random inputs, downloads, and per-case logs. A supported test fails on an unexpected process exit, timeout, differing file bytes, or missing required evidence. `ours unsupported` means the project's endpoint declines the HTTP/3 workload with exit 127 in both roles. `peer unsupported` identifies the pinned Quinn and quicly builds, which lack RFC 9369 v2 support.
 
 ## Evidence and workloads
+
+The in-memory packet simulator compared SHA-256 digests of sparse files of 52,428,800 and 1,073,741,824 bytes. Run `go test -count=1 -run TestSparseFileTransfer -v ./internal/sim` for the 50 MiB case and set `MQUIC_LARGE_TRANSFER=1` for the 1 GiB case. The default CLI configuration also downloaded both sizes over IPv4 loopback and passed byte-for-byte comparison. The local interop script passed all 73 applicable cells at the tested revision.
 
 Every supported cell compares all downloaded bytes against the source. An ours client reports each connection attempt, its completed stream count, handshake confirmation, TLS cipher and PSK state, early-data status, QUIC version, accepted Retry, and key-update initiation and peer confirmation. An ours server reports the same handshake state, served stream counts, validated Retry token, and confirmed key update, keyed by its local CID. The runner applies these checks to **both** endpoints in the ours-to-ours row and to the ours endpoint in every other row. Foreign-client checks below are required in addition to the server checks.
 
@@ -78,7 +67,7 @@ The 0-RTT files are 32 bytes. Their names are 250 characters long, or 244 with q
 
 The v2 checks exercise authenticated Version Information, v2 key derivation, and the v2 packet type mapping. Core tests cover the Appendix A vectors, compatible negotiation with and without Retry, direct v2 with Retry, v1 fallback on a v1 server, and v2 ticket caching and resumption. The client starts in v1 with `-v2` and can start directly in v2 with `-start-v2`. The server opts in with `-v2`. The client has no restart path after an incompatible Version Negotiation packet. [RFC 9368](https://www.rfc-editor.org/rfc/rfc9368.html) · [RFC 9369](https://www.rfc-editor.org/rfc/rfc9369.html)
 
-## DPLPMTUD verification
+## Historical DPLPMTUD verification
 
 The full local run on the final transport returned 73 passes, 4 peer-unsupported cells and 7 project-unsupported cells. The supported matrix matched the previous run.
 
@@ -114,7 +103,7 @@ ours -> quic-go	pass	pass	pass	pass	pass	pass	pass	pass	pass	ours unsupported	pa
 quic-go -> ours	pass	pass	pass	pass	pass	pass	pass	pass	pass	ours unsupported	pass	pass
 ```
 
-## 2026-11-18 official runner trace triage
+## Historical official runner trace triage (2026-11-18)
 
 Baseline `932b6ba`. Evidence lives under `/workspace/quic-logs/qir/evidence` in the directories named below. Packet numbers and CRYPTO offsets come from the saved pcaps decoded with the exported TLS secrets, supplemented by the quic-go client logs and qlogs.
 

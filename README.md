@@ -44,7 +44,7 @@ The harness counts instructions per isolated role, including its TLS handshake g
 
 ## Interoperability status
 
-Run `interop/run-local.sh` on Linux with the local peers described in [INTEROP.md](INTEROP.md). All 73 applicable local cases passed with bounded stream windows. The official Docker runner verified port rebinding, address rebinding, and handshake corruption against the m-quic self-pair.
+Run `interop/run-local.sh` on Linux with the local peers described in [INTEROP.md](INTEROP.md). All 73 applicable local cases passed with bounded stream windows. The table below covers the local fixtures. The [official runner results](INTEROP.md#official-runner-results-at-baebf37) combine the full matrix at `932b6ba` with targeted reruns at `baebf37`. The remaining failures are Quinn client v2 negotiation, IPv6 with quicly in both roles, and a truncated amplification-limit capture with a quic-go client.
 
 | client → server | handshake | transfer | multiplexing | chacha20 | retry | resumption | zerortt | keyupdate | v2 | http3 | close | transfer-lossy |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |

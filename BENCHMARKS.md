@@ -2,8 +2,44 @@
 
 The harness reports the median and minimum for each role and phase. Download totals sum the sides within each iteration before calculating the statistics. Download instructions per byte divide the median by 1,048,576. The elapsed-time backend reports nanoseconds with no per-byte instruction column value.
 
+## Official runner goodput
 
-## Batch pacing and socket fast path
+Image `932b6ba`. G is goodput and C is goodput with competing TCP CUBIC traffic. Each value is the mean ± sample standard deviation of five runs, in kbps.
+
+| Client | m-quic server, G / C | quic-go server, G / C |
+| --- | --- | --- |
+| m-quic | 9468 (± 0) / 3998 (± 170) | 9478 (± 8) / 4473 (± 200) |
+| quic-go | 9008 (± 78) / 3653 (± 202) | 9547 (± 18) / 4711 (± 340) |
+
+The pre-fix m-quic self-pair at approximately `2a542eb` recorded G 4271 (± 9) kbps and C 2437 (± 37) kbps. Source logs are `qir/head-932b6ba-meas.txt` and `qir/final-srv.txt` under `/workspace/quic-logs`.
+
+## 10 MiB loopback at 932b6ba
+
+The run began on November 18, 2026 at 11:07:49 PST. Other workloads kept the host load average around 5. Native results are medians of 15 transfers. Callgrind reports transfer-window instructions per byte for each endpoint.
+
+| Client → server | Wall time (ms) | Transfer time (ms) | Wall goodput (Mbit/s) | Client Ir/byte | Server Ir/byte |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| m-quic → m-quic | 21.402 | 19.677 | 3919.515 | 4.655 | 4.779 |
+| quic-go → quic-go | 36.705 | 35.293 | 2285.399 | 8.553 | 8.512 |
+| m-quic → quic-go | 31.811 | 29.875 | 2637.014 | 4.802 | 8.447 |
+| quic-go → m-quic | 54.456 | 52.800 | 1540.447 | 7.996 | 4.861 |
+
+Source log `/workspace/quic-logs/transfer10m-932b6ba.txt`.
+
+## 1 MiB Callgrind
+
+Median total download instructions per byte over 15 iterations. Each before/after pair comes from its own benchmark run.
+
+| Run | Loopback | In memory | Jumbo loopback |
+| --- | ---: | ---: | ---: |
+| `932b6ba` verification | 9.931 | 8.431 | 7.186 |
+| `932b6ba` → `8ebd408` | 10.013 → 9.909 | 8.432 → 8.413 | 7.276 → 7.231 |
+| `b93c93c` → `6317370` | 9.963 → 9.907 | 8.399 → 8.433 | 7.268 → 7.270 |
+| `832b264` → `94b06d8` | 10.105 → 9.981 | 8.422 → 8.361 | 7.270 → 7.004 |
+
+Sources under `/workspace/quic-logs` are `verify-quicbench-932b6ba.txt`, `run11-last.md`, `run12-last.md`, and `run13-last.md`.
+
+## Historical batch pacing and socket fast path
 
 Measured on November 18, 2026 using Go 1.27.3 and Valgrind 3.24.0. The baseline is `2a542eb5d2873d2f9619c10d58987acb94d19df6` and the regression is `fc573659996f967df4187649b0399862095bcd4c`, which has the same code as the starting HEAD `9f0507efcf5eda962336313ec4b88ee1b5f19015`. The after column is `cd57bd47bba951a618630c23ff7af1d9a2fbd71c`. The 1 MiB and 10 MiB socket numbers are fresh runs. The first two shaped-link values are the prior runs recorded below.
 
@@ -762,7 +798,7 @@ quic-go -> ours	pass	pass	pass	pass	pass	pass	pass	pass	pass	ours unsupported	pa
 
 </details>
 
-## Runner goodput, delayed ACKs, and pacing
+## Historical runner goodput, delayed ACKs, and pacing
 
 Measured on November 18, 2026 at `fc573659996f967df4187649b0399862095bcd4c`. The runner now uses the default receive windows. Smaller configured windows can grow within the receive capacity. Application ACKs use a two-packet threshold and a 25 ms timer, and established sends are paced.
 
@@ -943,7 +979,7 @@ quic-go->m-quic   client  112307428  10.710      86510133   8.250
 quic-go->m-quic   server  125050713  11.926      99289107   9.469
 ```
 
-## Bounded stream windows
+## Historical bounded stream windows
 
 Measured on November 18, 2026 at `184dfa9110ce3e58fa66fba15b16b504e50fce43`. The transport and HQ endpoints used their default 1 MiB stream rings. The 10 MiB workload kept the existing 1,452-byte UDP payload cap. The targeted Docker interoperability runner was active on the host during measurement.
 
@@ -1122,7 +1158,7 @@ Valgrind Callgrind Ir (executed user-space instructions) is the official instruc
 - **Perf** opens a pinned `PERF_TYPE_HARDWARE / PERF_COUNT_HW_INSTRUCTIONS` event on the stopped single-threaded worker launcher before exec. Worker threads inherit it, including threads scheduled for TLS. The parent gates it over the two windows at pipe handshakes, and kernel and hypervisor work is excluded. This includes a small amount of userspace synchronization at both boundaries. The VM has no hardware PMU, so the inherited hardware path could not be exercised here.
 - **Time** measures each worker's elapsed window and includes socket waits. The sum of client and server times can exceed the transfer's wall-clock time.
 
-## DPLPMTUD benchmark comparison
+## Historical dPLPMTUD benchmark comparison
 
 The original before and after runs used `quicbench -counter=auto -n 15` on 2026-11-18 UTC with Go 1.27.3 linux/amd64, Valgrind 3.24.0 and Linux 6.12.113+. The loopback interface MTU was 65,536 bytes. The after harness models a 1,500-byte IPv6 path in memory, corresponding to a 1,452-byte UDP payload ceiling. Loopback uses the discovered payload size with local caps of 1,452 and 9,000 bytes. The packet-size columns report the largest outgoing UDP datagram per role and phase, and the final PLPMTU. A range spans the observed per-run maxima. Loopback packet-size observation runs inside the counted windows. In the original DPLPMTUD run below, memory settled discovery before switching to the download phase. The loopback phase boundary remains handshake confirmation, so discovery can continue during the download.
 
@@ -1334,7 +1370,7 @@ callgrind_annotate --inclusive=no --show-percs=no --threshold=100 --auto=no \
   "$dir/profiles/memory-1-server.1"
 ```
 
-## 10 MiB loopback transfer: m-quic vs quic-go
+## Historical 10 MiB loopback transfer with m-quic vs quic-go
 
 Each sample downloads **10 MiB (10 × 1024 × 1024 = 10,485,760 bytes)** over one bidirectional QUIC v1 stream with ALPN `hq-interop` and the HTTP/0.9-style request `GET /file\r\n`. Separate client and server processes share the same KVM guest and use real IPv4 UDP sockets on `127.0.0.1`. The file is in tmpfs, and the client counts and discards the response. Each pair has 2 warm-ups, 15 fresh measured connections, and a separate diagnostic connection that checks the response byte count and SHA-256. Both endpoints use the same TLS fixture and the default Go curve preferences.
 
