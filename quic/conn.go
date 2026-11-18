@@ -38,6 +38,8 @@ type Datagram struct{ Data []byte }
 
 type Config struct {
 	TLS *tls.Config
+	// RequireRetry makes an Endpoint validate new paths with a Retry token.
+	RequireRetry bool
 	// MaxUDPPayloadSize defaults to DatagramSize.
 	MaxUDPPayloadSize int
 	// Random supplies connection IDs and all TLS randomness.
@@ -124,6 +126,9 @@ type Conn struct {
 	local, remote, original                                  [20]byte
 	localLen, remoteLen, originalLen                         int
 	gotRemote                                                bool
+	retryID                                                  [20]byte
+	retryLen, retryTokenLen                                  int
+	retryToken                                               [512]byte
 	spaces                                                   [3]space
 	streams                                                  [MaxConcurrentStreams]stream
 	peerData, peerStream, peerBidi, dataSent                 uint64
@@ -144,15 +149,15 @@ type Conn struct {
 	udpPayload, peerPayload                                  int
 }
 
-func NewClient(cfg Config) (*Conn, error) { return newConn(cfg, nil, nil, false, 0) }
+func NewClient(cfg Config) (*Conn, error) { return newConn(cfg, nil, nil, false, 0, nil) }
 
 // NewServer reads the connection IDs from the first Initial. The caller
 // still needs to pass that datagram to Receive.
 func NewServer(cfg Config, initial []byte) (*Conn, error) {
-	return newServer(cfg, initial, 0)
+	return newServer(cfg, initial, 0, nil)
 }
 
-func newServer(cfg Config, initial []byte, slot int) (*Conn, error) {
+func newServer(cfg Config, initial []byte, slot int, original []byte) (*Conn, error) {
 	if len(initial) < minInitialSize || initial[0]&0xf0 != 0xc0 {
 		return nil, ErrProtocol
 	}
@@ -160,10 +165,10 @@ func newServer(cfg Config, initial []byte, slot int) (*Conn, error) {
 	if !ok || len(dst) < 8 {
 		return nil, ErrProtocol
 	}
-	return newConn(cfg, dst, src, true, slot)
+	return newConn(cfg, dst, src, true, slot, original)
 }
 
-func newConn(cfg Config, dst, src []byte, server bool, slot int) (*Conn, error) {
+func newConn(cfg Config, dst, src []byte, server bool, slot int, original []byte) (*Conn, error) {
 	if cfg.TLS == nil || cfg.Random == nil || cfg.InitialMaxData > MaxConcurrentStreams*streamLimit || cfg.InitialMaxStreamData > streamLimit {
 		return nil, ErrProtocol
 	}
@@ -205,7 +210,13 @@ func newConn(cfg Config, dst, src []byte, server bool, slot int) (*Conn, error) 
 		src = dst
 		c.validated = true
 	}
-	c.originalLen = copy(c.original[:], dst)
+	if original != nil {
+		c.retryLen = copy(c.retryID[:], dst)
+		c.originalLen = copy(c.original[:], original)
+		c.validated = true
+	} else {
+		c.originalLen = copy(c.original[:], dst)
+	}
 	c.remoteLen = copy(c.remote[:], src)
 	c.gotRemote = server
 	clientKey, serverKey := initialSecrets(dst)
@@ -249,6 +260,10 @@ func (c *Conn) parameters() []byte {
 	if c.server {
 		p = append(p, 0, byte(c.originalLen))
 		p = append(p, c.original[:c.originalLen]...)
+		if c.retryLen != 0 {
+			p = append(p, 16, byte(c.retryLen))
+			p = append(p, c.retryID[:c.retryLen]...)
+		}
 	}
 	p = append(p, 15, byte(c.localLen))
 	p = append(p, c.local[:c.localLen]...)
@@ -280,6 +295,10 @@ func (c *Conn) peerParameters(p []byte) error {
 		switch id {
 		case 0:
 			if c.server || !bytes.Equal(data, c.original[:c.originalLen]) {
+				return ErrProtocol
+			}
+		case 16:
+			if c.server || c.retryLen == 0 || !bytes.Equal(data, c.retryID[:c.retryLen]) {
 				return ErrProtocol
 			}
 		case 15:
@@ -330,7 +349,7 @@ func (c *Conn) peerParameters(p []byte) error {
 			}
 		}
 	}
-	if r.bad || seen&(1<<15) == 0 || (!c.server && seen&1 == 0) {
+	if r.bad || seen&(1<<15) == 0 || (!c.server && (seen&1 == 0 || (seen&(1<<16) != 0) != (c.retryLen != 0))) {
 		return ErrProtocol
 	}
 	return nil

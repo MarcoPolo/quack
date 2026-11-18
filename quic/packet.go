@@ -46,10 +46,12 @@ func (c *Conn) receivePacket(b []byte) (int, error) {
 			i = 0
 		case 0x20:
 			i = 1
+		case 0x30:
+			return 0, c.receiveRetry(b, dst, src, off)
 		default:
 			return 0, nil
 		}
-		if !equalCID(dst, c.local[:c.localLen]) && !(c.server && i == 0 && equalCID(dst, c.original[:c.originalLen])) {
+		if !equalCID(dst, c.local[:c.localLen]) && !(c.server && i == 0 && equalCID(dst, c.initialDestination())) {
 			return 0, nil
 		}
 		r := reader{b: b[off:]}
@@ -238,7 +240,8 @@ func (c *Conn) sendPacket(i int, b []byte) int {
 		b = append(b, byte(c.localLen))
 		b = append(b, c.local[:c.localLen]...)
 		if i == 0 {
-			b = append(b, 0)
+			b = varint(b, uint64(c.retryTokenLen))
+			b = append(b, c.retryToken[:c.retryTokenLen]...)
 		}
 		b = append(b, 0, 0)
 	} else {

@@ -23,6 +23,7 @@ func main() {
 	keyPath := flag.String("key", "key.pem", "PEM private key file")
 	rootPath := flag.String("root", ".", "directory to serve")
 	once := flag.Bool("once", false, "exit after one connection")
+	retry := flag.Bool("retry", false, "validate the source address with QUIC Retry")
 	flag.Parse()
 	cert, err := tls.LoadX509KeyPair(*certPath, *keyPath)
 	if err != nil {
@@ -49,7 +50,7 @@ func main() {
 	if *once {
 		err = udp.ServeOne(ctx, sock, cfg, root.FS(), nil)
 	} else {
-		err = udp.Serve(ctx, sock, quic.Config{TLS: cfg, Random: rand.Reader, WallTime: time.Now()}, root.FS())
+		err = udp.Serve(ctx, sock, quic.Config{TLS: cfg, RequireRetry: *retry, Random: rand.Reader, WallTime: time.Now()}, root.FS())
 	}
 	if err != nil && ctx.Err() == nil {
 		log.Fatal(err)

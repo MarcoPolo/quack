@@ -34,8 +34,9 @@ type Endpoint struct {
 	free     []int
 	initials map[initialRoute]int
 	cursor   int
+	retryKey [32]byte
 	versions [endpointBatch]struct {
-		data   [51]byte
+		data   [128]byte
 		length int
 		addr   netip.AddrPort
 	}
@@ -54,6 +55,11 @@ func NewEndpoint(cfg Config, maxConnections int) (*Endpoint, error) {
 		slots:    make([]endpointConn, maxConnections),
 		free:     make([]int, maxConnections),
 		initials: make(map[initialRoute]int, maxConnections),
+	}
+	if cfg.RequireRetry {
+		if _, err := io.ReadFull(cfg.Random, e.retryKey[:]); err != nil {
+			return nil, err
+		}
 	}
 	for i := range e.free {
 		e.free[i] = maxConnections - 1 - i
@@ -152,7 +158,24 @@ func (e *Endpoint) accept(now Time, d AddressedDatagram, key initialRoute) {
 		return
 	}
 	i := e.free[len(e.free)-1]
-	c, err := newServer(e.config, d.Data, i+1)
+	var original []byte
+	if e.config.RequireRetry {
+		off, dst, src, _ := longHeader(d.Data)
+		r := reader{b: d.Data[off:]}
+		token := r.take(r.v())
+		if r.bad {
+			return
+		}
+		if len(token) == 0 {
+			e.queueRetry(now, d, dst, src)
+			return
+		}
+		original = e.validateRetry(now, d.Addr, dst, src, token)
+		if original == nil {
+			return
+		}
+	}
+	c, err := newServer(e.config, d.Data, i+1, original)
 	if err != nil {
 		return
 	}
