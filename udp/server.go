@@ -119,6 +119,7 @@ func serve(ctx context.Context, sock *net.UDPConn, cfg quic.Config, files fs.FS,
 					entry.responder = r
 				}
 				if err := r.Step(c); err != nil {
+					r.Close()
 					if once {
 						return err
 					}
