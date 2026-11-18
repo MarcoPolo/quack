@@ -66,6 +66,13 @@ func serve(ctx context.Context, sock *net.UDPConn, cfg quic.Config, files fs.FS,
 		event     ServerEvent
 	}
 	apps := make(map[*quic.Conn]connection, capacity)
+	defer func() {
+		for _, app := range apps {
+			if app.responder != nil {
+				app.responder.Close()
+			}
+		}
+	}()
 	start := time.Now()
 	var in, out batch
 	var rx, tx [batchSize]quic.AddressedDatagram
@@ -82,7 +89,10 @@ func serve(ctx context.Context, sock *net.UDPConn, cfg quic.Config, files fs.FS,
 		if obs != nil {
 			obs.End(Timeout)
 		}
-		for c := range apps {
+		for c, app := range apps {
+			if c.State() != quic.Active && app.responder != nil {
+				app.responder.Close()
+			}
 			if c.State() == quic.Closed {
 				delete(apps, c)
 			}

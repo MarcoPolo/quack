@@ -1,9 +1,16 @@
 package quic
 
-import "encoding/binary"
+import (
+	"encoding/binary"
+	"net/netip"
+)
 
 // Receive processes a batch. Datagram storage may be reused immediately.
 func (c *Conn) Receive(now Time, batch []Datagram) error {
+	return c.receiveFrom(now, batch, netip.AddrPort{})
+}
+
+func (c *Conn) receiveFrom(now Time, batch []Datagram, source netip.AddrPort) error {
 	if c.close.state >= Draining {
 		return nil
 	}
@@ -12,7 +19,10 @@ func (c *Conn) Receive(now Time, batch []Datagram) error {
 		if c.udpPayload != 0 && len(d.Data) > c.udpPayload || c.server && len(d.Data) < minInitialSize && len(d.Data) >= 5 && d.Data[0]&0x80 != 0 && packetKind(d.Data[0], binary.BigEndian.Uint32(d.Data[1:5])) == 0 {
 			continue
 		}
-		c.receivedBytes += len(d.Data)
+		c.path.source, c.path.received = source, len(d.Data)
+		if source == c.path.peer {
+			c.receivedBytes += len(d.Data)
+		}
 		for b := d.Data; len(b) > 0; {
 			n, err := c.receivePacket(b)
 			if err != nil {
@@ -140,6 +150,9 @@ func (c *Conn) receivePacket(b []byte) (int, error) {
 	}
 	reserved := (i == 2 && !early && p[0]&0x18 != 0) || ((i != 2 || early) && p[0]&0x0c != 0)
 	if c.close.state == Closing {
+		if c.path.source != c.path.peer {
+			return end, nil
+		}
 		// Authenticate first, then respond at a limited rate. Peers in closing
 		// state can retransmit the exact same packet.
 		c.queueClose()
@@ -167,6 +180,9 @@ func (c *Conn) receivePacket(b []byte) (int, error) {
 				return end, err
 			}
 		}
+	}
+	if c.path.source != c.path.peer && (i != 2 || early || !c.confirmed) {
+		return end, nil
 	}
 	if i != 2 && c.gotRemote && !equalCID(src, c.remote[:c.remoteLen]) {
 		return end, nil
@@ -203,7 +219,12 @@ func (c *Conn) receivePacket(b []byte) (int, error) {
 	if early {
 		c.session.EarlyData = true
 	}
+	c.path.nonProbing = false
 	eliciting, err := c.framesAt(i, data, early)
+	if err == nil && c.close.state == Active && c.path.source != c.path.peer &&
+		c.path.nonProbing && pn >= expected {
+		err = c.changePeer()
+	}
 	if !s.discarded && s.recv.n > 0 {
 		s.ack = s.ack || eliciting
 	}
@@ -232,9 +253,13 @@ func (c *Conn) Send(now Time, out []Datagram) int {
 	limit := c.MaxUDPPayloadSize()
 	for j := range out {
 		out[j].probeOwner = nil
-		if size := c.mtu.target; c.pmtuReady() && cap(out[j].Data) >= size &&
+		out[j].pathAddr = netip.AddrPort{}
+		if c.sendPath(&out[j]) {
+			continue
+		}
+		if size := c.mtu.target; c.pmtuReady() && (!c.server || c.validated) && cap(out[j].Data) >= size &&
 			c.inFlight+size <= c.cwnd && c.spaces[2].active < len(c.spaces[2].sent)-2 {
-			if n := c.sendPacket(2, out[j].Data[:0:size], true); n != 0 {
+			if n := c.sendPacket(2, out[j].Data[:0:size], true, 0, 0); n != 0 {
 				out[j].Data = out[j].Data[:n]
 				out[j].probeOwner, out[j].probeNumber = c, c.mtu.probe
 				c.sentBytes += n
@@ -249,7 +274,7 @@ func (c *Conn) Send(now Time, out []Datagram) int {
 		}
 		written := false
 		for i := range c.spaces {
-			if n := c.sendPacket(i, out[j].Data[:0:limit], false); n > 0 {
+			if n := c.sendPacket(i, out[j].Data[:0:limit], false, 0, 0); n > 0 {
 				out[j].Data = out[j].Data[:n]
 				c.sentBytes += n
 				written = true
@@ -265,7 +290,7 @@ func (c *Conn) Send(now Time, out []Datagram) int {
 	}
 	return len(out)
 }
-func (c *Conn) sendPacket(i int, b []byte, mtuProbe bool) int {
+func (c *Conn) sendPacket(i int, b []byte, mtuProbe bool, pathKind byte, pathToken uint64) int {
 	s := &c.spaces[i]
 	key := &s.tx
 	early := i == 2 && key.aead == nil && c.EarlyReady()
@@ -308,7 +333,9 @@ func (c *Conn) sendPacket(i int, b []byte, mtuProbe bool) int {
 		return 0
 	}
 	probing := !closing && c.probe > 0 && c.probeSpace == i
-	if mtuProbe {
+	if pathKind != 0 {
+		body.kind = 1
+	} else if mtuProbe {
 		body.kind = pmtuPing
 	} else if !closing && !s.ackDeferred && (probing && s.active < len(s.sent) || c.inFlight+cap(b) <= c.cwnd && s.active < len(s.sent)-2) {
 		body = c.nextSegment(i, probing, uint64(cap(b)-off-4-16))
@@ -326,6 +353,13 @@ func (c *Conn) sendPacket(i int, b []byte, mtuProbe bool) int {
 	if closing {
 		b = c.appendClose(i, b)
 		c.close.pending &^= 1 << i
+	} else if pathKind != 0 {
+		b = binary.BigEndian.AppendUint64(append(b, pathKind), pathToken)
+		if cap(b) >= minInitialSize {
+			padding := b[len(b) : minInitialSize-16]
+			clear(padding)
+			b = b[:minInitialSize-16]
+		}
 	} else if mtuProbe {
 		b = b[:cap(b)-16]
 		clear(b[off+4:])
@@ -334,7 +368,7 @@ func (c *Conn) sendPacket(i int, b []byte, mtuProbe bool) int {
 		b = c.appendSegment(i, b, body)
 	}
 	var ackThrough uint64
-	if !closing && !mtuProbe && s.ack {
+	if !closing && !mtuProbe && pathKind == 0 && s.ack {
 		var scratch [136]byte
 		ack := appendAck(scratch[:0], &s.recv)
 		if len(b)+len(ack)+16 <= cap(b) {
@@ -418,7 +452,10 @@ func (c *Conn) nextSegment(i int, probing bool, budget uint64) segment {
 	s := &c.spaces[i]
 	for s.retries > 0 {
 		s.retries--
-		p := s.retry[s.retries]
+		p := c.trimStreamSegment(s.retry[s.retries])
+		if p.kind == 1 {
+			continue
+		}
 		if p.kind != 0x16 || p.offset == c.peerBidi {
 			head := fitSegment(p, budget)
 			if head.length < p.length {
@@ -496,12 +533,29 @@ func (c *Conn) nextSegment(i int, probing bool, budget uint64) segment {
 			}
 		}
 		if oldest != nil {
-			return fitSegment(oldest.body, budget)
+			return fitSegment(c.trimStreamSegment(oldest.body), budget)
 		}
 		return segment{kind: 1}
 	}
 	return segment{}
 }
+
+// A duplicate PTO transmission can still reference bytes already released
+// from the send ring. Only serialize the retained suffix, or a pending FIN.
+func (c *Conn) trimStreamSegment(p segment) segment {
+	if p.kind == 8 {
+		s := &c.streams[p.stream]
+		end := p.offset + uint64(p.length)
+		p.offset = min(end, max(p.offset, s.acked.contiguous()))
+		p.length = uint16(end - p.offset)
+		p.fin = p.fin && !s.finAcked
+		if p.length == 0 && !p.fin {
+			return segment{kind: 1}
+		}
+	}
+	return p
+}
+
 func fitSegment(p segment, budget uint64) segment {
 	if (p.kind == 8 || p.kind == 6) && uint64(p.length) > budget-19 {
 		p.length = uint16(budget - 19)
@@ -529,7 +583,10 @@ func (c *Conn) appendSegment(i int, b []byte, p segment) []byte {
 		b = varint(b, s.id)
 		b = varint(b, p.offset)
 		b = varint(b, uint64(p.length))
-		return append(b, s.out[p.offset:p.offset+uint64(p.length)]...)
+		start := len(b)
+		b = b[:start+int(p.length)]
+		ringRead(b[start:], s.out, p.offset)
+		return b
 	case 0x10, 0x12, 0x16:
 		return varint(append(b, p.kind), p.offset)
 	case 0x11:

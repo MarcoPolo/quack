@@ -29,7 +29,7 @@ func (c *Conn) acknowledge(i int, r *reader, ecn bool) error {
 	var sample Time
 	var haveSample, acked bool
 	var ackThrough uint64
-	if largest+1 > s.largestAck && largest >= s.historyFloor {
+	if largest+1 > s.largestAck && largest >= s.historyFloor && (i != 2 || largest >= c.path.recoveryPN) {
 		sample = max(1, c.now-s.previous(largest).time)
 		haveSample = true
 	}
@@ -338,10 +338,11 @@ func (c *Conn) deadline() (Time, int, bool) {
 }
 func (c *Conn) NextTimeout() Time {
 	deadline, _, _ := c.deadline()
-	return min(deadline, c.pmtuTimeout())
+	return min(deadline, c.pmtuTimeout(), c.pathTimeout())
 }
 func (c *Conn) HandleTimeout(now Time) {
 	c.setTime(now)
+	c.handlePathTimeout()
 	c.handlePMTUTimeout()
 	t, i, loss := c.deadline()
 	if now < t || t == Never {

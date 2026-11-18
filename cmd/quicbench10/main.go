@@ -87,9 +87,9 @@ type measuredFS struct {
 	measurement *measurement
 }
 
-func (f measuredFS) ReadFile(name string) ([]byte, error) {
+func (f measuredFS) Open(name string) (fs.File, error) {
 	f.measurement.begin()
-	return fs.ReadFile(f.FS, name)
+	return f.FS.Open(name)
 }
 
 type observer struct {
@@ -266,7 +266,7 @@ func runQuicGo(ctx context.Context, sock net.PacketConn, cfg *tls.Config, server
 }
 
 func runMQuic(ctx context.Context, sock *net.UDPConn, cfg *tls.Config, server bool, peer, dir string, body *sink, m *measurement, packets *packetSizes) error {
-	conf := quic.Config{TLS: cfg, Random: rand.Reader, WallTime: time.Now(), MaxUDPPayloadSize: payloadCap, MaxStreamBytes: size}
+	conf := quic.Config{TLS: cfg, Random: rand.Reader, WallTime: time.Now(), MaxUDPPayloadSize: payloadCap}
 	obs := &observer{packets: packets}
 	if server {
 		fmt.Println(sock.LocalAddr())

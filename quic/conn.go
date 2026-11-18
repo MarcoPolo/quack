@@ -9,6 +9,7 @@ import (
 	"errors"
 	"io"
 	"iter"
+	"net/netip"
 	"time"
 )
 
@@ -22,7 +23,7 @@ const minInitialSize = 1200
 
 // MaxDatagramSize bounds supported configured payloads, including jumbo frames.
 const MaxDatagramSize = 9000
-const streamLimit = 8 << 20
+const streamLimit = 1 << 20
 
 // MaxConcurrentStreams is the connection's bounded number of active bidirectional streams.
 const MaxConcurrentStreams = 8
@@ -39,6 +40,7 @@ type Datagram struct {
 	Data        []byte
 	probeOwner  *Conn
 	probeNumber uint64
+	pathAddr    netip.AddrPort
 }
 
 type Config struct {
@@ -65,7 +67,7 @@ type Config struct {
 	// WallTime supplies wall time at monotonic time zero when TLS.Time is nil.
 	WallTime time.Time
 	// MaxStreamBytes bounds each stream's send and receive buffers.
-	// Zero retains the default of 8 MiB.
+	// Zero retains the default of 1 MiB.
 	MaxStreamBytes int
 	// Zero uses the full bounded receive capacity.
 	InitialMaxData, InitialMaxStreamData uint64
@@ -147,6 +149,7 @@ type stream struct {
 type Conn struct {
 	versions                                                 versionState
 	close                                                    closeState
+	path                                                     pathState
 	keyUpdatePing                                            bool
 	sessions, allowEarly, earlyRejected                      bool
 	early                                                    packetKey
@@ -660,12 +663,38 @@ func (c *Conn) refersTo(p *segment, s *stream) bool {
 	return (p.kind == 8 || p.kind == 0x11) && &c.streams[p.stream] == s
 }
 
+// WriteCapacity reports how many bytes Write can currently buffer on id.
+func (c *Conn) WriteCapacity(id uint64) int {
+	s := c.streamFor(id)
+	if c.close.state != Active || s == nil || s.finish {
+		return 0
+	}
+	return s.writeCapacity()
+}
+
+func (s *stream) writeCapacity() int {
+	return int(min(uint64(len(s.out))-(s.write-s.acked.contiguous()), maxOffset-s.write))
+}
+
+func ringWrite(ring []byte, offset uint64, data []byte) {
+	start := offset % uint64(len(ring))
+	n := copy(ring[start:], data)
+	copy(ring, data[n:])
+}
+
+func ringRead(dst, ring []byte, offset uint64) {
+	start := offset % uint64(len(ring))
+	n := copy(dst, ring[start:])
+	copy(dst[n:], ring)
+}
+
 func (c *Conn) Write(id uint64, p []byte, fin bool) (int, error) {
 	s := c.streamFor(id)
-	if c.close.state != Active || s == nil || !s.opened || s.finish || len(p) > len(s.out)-int(s.write) {
+	if c.close.state != Active || s == nil || !s.opened || s.finish || len(p) > s.writeCapacity() {
 		return 0, ErrStream
 	}
-	n := copy(s.out[s.write:], p)
+	n := len(p)
+	ringWrite(s.out, s.write, p)
 	s.write += uint64(n)
 	s.finish = fin
 	return n, nil
@@ -676,12 +705,13 @@ func (c *Conn) Read(id uint64, p []byte) (int, bool) {
 		return 0, false
 	}
 	end := s.recv.contiguous()
-	n := copy(p, s.in[s.read:end])
+	n := int(min(uint64(len(p)), end-s.read))
+	ringRead(p[:n], s.in, s.read)
 	s.read += uint64(n)
 	if n > 0 {
 		c.consumed += uint64(n)
-		if s.localLimit < c.streamCapacity && s.read+c.streamWindow/2 >= s.localLimit {
-			s.localLimit = min(c.streamCapacity, s.read+c.streamWindow)
+		if s.localLimit < maxOffset && s.read+c.streamWindow/2 >= s.localLimit {
+			s.localLimit = min(maxOffset, s.read+c.streamWindow)
 			s.advertiseLimit = true
 		}
 		if c.localData < maxOffset && c.consumed+c.connWindow/2 >= c.localData {

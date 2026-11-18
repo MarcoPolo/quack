@@ -3,7 +3,7 @@ set -euo pipefail
 
 testcase=${TESTCASE:-handshake}
 case "$testcase" in
-    handshake|transfer|multiplexing|retry|chacha20|resumption|zerortt|keyupdate|v2) ;;
+    handshake|transfer|multiplexing|multiconnect|retry|chacha20|resumption|zerortt|keyupdate|v2) ;;
     *)
         printf 'Unsupported TESTCASE %s\n' "$testcase" >&2
         exit 127
@@ -34,6 +34,7 @@ case "${ROLE:-}" in
         flags=(-insecure -out-dir /downloads -timeout 120s)
         case "$testcase" in
             transfer) flags+=(-small-window);;
+            multiconnect) flags+=(-multiconnect -timeout 285s);;
             chacha20) flags+=(-chacha20);;
             resumption|zerortt) flags+=(-session "$testcase");;
             keyupdate) flags+=(-key-update);;

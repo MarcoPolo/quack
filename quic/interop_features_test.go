@@ -197,14 +197,14 @@ func TestServerCloseRateLimitAndDrain(t *testing.T) {
 		t.Fatal("no authenticated packet to trigger retransmission")
 	}
 	probe := Datagram{Data: bytes.Clone(p.packets[0].Data)}
-	if err := p.server.Receive(resend-1, []Datagram{probe}); err != nil {
+	if err := p.server.receiveFrom(resend-1, []Datagram{probe}, p.peer); err != nil {
 		t.Fatal(err)
 	}
 	p.prepare()
 	if p.server.Send(resend-1, p.packets[:]) != 0 {
 		t.Fatal("closing responded before the rate limit permitted it")
 	}
-	if err := p.server.Receive(resend, []Datagram{probe}); err != nil {
+	if err := p.server.receiveFrom(resend, []Datagram{probe}, p.peer); err != nil {
 		t.Fatal(err)
 	}
 	p.now = resend
@@ -232,5 +232,47 @@ func TestClosingFindsPeerCloseAfterAck(t *testing.T) {
 	p.client.findPeerClose(2, []byte{2, 0, 0, 0, 0, 0x1d, 0, 0})
 	if p.client.State() != Draining || p.client.Pending() || p.client.NextTimeout() != deadline {
 		t.Fatal("simultaneous close did not drain through the original closing deadline")
+	}
+}
+
+func TestEndpointRebinding(t *testing.T) {
+	for _, addr := range []string{"127.0.0.1:23456", "127.0.0.2:23456"} {
+		t.Run(addr, func(t *testing.T) {
+			p := newCorePair(t, true, DatagramSize, DatagramSize)
+			old := p.peer
+			p.peer = netip.MustParseAddrPort(addr)
+			p.now += 100000
+			p.client.probe, p.client.probeSpace = 1, 2
+			p.prepare()
+			if n := p.client.Send(p.now, p.packets[:]); n == 0 {
+				t.Fatal("missing authenticated packet")
+			}
+			packet := bytes.Clone(p.packets[0].Data)
+			packet[len(packet)-1] ^= 1
+			p.endpoint.Receive(p.now, []AddressedDatagram{{Datagram: Datagram{Data: packet}, Addr: p.peer}})
+			if p.endpoint.PeerAddress(p.server) != old {
+				t.Fatal("unauthenticated packet redirected the connection")
+			}
+			p.receiveServer(1)
+			if p.endpoint.PeerAddress(p.server) != p.peer || p.server.validated {
+				t.Fatal("new address did not enter path validation")
+			}
+			if (p.server.srtt == 0) != (old.Addr() != p.peer.Addr()) {
+				t.Fatal("RTT reset did not match the IP address change")
+			}
+			p.sendServer()
+			if !p.client.path.respond || p.server.sentBytes > 3*p.server.receivedBytes {
+				t.Fatal("server did not issue a challenge within the amplification limit")
+			}
+			p.sendClient()
+			if !p.server.validated {
+				t.Fatal("matching response did not validate the new address")
+			}
+			p.exchange() // Validate a full-sized probe if the first was small.
+			p.sendClient()
+			if p.server.path.probing {
+				t.Fatal("path validation did not finish")
+			}
+		})
 	}
 }

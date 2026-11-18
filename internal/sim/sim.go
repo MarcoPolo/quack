@@ -155,6 +155,7 @@ func (p *Pair) Download(payload, dst []byte) error {
 		return err
 	}
 	r := hq.Responder{Files: fstest.MapFS{"file": &fstest.MapFile{Data: payload}}}
+	defer r.Close()
 	n := 0
 	finished := false
 	for i := 0; i < 10000; i++ {

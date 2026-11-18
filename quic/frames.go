@@ -21,6 +21,9 @@ func (c *Conn) framesAt(i int, data []byte, early bool) (bool, error) {
 			continue
 		}
 		typ := r.v()
+		if typ != 0 && typ != 0x18 && typ != 0x1a && typ != 0x1b {
+			c.path.nonProbing = true
+		}
 		if early && (typ == 2 || typ == 3 || typ == 6 || typ == 7 || typ == 0x1a || typ == 0x1b || typ == 0x1e) {
 			return false, ErrProtocol
 		}
@@ -75,7 +78,7 @@ func (c *Conn) framesAt(i int, data []byte, early bool) (bool, error) {
 			p := r.take(n)
 			s := c.streamFor(id)
 			end := offset + uint64(len(p))
-			if r.bad || id%4 != 0 || end > c.streamCapacity {
+			if r.bad || id%4 != 0 || end > maxOffset {
 				return false, ErrProtocol
 			}
 			if s == nil {
@@ -100,7 +103,7 @@ func (c *Conn) framesAt(i int, data []byte, early bool) (bool, error) {
 				return false, ErrProtocol
 			}
 			if typ&1 != 0 {
-				if s.recv.n > 0 && s.recv.a[s.recv.n-1].end > end {
+				if s.recvHigh > end {
 					return false, ErrProtocol
 				}
 				s.finReceived = true
@@ -111,7 +114,7 @@ func (c *Conn) framesAt(i int, data []byte, early bool) (bool, error) {
 			}
 			if end > s.read {
 				start := max(offset, s.read)
-				copy(s.in[start:end], p[start-offset:])
+				ringWrite(s.in, start, p[start-offset:])
 			}
 		case typ == 0x10:
 			c.peerData = max(c.peerData, r.v())
@@ -153,8 +156,12 @@ func (c *Conn) framesAt(i int, data []byte, early bool) (bool, error) {
 			r.take(uint64(n[0]) + 16)
 		case typ == 0x19:
 			r.v()
-		case typ == 0x1a || typ == 0x1b:
-			r.take(8)
+		case typ == 0x1a:
+			c.receiveChallenge(r.take(8))
+		case typ == 0x1b:
+			if err := c.receivePathResponse(r.take(8)); err != nil {
+				return false, err
+			}
 		case typ == 7:
 			if c.server {
 				return false, ErrProtocol

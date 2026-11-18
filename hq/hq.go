@@ -4,6 +4,7 @@ package hq
 import (
 	"bytes"
 	"errors"
+	"io"
 	"io/fs"
 	"strings"
 
@@ -32,6 +33,7 @@ type requestState struct {
 	data         [MaxRequest]byte
 	n            int
 	active, done bool
+	file         fs.File
 }
 
 type Responder struct {
@@ -39,6 +41,7 @@ type Responder struct {
 	requests       []requestState
 	inlineRequests [quic.MaxConcurrentStreams]requestState
 	served         int
+	chunk          [32 << 10]byte
 }
 
 func (r *Responder) Step(c *quic.Conn) error {
@@ -52,6 +55,7 @@ func (r *Responder) Step(c *quic.Conn) error {
 	for i := range r.requests {
 		s := &r.requests[i]
 		if s.active && !c.StreamOpen(s.id) {
+			s.close()
 			*s = requestState{}
 		}
 	}
@@ -74,33 +78,64 @@ func (r *Responder) Step(c *quic.Conn) error {
 		if state.done {
 			continue
 		}
-		n, fin := c.Read(id, state.data[state.n:])
-		state.n += n
-		s := state.data[:state.n]
-		if !fin {
-			if len(s) == MaxRequest {
+		if state.file == nil {
+			n, fin := c.Read(id, state.data[state.n:])
+			state.n += n
+			request := state.data[:state.n]
+			if !fin {
+				if len(request) == MaxRequest {
+					return ErrRequest
+				}
+				continue
+			}
+			if !bytes.HasPrefix(request, []byte("GET /")) || !bytes.HasSuffix(request, []byte("\r\n")) {
 				return ErrRequest
 			}
-			continue
+			path := string(request[5 : len(request)-2])
+			if !fs.ValidPath(path) || strings.ContainsAny(path, "\r\n ") {
+				return ErrRequest
+			}
+			file, err := r.Files.Open(path)
+			if err != nil {
+				return err
+			}
+			state.file = file
 		}
-		if !bytes.HasPrefix(s, []byte("GET /")) || !bytes.HasSuffix(s, []byte("\r\n")) {
-			return ErrRequest
+		for credit := c.WriteCapacity(id); credit > 0; credit = c.WriteCapacity(id) {
+			n, err := state.file.Read(r.chunk[:min(credit, len(r.chunk))])
+			if err != nil && err != io.EOF {
+				return err
+			}
+			fin := err == io.EOF
+			if _, err := c.Write(id, r.chunk[:n], fin); err != nil {
+				return err
+			}
+			if fin {
+				state.close()
+				state.done = true
+				r.served++
+				break
+			}
+			if n == 0 {
+				return io.ErrNoProgress
+			}
 		}
-		path := string(s[5 : len(s)-2])
-		if !fs.ValidPath(path) || strings.ContainsAny(path, "\r\n ") {
-			return ErrRequest
-		}
-		data, err := fs.ReadFile(r.Files, path)
-		if err != nil {
-			return err
-		}
-		if _, err = c.Write(id, data, true); err != nil {
-			return err
-		}
-		state.done = true
-		r.served++
 	}
 	return nil
+}
+
+func (s *requestState) close() {
+	if s.file != nil {
+		s.file.Close()
+		s.file = nil
+	}
+}
+
+// Close releases files still open when a connection ends.
+func (r *Responder) Close() {
+	for i := range r.requests {
+		r.requests[i].close()
+	}
 }
 
 // Served returns the number of HQ request streams handled on this connection.

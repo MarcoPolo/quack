@@ -9,12 +9,13 @@ import (
 func TestSteadyStateAllocs(t *testing.T) {
 	for _, suite := range []uint16{tls.TLS_AES_128_GCM_SHA256, tls.TLS_AES_256_GCM_SHA384, tls.TLS_CHACHA20_POLY1305_SHA256} {
 		t.Run(tls.CipherSuiteName(suite), func(t *testing.T) {
+			const ringSize = 64 << 10
 			newPeer := func() *Conn {
 				c := &Conn{
 					ready: true, confirmed: true, validated: true, peerData: streamLimit, peerStream: streamLimit,
 					scratch:  make([]byte, DatagramSize),
 					peerBidi: 1, cwnd: 10 * DatagramSize, ssthresh: 1 << 30, recoveryStart: -1, cubicEpoch: -1,
-					idlePeriod: 30e9, idleAt: 30e9, streamCapacity: streamLimit, streamWindow: streamLimit, connWindow: streamLimit, localData: streamLimit,
+					idlePeriod: 30e9, idleAt: 30e9, streamCapacity: ringSize, streamWindow: ringSize, connWindow: streamLimit, localData: streamLimit,
 				}
 				c.streams = c.inlineStreams[:]
 				c.spaces[0].discarded = true
@@ -36,7 +37,10 @@ func TestSteadyStateAllocs(t *testing.T) {
 			var batch [8]Datagram
 			var ack [1]Datagram
 			var ackWire [DatagramSize]byte
-			payload := bytes.Repeat([]byte{7}, 950*5)
+			payload := make([]byte, 950*5)
+			for i := range payload {
+				payload[i] = byte(i % 251)
+			}
 			var read [950 * 5]byte
 			now := Time(1)
 			pump := func(drop bool) {

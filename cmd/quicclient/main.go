@@ -37,6 +37,7 @@ func main() {
 		fmt.Fprintln(os.Stderr, "usage: quicclient [options] https://host[:port]/file [more URLs at the same origin]")
 		flag.PrintDefaults()
 	}
+	multiconnect := flag.Bool("multiconnect", false, "fetch each URL sequentially on a separate connection")
 	session := flag.String("session", "", "use two connections with resumption or zerortt")
 	chacha := flag.Bool("chacha20", false, "offer only ChaCha20 for TLS 1.3")
 	trace := flag.Bool("trace", false, "log interop connection state")
@@ -60,7 +61,7 @@ func main() {
 		flag.Usage()
 		os.Exit(2)
 	}
-	if err := fetch(flag.Args(), *output, *outDir, *root, *insecure, *smallWindow, *session, *timeout, transport, options); err != nil {
+	if err := fetch(flag.Args(), *output, *outDir, *root, *insecure, *smallWindow, *multiconnect, *session, *timeout, transport, options); err != nil {
 		log.Fatal(err)
 	}
 }
@@ -120,7 +121,7 @@ func (f *outputFile) finish() error {
 	return f.close()
 }
 
-func fetch(targets []string, output, outDir, root string, insecure, smallWindow bool, session string, timeout time.Duration, transport quic.Config, options udp.FetchOptions) error {
+func fetch(targets []string, output, outDir, root string, insecure, smallWindow, multiconnect bool, session string, timeout time.Duration, transport quic.Config, options udp.FetchOptions) error {
 	u, authority, err := targetURL(targets[0])
 	if err != nil {
 		return err
@@ -169,11 +170,10 @@ func fetch(targets []string, output, outDir, root string, insecure, smallWindow 
 	} else {
 		local = netip.IPv6Unspecified()
 	}
-	sock, err := net.ListenUDP(network, net.UDPAddrFromAddrPort(netip.AddrPortFrom(local, 0)))
-	if err != nil {
-		return err
+	localAddr := net.UDPAddrFromAddrPort(netip.AddrPortFrom(local, 0))
+	if multiconnect && session != "" {
+		return fmt.Errorf("multiconnect and session are mutually exclusive")
 	}
-	defer sock.Close()
 	var dir *os.Root
 	if outDir != "" {
 		dir, err = os.OpenRoot(outDir)
@@ -213,6 +213,25 @@ func fetch(targets []string, output, outDir, root string, insecure, smallWindow 
 		transport.InitialMaxData = 64 << 10
 		transport.InitialMaxStreamData = 32 << 10
 	}
+	if multiconnect {
+		for i := range requests {
+			sock, err := net.ListenUDP(network, localAddr)
+			if err != nil {
+				return err
+			}
+			err = udp.FetchManyWithOptions(ctx, sock, addr, transport, requests[i:i+1], nil, options)
+			sock.Close()
+			if err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	sock, err := net.ListenUDP(network, localAddr)
+	if err != nil {
+		return err
+	}
+	defer sock.Close()
 	if session != "" {
 		if (session != "resumption" && session != "zerortt") || len(requests) < 2 {
 			return fmt.Errorf("session scenarios require resumption or zerortt and at least two URLs")

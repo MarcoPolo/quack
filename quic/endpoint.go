@@ -73,7 +73,7 @@ func (e *Endpoint) PeerAddress(c *Conn) netip.AddrPort {
 	if c.localLen == endpointCIDLen {
 		i := int(binary.BigEndian.Uint16(c.local[:2])) - 1
 		if i >= 0 && i < len(e.slots) && e.slots[i].conn == c {
-			return e.slots[i].route.addr
+			return c.path.peer
 		}
 	}
 	return netip.AddrPort{}
@@ -98,7 +98,7 @@ func (e *Endpoint) route(id []byte, addr netip.AddrPort) *Conn {
 		return nil
 	}
 	slot := &e.slots[i]
-	if slot.conn != nil && slot.route.addr == addr && equalCID(id, slot.conn.LocalID()) {
+	if slot.conn != nil && (slot.conn.path.peer == addr || slot.conn.confirmed) && equalCID(id, slot.conn.LocalID()) {
 		return slot.conn
 	}
 	return nil
@@ -143,19 +143,20 @@ func (e *Endpoint) destination(d AddressedDatagram) (*Conn, initialRoute, bool) 
 func (e *Endpoint) Receive(now Time, in []AddressedDatagram) {
 	var batch [endpointBatch]Datagram
 	var current *Conn
+	var source netip.AddrPort
 	n := 0
 	flush := func() {
 		if n != 0 {
-			current.Receive(now, batch[:n])
+			current.receiveFrom(now, batch[:n], source)
 			n = 0
 		}
 	}
 	for _, d := range in {
 		c, key, initial := e.destination(d)
-		if c != current || n == len(batch) {
+		if c != current || source != d.Addr || n == len(batch) {
 			flush()
 		}
-		current = c
+		current, source = c, d.Addr
 		switch {
 		case c != nil:
 			batch[n] = d.Datagram
@@ -195,7 +196,8 @@ func (e *Endpoint) accept(now Time, d AddressedDatagram, key initialRoute) {
 	if err != nil {
 		return
 	}
-	if err := c.Receive(now, []Datagram{d.Datagram}); err != nil || c.spaces[0].recv.n == 0 {
+	c.path.peer, c.path.random = d.Addr, e.config.Random
+	if err := c.receiveFrom(now, []Datagram{d.Datagram}, d.Addr); err != nil || c.spaces[0].recv.n == 0 {
 		c.Close()
 		return
 	}
@@ -263,7 +265,11 @@ func (e *Endpoint) Send(now Time, out []AddressedDatagram) int {
 		}
 		k := slot.conn.Send(now, b)
 		for i := range k {
-			out[n+i] = AddressedDatagram{b[i], slot.route.addr}
+			addr := b[i].pathAddr
+			if !addr.IsValid() {
+				addr = slot.conn.path.peer
+			}
+			out[n+i] = AddressedDatagram{b[i], addr}
 		}
 		n += k
 	}
