@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"origin.cursor.com/marcopolo/m-quic/quic"
 )
 
@@ -81,6 +83,14 @@ func TestLinuxSocketBatch(t *testing.T) {
 		}
 		verify(out)
 	})
+	t.Run("oversized_datagram", func(t *testing.T) {
+		good := []quic.Datagram{{Data: []byte("after EMSGSIZE")}}
+		out := append([]quic.Datagram{{Data: make([]byte, 65536)}}, good...)
+		if err := tx.send(out); err != nil {
+			t.Fatal(err)
+		}
+		verify(good)
+	})
 	t.Run("plain_fallback", func(t *testing.T) {
 		tx.gso, tx.sendBatch, rx.recvBatch = false, false, false
 		out := []quic.Datagram{{Data: []byte("plain UDP")}}
@@ -89,4 +99,53 @@ func TestLinuxSocketBatch(t *testing.T) {
 		}
 		verify(out)
 	})
+}
+
+func TestLinuxSocketPathMTU(t *testing.T) {
+	nic, err := net.InterfaceByName("lo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		network                         string
+		ip                              net.IP
+		level, discover, probe, headers int
+	}{
+		{"udp4", net.IPv4(127, 0, 0, 1), unix.IPPROTO_IP, unix.IP_MTU_DISCOVER, unix.IP_PMTUDISC_PROBE, 28},
+		{"udp6", net.IPv6loopback, unix.IPPROTO_IPV6, unix.IPV6_MTU_DISCOVER, unix.IPV6_PMTUDISC_PROBE, 48},
+	} {
+		t.Run(tc.network, func(t *testing.T) {
+			conn, err := net.ListenUDP(tc.network, &net.UDPAddr{IP: tc.ip})
+			if err != nil {
+				if tc.network == "udp6" {
+					t.Skipf("IPv6 loopback unavailable: %v", err)
+				}
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			peer := conn.LocalAddr().(*net.UDPAddr).AddrPort()
+			wire, err := newSocket(conn, unmap(peer))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer wire.close()
+			var mode int
+			var sockErr error
+			if err := wire.raw.Control(func(fd uintptr) {
+				mode, sockErr = unix.GetsockoptInt(int(fd), tc.level, tc.discover)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if sockErr != nil || mode != tc.probe {
+				t.Fatalf("MTU discovery mode %d, error %v; want %d", mode, sockErr, tc.probe)
+			}
+			mtu := nic.MTU
+			if tc.network == "udp4" {
+				mtu = min(mtu, 65535) // IPv4 Total Length includes the IP header.
+			}
+			if got, want := routeUDPPayload(conn, unmap(peer)), mtu-tc.headers; got != want {
+				t.Fatalf("route UDP payload %d; want %d", got, want)
+			}
+		})
+	}
 }
