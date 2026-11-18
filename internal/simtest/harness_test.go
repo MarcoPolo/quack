@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/tls"
 	"errors"
@@ -66,7 +67,7 @@ func startMServer(t *testing.T, conn net.PacketConn, tlsConfig *tls.Config, data
 	done := make(chan error, 1)
 	go func() {
 		files := fstest.MapFS{"file": &fstest.MapFile{Data: data}}
-		done <- udp.ServeWithEvents(ctx, conn, quic.Config{TLS: tlsConfig}, files, report)
+		done <- udp.ServeWithEvents(ctx, conn, quic.Config{TLS: tlsConfig, Random: rand.Reader, WallTime: time.Now()}, files, report)
 	}()
 	t.Cleanup(func() {
 		cancel()
@@ -131,7 +132,7 @@ func (h handshake) Established()   { h.result.confirmed = time.Now() }
 func fetchM(ctx context.Context, c net.PacketConn, tlsConfig *tls.Config, onRead func(int), report func(udp.ClientEvent)) transfer {
 	r := transfer{start: time.Now()}
 	w := download{result: &r, hash: sha256.New(), onRead: onRead}
-	r.err = udp.FetchManyWithOptions(ctx, c, serverAddr, quic.Config{TLS: tlsConfig},
+	r.err = udp.FetchManyWithOptions(ctx, c, serverAddr, quic.Config{TLS: tlsConfig, Random: rand.Reader, WallTime: time.Now()},
 		[]udp.Request{{Path: "/file", Destination: w, Complete: func() error {
 			r.end = time.Now()
 			return nil
