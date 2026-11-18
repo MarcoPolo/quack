@@ -2,53 +2,78 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"log"
 	"net"
 	"net/netip"
 	"net/url"
 	"os"
+	"path"
+	"strings"
 	"time"
 
 	"github.com/marco/quic/hq"
+	"github.com/marco/quic/quic"
 	"github.com/marco/quic/udp"
 )
 
 func main() {
 	output := flag.String("out", "-", "output file, or - for stdout")
+	outDir := flag.String("out-dir", "", "write responses under this directory using their URL paths")
+	smallWindow := flag.Bool("small-window", false, "start with 64 KiB connection and 32 KiB stream receive windows")
 	root := flag.String("ca", "", "PEM certificate authority file")
 	insecure := flag.Bool("insecure", false, "skip certificate verification")
 	timeout := flag.Duration("timeout", 30*time.Second, "transfer deadline")
 	flag.Usage = func() {
-		fmt.Fprintln(os.Stderr, "usage: quicclient [options] https://host[:port]/file")
+		fmt.Fprintln(os.Stderr, "usage: quicclient [options] https://host[:port]/file [more URLs at the same origin]")
 		flag.PrintDefaults()
 	}
 	flag.Parse()
-	if flag.NArg() != 1 {
+	if flag.NArg() == 0 || *outDir == "" && flag.NArg() != 1 || *outDir != "" && *output != "-" {
 		flag.Usage()
 		os.Exit(2)
 	}
-	if err := fetch(flag.Arg(0), *output, *root, *insecure, *timeout); err != nil {
+	if err := fetch(flag.Args(), *output, *outDir, *root, *insecure, *smallWindow, *timeout); err != nil {
 		log.Fatal(err)
 	}
 }
-func fetch(target, output, root string, insecure bool, timeout time.Duration) error {
+func targetURL(target string) (*url.URL, string, error) {
 	u, err := url.Parse(target)
 	if err != nil {
-		return err
+		return nil, "", err
 	}
 	if u.Scheme != "https" || u.Hostname() == "" || u.Path == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
-		return fmt.Errorf("expected an https URL with a hostname and path")
+		return nil, "", fmt.Errorf("expected an https URL with a hostname and path")
 	}
 	port := u.Port()
 	if port == "" {
 		port = "443"
 	}
-	peer, err := net.ResolveUDPAddr("udp", net.JoinHostPort(u.Hostname(), port))
+	return u, net.JoinHostPort(u.Hostname(), port), nil
+}
+func fetch(targets []string, output, outDir, root string, insecure, smallWindow bool, timeout time.Duration) error {
+	u, authority, err := targetURL(targets[0])
+	if err != nil {
+		return err
+	}
+	paths := make([]string, len(targets))
+	for i, target := range targets {
+		v, other, err := targetURL(target)
+		if err != nil {
+			return err
+		}
+		if !strings.EqualFold(authority, other) {
+			return fmt.Errorf("all URLs must use the same origin")
+		}
+		paths[i] = v.Path
+	}
+	peer, err := net.ResolveUDPAddr("udp", authority)
 	if err != nil {
 		return err
 	}
@@ -78,16 +103,49 @@ func fetch(target, output, root string, insecure bool, timeout time.Duration) er
 		return err
 	}
 	defer sock.Close()
-	var dst io.Writer = os.Stdout
-	if output != "-" {
-		f, err := os.Create(output)
+	var dir *os.Root
+	if outDir != "" {
+		dir, err = os.OpenRoot(outDir)
 		if err != nil {
 			return err
 		}
-		defer f.Close()
-		dst = f
+		defer dir.Close()
+	}
+	requests := make([]udp.Request, len(paths))
+	seen := make(map[string]bool, len(paths))
+	for i, p := range paths {
+		var dst io.Writer = os.Stdout
+		if dir != nil {
+			name := strings.TrimPrefix(p, "/")
+			if !fs.ValidPath(name) || name == "." || seen[name] {
+				return fmt.Errorf("invalid or duplicate output path %q", name)
+			}
+			seen[name] = true
+			if err := dir.MkdirAll(path.Dir(name), 0755); err != nil {
+				return err
+			}
+			f, err := dir.Create(name)
+			if err != nil {
+				return err
+			}
+			defer f.Close()
+			dst = f
+		} else if output != "-" {
+			f, err := os.Create(output)
+			if err != nil {
+				return err
+			}
+			defer f.Close()
+			dst = f
+		}
+		requests[i] = udp.Request{Path: p, Destination: dst}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	return udp.Fetch(ctx, sock, addr, cfg, u.Path, dst, nil)
+	transport := quic.Config{TLS: cfg, Random: rand.Reader, WallTime: time.Now()}
+	if smallWindow {
+		transport.InitialMaxData = 64 << 10
+		transport.InitialMaxStreamData = 32 << 10
+	}
+	return udp.FetchMany(ctx, sock, addr, transport, requests, nil)
 }

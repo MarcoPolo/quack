@@ -32,8 +32,9 @@ func New(clientTLS, serverTLS *tls.Config, obs [2]Observer) (*Pair, error) {
 		Observe:      obs,
 		serverConfig: quic.Config{TLS: serverTLS, Random: rand.New(rand.NewSource(2))},
 	}
+	cfg := quic.Config{TLS: clientTLS, Random: rand.New(rand.NewSource(1))}
 	p.begin(0)
-	c, err := quic.NewClient(quic.Config{TLS: clientTLS, Random: rand.New(rand.NewSource(1))})
+	c, err := quic.NewClient(cfg)
 	p.end(0)
 	p.Client = c
 	if err != nil {

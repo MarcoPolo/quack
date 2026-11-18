@@ -49,16 +49,13 @@ func newSocket(conn *net.UDPConn, peer netip.AddrPort) (*linuxSocket, error) {
 	var ipv6 bool
 	var familyKnown bool
 	if err := raw.Control(func(fd uintptr) {
-		addr, e := unix.Getsockname(int(fd))
+		addr, _ := unix.Getsockname(int(fd))
 		switch addr.(type) {
 		case *unix.SockaddrInet4:
 			familyKnown = true
 		case *unix.SockaddrInet6:
 			familyKnown = true
 			ipv6 = true
-		}
-		if e == nil && familyKnown {
-			s.gro = unix.SetsockoptInt(int(fd), unix.IPPROTO_UDP, unix.UDP_GRO, 1) == nil
 		}
 	}); err != nil || !familyKnown {
 		return s, nil
@@ -93,6 +90,9 @@ func newSocket(conn *net.UDPConn, peer netip.AddrPort) (*linuxSocket, error) {
 		s.gsoTo = &unix.SockaddrInet4{Port: int(peer.Port()), Addr: ip}
 	}
 	s.raw = raw
+	raw.Control(func(fd uintptr) {
+		s.gro = unix.SetsockoptInt(int(fd), unix.IPPROTO_UDP, unix.UDP_GRO, 1) == nil
+	})
 	s.sendBatch, s.recvBatch, s.gso = true, true, true
 	if s.gro {
 		for i := range s.groData {

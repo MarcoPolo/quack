@@ -150,10 +150,11 @@ func ServeOne(ctx context.Context, sock *net.UDPConn, tlsConfig *tls.Config, fil
 			return err
 		}
 		peer = unmap(peer)
+		cfg := quic.Config{TLS: tlsConfig, Random: rand.Reader, WallTime: time.Now()}
 		if obs != nil {
 			obs.Begin(Receive)
 		}
-		c, err := quic.NewServer(quic.Config{TLS: tlsConfig, Random: rand.Reader, WallTime: time.Now()}, first[:n])
+		c, err := quic.NewServer(cfg, first[:n])
 		if err == nil {
 			err = c.Receive(0, []quic.Datagram{{Data: first[:n]}})
 		}
@@ -188,11 +189,11 @@ func run(ctx context.Context, sock *net.UDPConn, peer netip.AddrPort, c *quic.Co
 	var in, out batch
 	established := false
 	peer = unmap(peer)
-	io, err := newSocket(sock, peer)
+	wire, err := newSocket(sock, peer)
 	if err != nil {
 		return err
 	}
-	defer io.close()
+	defer wire.close()
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -225,7 +226,7 @@ func run(ctx context.Context, sock *net.UDPConn, peer netip.AddrPort, c *quic.Co
 			if n == 0 {
 				break
 			}
-			if err := io.send(out.packets[:n]); err != nil {
+			if err := wire.send(out.packets[:n]); err != nil {
 				return err
 			}
 			if n < batchSize {
@@ -258,7 +259,7 @@ func run(ctx context.Context, sock *net.UDPConn, peer netip.AddrPort, c *quic.Co
 		if err := sock.SetReadDeadline(readDeadline(ctx, wake)); err != nil {
 			return err
 		}
-		n, err := io.receive(&in)
+		n, err := wire.receive(&in)
 		if isTimeout(err) {
 			continue
 		}
@@ -266,10 +267,11 @@ func run(ctx context.Context, sock *net.UDPConn, peer netip.AddrPort, c *quic.Co
 			return err
 		}
 		data := in.filter(n, peer)
+		now = quic.Time(time.Since(start))
 		if obs != nil {
 			obs.Begin(Receive)
 		}
-		err = c.Receive(quic.Time(time.Since(start)), data)
+		err = c.Receive(now, data)
 		if obs != nil {
 			obs.End(Receive)
 		}
