@@ -84,6 +84,7 @@ func (c *Conn) Close() error
 func (c *Conn) OpenStream() (uint64, error)
 func (c *Conn) Streams() iter.Seq[uint64]
 func (c *Conn) StreamOpen(id uint64) bool
+func (c *Conn) WriteCapacity(id uint64) int
 func (c *Conn) Write(id uint64, p []byte, fin bool) (int, error)
 func (c *Conn) Read(id uint64, p []byte) (int, bool)
 
@@ -152,7 +153,7 @@ The default eight slots bound simultaneous client-initiated bidirectional stream
 
 A slot lazily allocates two rings of 1 MiB each by default. Retiring a stream retains its rings for the next occupant. The write ring holds bytes from the contiguous acknowledgment offset through the application's write offset. Packet descriptors carry absolute offsets, and retransmissions skip bytes whose storage has already been released. The receive ring holds unread data within the advertised MAX_STREAM_DATA window. Reads advance that window and replenish the cumulative MAX_DATA window. Packet data crossing a ring boundary is copied in two spans. Initial receive windows can be reduced with `InitialMaxData` and `InitialMaxStreamData`, and `MaxStreamBytes` sets the ring capacity independently of stream length. Eight warmed default slots retain up to 16 MiB of backing storage. The HQ responder reads files in chunks as the write ring frees space, and the client writes contiguous data to its output as it arrives.
 
-Recovery applies packet and time thresholds, ACK delays, per-space PTO probes, and persistent congestion detection. CUBIC tracks slow start, multiplicative decrease, cubic growth, and the Reno estimate. ACKs cover received packet ranges rather than individual ACK-only packets. Acknowledgment of an ACK-bearing eliciting packet lets the receiver retire the acknowledged receive ranges. Pacing, adaptive reordering thresholds, and broader recovery conformance testing remain open.
+Recovery applies packet and time thresholds, ACK delays, per-space PTO probes, and persistent congestion detection. CUBIC tracks slow start, multiplicative decrease, cubic growth, and the Reno estimate. PTO probes rotate through outstanding packets so fragmented flights can recover without ACKs. ACKs cover received packet ranges rather than individual ACK-only packets. Acknowledgment of an ACK-bearing eliciting packet lets the receiver retire the acknowledged receive ranges. Pacing, adaptive reordering thresholds, and broader recovery conformance testing remain open.
 
 ## Timer and close model
 

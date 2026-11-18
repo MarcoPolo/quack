@@ -1,6 +1,30 @@
-# QUIC interoperability on loopback
+# QUIC interoperability
 
-The results below use local IPv4 UDP loopback. Official quic-interop-runner verification with Docker and the ns-3 network simulator remains outstanding.
+The local fixtures exercise IPv4 UDP loopback. The official runner uses Docker and the ns-3 simulator.
+
+## Official Docker runner
+
+The endpoint image was built on November 18, 2026 at `184dfa9110ce3e58fa66fba15b16b504e50fce43`. The runner checkout was `f4d1e9350e24e394cf0d795908a1ef4a041e4a77` with local implementation image mappings for m-quic and quicly. The wrapper runs one matrix at a time because the simulator and endpoint container names are shared.
+
+| Docker image | Digest | Version or role |
+| --- | --- | --- |
+| `m-quic:local` | `sha256:5d926b2c8a2d64ac32c7d5a624938e8ea5e88745fa23db0955f99b7fcca00c43` | m-quic `184dfa9110ce3e58fa66fba15b16b504e50fce43` |
+| `martenseemann/quic-go-interop:latest` | `sha256:158b31de1175bd79e639b71fc993948a10fcf6eebec872da0ae479bb4258a3bb` | quic-go `12625b6bba51acce92e0809a91f0d7cd94fa2ede` from the image's `commit.txt` |
+| `stammw/quinn-interop:latest` | `sha256:5205c84e200ef1a999be602ed6eeec9a216f25ce27d5eac690fa1540ec73f355` | Quinn 0.11.4 and quinn-proto 0.11.7 from the image's client binary |
+| `quicly-interop-local:latest` | `sha256:783058aef243df6392c474c9ad0b01d2d164dc23756b942206f6eec6009a726e` | quicly `e3aa7e94d31118765e712c67af638e4299fee557` rebuilt against OpenSSL 3 |
+| `qir-env:latest` | `sha256:fec4bda2d2b2b3dbb353679e7bdb9e4d412d2f413997639bc49c28b55e437563` | Docker runner environment |
+| `martenseemann/quic-network-simulator:latest` | `sha256:c23d82a55caffe681b1bdae65d4d30d23e1283141a414a7f02ee56cf15f9c6b9` | ns-3 simulator |
+| `martenseemann/quic-interop-iperf-endpoint:latest` | `sha256:cb50cc8019d45d9cad5faecbe46a3c21dd5e871949819a5175423755a9045106` | TCP CUBIC background flow endpoint |
+
+```sh
+sudo docker build -t m-quic:local /workspace/quic
+/workspace/qir-env/run.sh -s m-quic -c m-quic,quic-go,quinn,quicly -l /workspace/quic-logs/qir/final-srv -j /workspace/quic-logs/qir/final-srv.json -m
+/workspace/qir-env/run.sh -s quic-go,quinn,quicly -c m-quic -l /workspace/quic-logs/qir/final-cli -j /workspace/quic-logs/qir/final-cli.json -m
+```
+
+The runner mounts `/logs` and sets `SSLKEYLOGFILE=/logs/keys.log` in both roles. Local loopback checks and official packet captures verified key logs from both m-quic roles.
+
+`✓` denotes success, `?` denotes unsupported, and `✕` denotes failure. The test abbreviations are H (handshake), DC (data transfer and clean close), LR (long RTT), C20 (ChaCha20), M (multiplexing), S (Retry), R (resumption), Z (0-RTT), 3 (HTTP/3), B (blackhole), U (key update), E (ECN), A (anti-amplification), L1 (handshake loss), L2 (transfer loss), C1 (handshake corruption), C2 (transfer corruption), 6 (IPv6), V2 (compatible v2 negotiation), BP (port rebinding), BA (address rebinding), and CM (active migration). G measures goodput and C measures goodput with competing TCP CUBIC traffic. The runner expresses the two measurements as the mean and sample standard deviation of five runs in kbps.
 
 ## Run locally
 
