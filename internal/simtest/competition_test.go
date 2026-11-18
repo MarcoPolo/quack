@@ -43,9 +43,10 @@ func splitServer(t *testing.T, physical net.PacketConn, peers [2]netip.AddrPort)
 				done <- err
 				return
 			}
-			for i, peer := range peers {
-				if from.(*net.UDPAddr).AddrPort().Addr().Unmap() == peer.Addr() &&
-					from.(*net.UDPAddr).Port == int(peer.Port()) {
+			source := from.(*net.UDPAddr).AddrPort()
+			peer := netip.AddrPortFrom(source.Addr().Unmap(), source.Port())
+			for i, expected := range peers {
+				if peer == expected {
 					if _, err := ingress[i].WriteTo(buf[:n], physical.LocalAddr()); err != nil {
 						done <- err
 						return

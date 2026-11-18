@@ -47,16 +47,25 @@ func TestImpairment(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				clientTLS, serverTLS, data := workload(t, 1)
 				n := newNetwork(30 * time.Millisecond)
+				var overtakes int
 				if c.jitter {
 					var packets int
+					var latestDelivery time.Time
 					n.LatencyFunc = func(p *simnet.Packet) time.Duration {
-						if p.From.String() == serverAddr.String() {
+						delay := 15 * time.Millisecond
+						if p.From.(*net.UDPAddr).Port == int(serverAddr.Port()) {
 							packets++
 							if packets%23 == 0 {
-								return 22 * time.Millisecond
+								delay += 7 * time.Millisecond
+							}
+							delivery := time.Now().Add(delay)
+							if delivery.Before(latestDelivery) {
+								overtakes++
+							} else {
+								latestDelivery = delivery
 							}
 						}
-						return 15 * time.Millisecond
+						return delay
 					}
 				}
 				server := &droppingConn{
@@ -84,6 +93,12 @@ func TestImpairment(t *testing.T) {
 				}
 				if c.burst && server.dropped != 12 {
 					t.Fatalf("dropped %d in burst, want 12", server.dropped)
+				}
+				if c.jitter {
+					if overtakes == 0 {
+						t.Fatal("jitter did not cause packet reordering")
+					}
+					t.Logf("%d datagrams scheduled ahead of earlier datagrams", overtakes)
 				}
 				t.Logf("dropped datagrams: server %d, client %d", server.dropped, client.dropped)
 			})

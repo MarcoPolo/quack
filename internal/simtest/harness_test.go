@@ -45,10 +45,10 @@ func endpoint(n *simnet.Simnet, addr netip.AddrPort, up, down simnet.LinkSetting
 
 var fastLink = simnet.LinkSettings{BitsPerSecond: 1000 * mbps}
 
-type packetConn struct{ net.PacketConn }
+type packetConn struct{ *simnet.SimConn }
 
 func (c packetConn) ReadFrom(b []byte) (int, net.Addr, error) {
-	n, addr, err := c.PacketConn.ReadFrom(b)
+	n, addr, err := c.SimConn.ReadFrom(b)
 	if errors.Is(err, simnet.ErrDeadlineExceeded) {
 		err = os.ErrDeadlineExceeded
 	}
