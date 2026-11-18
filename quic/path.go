@@ -27,6 +27,9 @@ type pathState struct {
 	recoveryPN             uint64
 }
 
+// PathValidated reports whether the current peer path has been fully validated.
+func (c *Conn) PathValidated() bool { return c.validated && !c.path.probing }
+
 func (c *Conn) changePeer() {
 	p := &c.path
 	if c.validated && !p.probing {

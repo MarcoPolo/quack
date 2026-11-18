@@ -23,6 +23,8 @@ func Serve(ctx context.Context, sock net.PacketConn, cfg quic.Config, files fs.F
 // ServerEvent describes a change in the observed connection state.
 type ServerEvent struct {
 	PLPMTU                int
+	PeerAddress           netip.AddrPort
+	PathValidated         bool
 	ID                    string
 	Version               uint32
 	Streams               int
@@ -130,7 +132,7 @@ func serve(ctx context.Context, sock net.PacketConn, cfg quic.Config, files fs.F
 				if entry.id == "" {
 					entry.id = string(c.LocalID())
 				}
-				event := ServerEvent{ID: entry.id, Version: c.Version(), PLPMTU: c.PLPMTU(), Retry: c.RetryValidated(), State: c.State(), Session: c.SessionInfo(), Confirmed: c.Confirmed(), KeyUpdated: c.KeyUpdateConfirmed()}
+				event := ServerEvent{PeerAddress: endpoint.PeerAddress(c), PathValidated: c.PathValidated(), ID: entry.id, Version: c.Version(), PLPMTU: c.PLPMTU(), Retry: c.RetryValidated(), State: c.State(), Session: c.SessionInfo(), Confirmed: c.Confirmed(), KeyUpdated: c.KeyUpdateConfirmed()}
 				if r != nil {
 					event.Streams = r.Served()
 				}
