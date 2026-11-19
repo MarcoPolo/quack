@@ -59,7 +59,7 @@ Test abbreviations: M multiplexing, Z zerortt, R resumption, S retry, A amplific
 
 M / nofile: on our VMs every container got `ulimit -n` = 1024 (docker default). Clients and servers that keep one fd per file fail at about 1016 streams: the ngtcp2 server returns 404 from stream 4060, the mvfst client can't create output files, and the quiche client panics with EMFILE. This is an environment issue. Reruns with daemon `default-ulimits nofile=1048576`: see "M reruns".
 
-### Fix status (2026-11-19, 14:17 PST, origin/main was 937415f; stage4 7e795f7 pending push)
+### Fix status (2026-11-19, 14:38 PST, origin/main fa7851d; stage5 a33c692 pending push)
 
 | Bug | Commit | Status |
 |---|---|---|
@@ -77,7 +77,12 @@ M / nofile: on our VMs every container got `ulimit -n` = 1024 (docker default). 
 | B. STOP_SENDING / RESET_STREAM per stream | e21cc03 | fixed, in stage4 |
 | D. peer NEW_CONNECTION_ID / RETIRE + TP 0x0e | 66bcbcd | fixed, in stage4 (unified with client CID issuance) |
 | E. specific transport + TLS close codes | 7e795f7 | fixed, in stage4 |
-| kwik Pattern B (Finished PTO ~46 s) | e6d6fe8 | fixed: reseed RTT on Initial discard, early Finished retry; L1+C1+A pass 5/5 on st4 |
+| kwik Pattern B (Finished PTO ~46 s) | e6d6fe8 | fixed: reseed RTT on Initial discard, early Finished retry; L1+C1+A pass 5/5 on st4; quicly L1 A/B 7e795f7 5/5 vs 8444572 5/5 (no regression) |
+| F. Stateless Reset detection | b905638 | fixed (local; VM regression running): TP 0x02 + NEW_CONNECTION_ID tokens, constant-time compare, draining |
+| G. client Version Negotiation | 3bf37be | fixed (local; VM regression running): abandon on no common version; v1↔v2 switch once |
+| AEAD usage limits / auto key update | f108e55 | fixed (local; VM regression running): update with 2^16 headroom; else AEAD_LIMIT_REACHED 0x0f |
+| #107 revalidate previous path | 4269d00 | fixed (local; VM regression running): PATH_CHALLENGE on old path; fallback only after a response |
+| #106 failed path validation, no fallback | a33c692 | fixed (local; VM regression running): silent discard, ErrPathValidation |
 
 Short regression with image 8444572 (relands + BUG#1 + BUG#2): the m-quic client against quic-go, quinn and quicly servers passes everything (V2/Z unsupported). The m-quic server against m-quic, quic-go, quinn and quicly clients shows no new failures. The quinn client L1 failure is a known flake that also failed 2/3 at 3f2d754, and quinn V2 is a known artifact.
 
