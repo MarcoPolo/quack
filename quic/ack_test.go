@@ -7,6 +7,122 @@ import (
 	"testing"
 )
 
+func TestACKOnlyStreamReceiverPingsOncePerRTT(t *testing.T) {
+	const step, rtt = 5 * recoveryMS, 20 * recoveryMS
+	p := newCorePair(t, false, DatagramSize, DatagramSize)
+	c, server := p.client, p.server
+	id, err := c.OpenStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Write(id, []byte("GET /file\r\n"), true); err != nil {
+		t.Fatal(err)
+	}
+	p.sendClient()
+	if _, err := server.Write(id, make([]byte, 128<<10), false); err != nil {
+		t.Fatal(err)
+	}
+	c.srtt, c.minRTT = rtt, rtt
+	server.srtt, server.minRTT = rtt, rtt
+	p.now += rtt
+
+	// Client ACKs travel back to the server and can be acknowledged by
+	// stream data that reaches the client one round trip later.
+	var acks [rtt / step]Datagram
+	var wire [len(acks)][DatagramSize]byte
+	space := &c.spaces[2]
+	var lastPing Time
+	for window := range 8 {
+		pings := 0
+		for slot := range acks {
+			serverNow := p.now - rtt/2
+			ack := acks[slot : slot+1]
+			if ack[0].Data != nil {
+				if err := server.Receive(serverNow, ack); err != nil {
+					t.Fatal(err)
+				}
+			}
+			p.prepare()
+			if n := server.Send(serverNow, p.packets[:2]); n != 2 {
+				t.Fatalf("server sent %d stream packets, want 2", n)
+			}
+			if err := c.Receive(p.now, p.packets[:2]); err != nil {
+				t.Fatal(err)
+			}
+			ack[0].Data = wire[slot][:0]
+			pn, flight := space.next, c.inFlight
+			if n := c.Send(p.now, ack); n != 1 || space.previous(pn).ackThrough == 0 {
+				t.Fatal("missing stream ACK")
+			}
+			if space.previous(pn).eliciting {
+				pings++
+				packet := space.sent[space.active-1]
+				if packet.body.kind != 1 || c.inFlight-flight != len(ack[0].Data) {
+					t.Fatal("ACK did not carry an in-flight PING")
+				}
+				if lastPing != 0 && p.now-lastPing < rtt {
+					t.Fatalf("PINGs %v ns apart, want at least one RTT", p.now-lastPing)
+				}
+				lastPing = p.now
+			}
+			p.now += step
+		}
+		if pings < 1 || pings > 2 {
+			t.Fatalf("RTT window %d had %d ack-eliciting ACKs, want 1 or 2", window, pings)
+		}
+	}
+}
+
+func TestClientProbesStalledResponse(t *testing.T) {
+	p := newCorePair(t, false, DatagramSize, DatagramSize)
+	c, server := p.client, p.server
+	id, err := c.OpenStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Write(id, []byte("GET /file\r\n"), true); err != nil {
+		t.Fatal(err)
+	}
+	p.sendClient()
+	p.now += localMaxAckDelay
+	p.sendServer()
+	if c.inFlight != 0 {
+		t.Fatal("request is still in flight")
+	}
+	at := p.now + c.ptoPeriod(2)
+	if got := c.NextTimeout(); got != at {
+		t.Fatalf("stall probe deadline = %d, want %d", got, at)
+	}
+	p.prepare()
+	if c.Send(at-1, p.packets[:]) != 0 {
+		t.Fatal("sent before a PTO of silence")
+	}
+	p.now = at
+	before := c.idleAt
+	c.HandleTimeout(at)
+	p.sendClient()
+	s := &c.spaces[2]
+	if s.active != 1 || s.sent[0].body.kind != 1 || c.inFlight == 0 || c.idleAt <= before {
+		t.Fatal("missing in-flight PING or idle timer restart")
+	}
+	p.now += localMaxAckDelay
+	p.sendServer()
+	p.prepare()
+	if c.inFlight != 0 || c.Send(p.now, p.packets[:]) != 0 {
+		t.Fatal("ACK of the PING triggered a send")
+	}
+	if _, err := server.Write(id, []byte("done"), true); err != nil {
+		t.Fatal(err)
+	}
+	p.sendServer()
+	p.now += localMaxAckDelay
+	p.sendClient()
+	// The complete FIN suppresses liveness probes even before Read retires the stream.
+	if c.inFlight != 0 || c.NextTimeout() != c.idleAt {
+		t.Fatal("liveness probe remained armed after the response completed")
+	}
+}
+
 func TestApplicationACKScheduling(t *testing.T) {
 	for _, tc := range []struct {
 		name      string

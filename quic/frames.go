@@ -3,12 +3,14 @@ package quic
 import "encoding/binary"
 
 func (c *Conn) frames(i int, data []byte) (bool, error) {
-	return c.framesAt(i, data, false, 0)
+	eliciting, err := c.framesAt(i, data, false, 0)
+	return eliciting != 0, err
 }
 
-func (c *Conn) framesAt(i int, data []byte, early bool, localSequence uint64) (bool, error) {
+// framesAt returns the highest ack-eliciting frame type, or zero for a non-ack-eliciting packet.
+func (c *Conn) framesAt(i int, data []byte, early bool, localSequence uint64) (uint64, error) {
 	r := reader{b: data}
-	eliciting := false
+	var eliciting uint64
 	firstChallenge := true
 	for len(r.b) > 0 && !r.bad {
 		if r.b[0] == 0 {
@@ -26,22 +28,22 @@ func (c *Conn) framesAt(i int, data []byte, early bool, localSequence uint64) (b
 			c.path.nonProbing = true
 		}
 		if early && (typ == 2 || typ == 3 || typ == 6 || typ == 7 || typ == 0x1a || typ == 0x1b || typ == 0x1e) {
-			return false, ErrProtocol
+			return 0, ErrProtocol
 		}
 		switch {
 		case typ == 0:
 			continue
 		case typ == 2 || typ == 3:
 			if err := c.acknowledge(i, &r, typ == 3); err != nil {
-				return false, err
+				return 0, err
 			}
 			continue
 		case typ == 0x1c || typ == 0x1d:
 			c.receiveClose(i, typ, &r)
 			if r.bad {
-				return false, ErrProtocol
+				return 0, ErrProtocol
 			}
-			return false, nil
+			return 0, nil
 		case typ == 1:
 		case typ == 6:
 			offset := r.v()
@@ -49,7 +51,7 @@ func (c *Conn) framesAt(i int, data []byte, early bool, localSequence uint64) (b
 			s := &c.spaces[i]
 			end := offset + uint64(len(p))
 			if r.bad || end > cryptoLimit || !s.cryptoRanges.add(offset, end) {
-				return false, ErrProtocol
+				return 0, ErrProtocol
 			}
 			if end > s.cryptoRead {
 				start := max(offset, s.cryptoRead)
@@ -57,15 +59,15 @@ func (c *Conn) framesAt(i int, data []byte, early bool, localSequence uint64) (b
 			}
 			if until := s.cryptoRanges.contiguous(); until > s.cryptoRead {
 				if err := c.tls.HandleData(levels[i], s.cryptoIn[s.cryptoRead:until]); err != nil {
-					return false, err
+					return 0, err
 				}
 				s.cryptoRead = until
 				if err := c.tlsEvents(); err != nil {
-					return false, err
+					return 0, err
 				}
 			}
 		case i != 2:
-			return false, ErrProtocol
+			return 0, ErrProtocol
 		case typ >= 8 && typ <= 15:
 			id := r.v()
 			var offset uint64
@@ -80,38 +82,38 @@ func (c *Conn) framesAt(i int, data []byte, early bool, localSequence uint64) (b
 			s := c.streamFor(id)
 			end := offset + uint64(len(p))
 			if r.bad || id%4 != 0 || end > maxOffset {
-				return false, ErrProtocol
+				return 0, ErrProtocol
 			}
 			if s == nil {
 				if c.retired.contains(id / 4) {
 					break
 				}
 				if !c.server || id/4 >= c.localBidi || end > c.streamWindow {
-					return false, ErrProtocol
+					return 0, ErrProtocol
 				}
 				s = c.initStream(id)
 				if s == nil {
-					return false, ErrProtocol
+					return 0, ErrProtocol
 				}
 			}
 			delta := max(end, s.recvHigh) - s.recvHigh
 			if end > s.localLimit || delta > c.localData-c.recvTotal {
-				return false, ErrProtocol
+				return 0, ErrProtocol
 			}
 			c.recvTotal += delta
 			s.recvHigh += delta
 			if s.finReceived && (end > s.final || typ&1 != 0 && end != s.final) {
-				return false, ErrProtocol
+				return 0, ErrProtocol
 			}
 			if typ&1 != 0 {
 				if s.recvHigh > end {
-					return false, ErrProtocol
+					return 0, ErrProtocol
 				}
 				s.finReceived = true
 				s.final = end
 			}
 			if !s.recv.add(offset, end) {
-				return false, ErrProtocol
+				return 0, ErrProtocol
 			}
 			if end > s.read {
 				start := max(offset, s.read)
@@ -128,7 +130,7 @@ func (c *Conn) framesAt(i int, data []byte, early bool, localSequence uint64) (b
 		case typ == 0x12:
 			n := r.v()
 			if n > maxStreamCount {
-				return false, ErrProtocol
+				return 0, ErrProtocol
 			}
 			if !c.server && n > c.peerBidi {
 				c.peerBidi = n
@@ -137,7 +139,7 @@ func (c *Conn) framesAt(i int, data []byte, early bool, localSequence uint64) (b
 		case typ == 0x16:
 			n := r.v()
 			if n > c.localBidi {
-				return false, ErrProtocol
+				return 0, ErrProtocol
 			}
 			if n < c.localBidi {
 				c.advertiseBidi = true
@@ -160,16 +162,16 @@ func (c *Conn) framesAt(i int, data []byte, early bool, localSequence uint64) (b
 			r.v()
 			n := r.take(1)
 			if n == nil || n[0] == 0 || n[0] > 20 {
-				return false, ErrProtocol
+				return 0, ErrProtocol
 			}
 			r.take(uint64(n[0]) + 16)
 		case typ == 0x19:
 			sequence := r.v()
 			if i != 2 || r.bad {
-				return false, ErrProtocol
+				return 0, ErrProtocol
 			}
 			if err := c.retireClientCID(sequence, localSequence); err != nil {
-				return false, err
+				return 0, err
 			}
 		case typ == pathChallengeType:
 			c.receiveChallenge(r.take(8), firstChallenge)
@@ -178,23 +180,23 @@ func (c *Conn) framesAt(i int, data []byte, early bool, localSequence uint64) (b
 			c.receivePathResponse(r.take(8))
 		case typ == 7:
 			if c.server {
-				return false, ErrProtocol
+				return 0, ErrProtocol
 			}
 			r.take(r.v())
 		case typ == 0x1e:
 			if c.server {
-				return false, ErrProtocol
+				return 0, ErrProtocol
 			}
 			c.confirmed = true
 			c.peerValidated = true
 			c.discard(1)
 		default:
-			return false, ErrProtocol
+			return 0, ErrProtocol
 		}
-		eliciting = true
+		eliciting = max(eliciting, typ)
 	}
 	if r.bad {
-		return false, ErrProtocol
+		return 0, ErrProtocol
 	}
 	return eliciting, nil
 }

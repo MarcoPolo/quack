@@ -3,10 +3,11 @@ package quic
 import "math"
 
 const (
-	packetThreshold    = 3
-	maxPacketThreshold = 12
-	timeThreshold      = 9 // Eighths of an RTT.
-	maxTimeThreshold   = 16
+	initialRTT         Time = 333e6
+	packetThreshold         = 3
+	maxPacketThreshold      = 12
+	timeThreshold           = 9 // Eighths of an RTT.
+	maxTimeThreshold        = 16
 )
 
 // RecoveryStats reports cumulative loss-recovery events for a connection.
@@ -162,7 +163,7 @@ func (c *Conn) acknowledge(i int, r *reader, ecn bool) error {
 		s.oldestPN = ackThrough
 		s.recv.discardBefore(ackThrough)
 		if s.largestEliciting <= s.oldestPN {
-			s.ack, s.ackCount = false, 0
+			s.ack, s.ackCount, s.ackHasNonPing = false, 0, false
 		}
 	}
 	s.largestAck = max(s.largestAck, largest+1)
@@ -475,13 +476,28 @@ func (c *Conn) persistentCongestion(s *space) {
 func (c *Conn) ptoPeriod(i int) Time {
 	srtt, rttvar := c.srtt, c.rttvar
 	if srtt == 0 {
-		srtt, rttvar = 333e6, 166500000
+		srtt, rttvar = initialRTT, initialRTT/2
 	}
 	period := srtt + max(4*rttvar, 1e6)
 	if i == 2 {
 		period += c.maxAckDelay
 	}
 	return period
+}
+
+func (c *Conn) livenessTimeout() Time {
+	if c.server || !c.confirmed || c.inFlight != 0 || c.now >= c.idleAt {
+		return Never
+	}
+	// RFC 9000 §10.1.2. A client waiting for a response may have no
+	// outstanding packets to arm recovery if the server stops reaching it.
+	for i := range c.streams {
+		s := &c.streams[i]
+		if s.opened && (s.sent != 0 || s.finSent) && (!s.finReceived || s.recv.contiguous() < s.final) {
+			return max(c.lastReceive, c.spaces[2].lastEliciting) + c.ptoPeriod(2)
+		}
+	}
+	return Never
 }
 
 func (c *Conn) awaitingPeerValidation() bool {
@@ -544,9 +560,12 @@ func (c *Conn) deadline() (Time, int, bool) {
 func (c *Conn) NextTimeout() Time {
 	deadline, _, _ := c.deadline()
 	if c.close.state == Active {
+		liveness := c.livenessTimeout()
 		if c.pacingBlocked {
+			liveness = max(liveness, c.pacing.next)
 			deadline = min(deadline, c.pacing.next)
 		}
+		deadline = min(deadline, liveness)
 		// Only application ACKs can be delayed.
 		s := &c.spaces[2]
 		// An ACK blocked by amplification must wait for receive credit or

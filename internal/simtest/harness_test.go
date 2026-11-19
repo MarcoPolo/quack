@@ -147,8 +147,13 @@ func newQTransport(c net.PacketConn) *qgo.Transport {
 
 func startQServer(t *testing.T, c net.PacketConn, tlsConfig *tls.Config, data []byte) {
 	t.Helper()
+	startQServerWithConfig(t, c, tlsConfig, data, nil)
+}
+
+func startQServerWithConfig(t *testing.T, c net.PacketConn, tlsConfig *tls.Config, data []byte, cfg *qgo.Config) {
+	t.Helper()
 	tr := newQTransport(c)
-	l, err := tr.Listen(tlsConfig, nil)
+	l, err := tr.Listen(tlsConfig, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}

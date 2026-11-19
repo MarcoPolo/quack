@@ -4,6 +4,7 @@ import (
 	"context"
 	"net"
 	"net/netip"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -11,6 +12,9 @@ import (
 	"origin.cursor.com/marcopolo/m-quic/udp"
 
 	"github.com/marcopolo/simnet"
+	qgo "github.com/quic-go/quic-go"
+	"github.com/quic-go/quic-go/qlog"
+	"github.com/quic-go/quic-go/qlogwriter"
 )
 
 // The fetch loop owns this wrapper. It switches sockets from the response
@@ -20,6 +24,101 @@ type rebindingConn struct{ net.PacketConn }
 func (c *rebindingConn) rebind(next net.PacketConn) {
 	c.PacketConn.Close()
 	c.PacketConn = next
+}
+
+// Keep the server from validating the new binding until it decodes an
+// ack-eliciting packet on that path. Packets to the old port go to the closed
+// socket normally.
+type ackElicitingRebind struct {
+	net.PacketConn
+	next    *net.UDPAddr
+	mu      sync.Mutex
+	held    []byte
+	allowed time.Time
+}
+
+func (c *ackElicitingRebind) WriteTo(b []byte, addr net.Addr) (int, error) {
+	c.mu.Lock()
+	if c.allowed.IsZero() && addr.(*net.UDPAddr).AddrPort() == c.next.AddrPort() {
+		c.held = append(c.held[:0], b...)
+		c.mu.Unlock()
+		return len(b), nil
+	}
+	c.mu.Unlock()
+	return c.PacketConn.WriteTo(b, addr)
+}
+
+type rebindTrace struct {
+	t      *testing.T
+	server *ackElicitingRebind
+}
+
+func (r rebindTrace) AddProducer() qlogwriter.Recorder { return r }
+func (r rebindTrace) Close() error                     { return nil }
+
+func (r rebindTrace) RecordEvent(event qlogwriter.Event) {
+	p, ok := event.(qlog.PacketReceived)
+	// A nonempty tuple identifies the alternate path before validation.
+	if !ok || p.Header.PacketType != qlog.PacketType1RTT || p.Tuple == "" {
+		return
+	}
+	for _, f := range p.Frames {
+		// The trace omits PADDING.
+		switch f.Frame.(type) {
+		case *qlog.AckFrame, *qlog.ConnectionCloseFrame:
+			continue
+		}
+		c := r.server
+		c.mu.Lock()
+		if c.allowed.IsZero() {
+			c.allowed = time.Now()
+		}
+		held := c.held
+		c.held = nil
+		c.mu.Unlock()
+		if len(held) != 0 {
+			if _, err := c.PacketConn.WriteTo(held, c.next); err != nil {
+				r.t.Errorf("sending held path validation packet: %v", err)
+			}
+		}
+		return
+	}
+}
+
+func TestRebindingRequiresAckElicitingPacket(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clientTLS, serverTLS, data := workload(t, 2)
+		n := newNetwork(30 * time.Millisecond)
+		old, next := clientAddr(9000), clientAddr(9001)
+		server := &ackElicitingRebind{
+			PacketConn: packetConn{endpoint(n, serverAddr, simnet.LinkSettings{BitsPerSecond: 10 * mbps}, fastLink)},
+			next:       net.UDPAddrFromAddrPort(next),
+		}
+		client := &rebindingConn{packetConn{endpoint(n, old, fastLink, fastLink)}}
+		startNetwork(t, n)
+		defer client.Close()
+		startQServerWithConfig(t, server, serverTLS, data, &qgo.Config{
+			Tracer: func(context.Context, bool, qgo.ConnectionID) qlogwriter.Trace { return rebindTrace{t, server} },
+		})
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		var switched time.Time
+		r := fetchM(ctx, client, clientTLS, func(loaded int) {
+			// Switch well before the client needs to send flow control updates.
+			if loaded >= len(data)/8 && switched.IsZero() {
+				switched = time.Now()
+				client.rebind(packetConn{endpoint(n, next, fastLink, fastLink)})
+			}
+		}, nil)
+		r.check(t, data)
+		server.mu.Lock()
+		allowed := server.allowed
+		server.mu.Unlock()
+		if switched.IsZero() || !allowed.After(switched) || !allowed.Before(r.end) {
+			t.Fatalf("NAT changed at %v, eliciting packet arrived at %v, FIN at %v", switched, allowed, r.end)
+		}
+		t.Logf("server received an ack-eliciting packet %v after rebinding", allowed.Sub(switched))
+	})
 }
 
 func TestRebinding(t *testing.T) {

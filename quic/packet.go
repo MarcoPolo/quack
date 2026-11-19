@@ -236,6 +236,7 @@ func (c *Conn) receivePacket(b []byte, ecn ECN, receivedAt Time) (int, error) {
 		c.versions.alternateRX = packetKey{}
 	}
 	c.resetIdle()
+	c.lastReceive = c.now
 	c.sentSinceReceive = false
 	if pn >= expected {
 		s.largestReceivedAt = receivedAt
@@ -267,8 +268,9 @@ func (c *Conn) receivePacket(b []byte, ecn ECN, receivedAt Time) (int, error) {
 		if ecn >= ECT1 && ecn <= CE {
 			s.receivedECN[ecn]++
 		}
-		if eliciting && pn >= s.oldestPN && err == nil {
+		if eliciting != 0 && pn >= s.oldestPN && err == nil {
 			s.largestEliciting = max(s.largestEliciting, pn+1)
+			s.ackHasNonPing = s.ackHasNonPing || eliciting > 1
 			s.scheduleACK(c.now, i != 2 || !confirmed || pn != expected || ecn == CE)
 		}
 	}
@@ -462,6 +464,10 @@ func (c *Conn) sendPacket(i int, b []byte, mtuProbe bool, pathFrames []byte, pro
 		if canSend {
 			budget := cap(b) - len(b) - 16
 			body = c.nextSegment(i, probing, uint64(budget))
+			if body.kind == 0 && i == 2 && c.confirmed && !early &&
+				(ackDue && ackThrough != 0 && c.shouldElicitACK(s) || c.now >= c.livenessTimeout()) {
+				body.kind = 1
+			}
 			if i == 0 && c.server && probing && body.kind == 1 && c.probes[1] != 0 {
 				// Give Handshake the remaining probe when Initial has no
 				// more CRYPTO to send in this round.
@@ -483,7 +489,7 @@ func (c *Conn) sendPacket(i int, b []byte, mtuProbe bool, pathFrames []byte, pro
 	// A probe can be lost because its path or size is still unvalidated.
 	// Keep the regular ACK scheduled so the probe cannot suppress it.
 	if ackThrough != 0 && !mtuProbe && len(pathFrames) == 0 {
-		s.ack, s.ackCount = false, 0
+		s.ack, s.ackCount, s.ackHasNonPing = false, 0, false
 	}
 	if closing {
 		b = c.appendClose(i, b)
@@ -574,6 +580,9 @@ func (c *Conn) sendPacket(i int, b []byte, mtuProbe bool, pathFrames []byte, pro
 	b[0] ^= mask[0] & bits
 	for j := 0; j < 4; j++ {
 		b[off+j] ^= mask[j+1]
+	}
+	if i == 2 && !closing {
+		s.ackOnlySent = body.kind == 0
 	}
 	if body.kind != 0 {
 		s.sent[s.active] = sentPacket{pn: pn, time: c.now, size: len(b), body: body}

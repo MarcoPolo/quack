@@ -172,7 +172,7 @@ type space struct {
 	rx, tx                                              packetKey
 	recv                                                ranges
 	largestEliciting                                    uint64 // Largest received ack-eliciting packet number, plus one.
-	ack                                                 bool
+	ack, ackHasNonPing, ackOnlySent                     bool
 	ackCount                                            uint8
 	ackAt, largestReceivedAt                            Time
 	receivedECN                                         [4]uint64
@@ -232,7 +232,7 @@ type Conn struct {
 	advertiseData                                            bool
 	started, peerValidated                                   bool
 	antiDeadlockStart, appLimitedSince                       Time
-	idleAt, idlePeriod                                       Time
+	idleAt, idlePeriod, lastReceive                          Time
 	sentSinceReceive                                         bool
 	tls                                                      *tls.QUICConn
 	server, ready, confirmed, handshakeDone, validated       bool
@@ -918,7 +918,7 @@ func (c *Conn) setTime(now Time) {
 func (c *Conn) resetIdle() {
 	rtt, rttvar := c.srtt, c.rttvar
 	if rtt == 0 {
-		rtt, rttvar = 333e6, 166500000
+		rtt, rttvar = initialRTT, initialRTT/2
 	}
 	c.idleAt = c.now + max(c.idlePeriod, 3*(rtt+max(4*rttvar, 1e6)+c.maxAckDelay))
 }

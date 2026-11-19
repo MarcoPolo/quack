@@ -41,6 +41,7 @@ func testSteadyStateAllocs(t *testing.T, stats bool) {
 				return c
 			}
 			tx, rx := newPeer(), newPeer()
+			rx.srtt = 20000 // Match the simulated round trip for ACK bundling.
 			var wire [8][DatagramSize]byte
 			var batch [8]Datagram
 			var ack [1]Datagram
@@ -51,6 +52,7 @@ func testSteadyStateAllocs(t *testing.T, stats bool) {
 			}
 			var read [950 * 5]byte
 			now := Time(1)
+			pinged := false
 			pump := func(drop bool) {
 				for i := range batch {
 					batch[i].Data = wire[i][:0]
@@ -80,6 +82,10 @@ func testSteadyStateAllocs(t *testing.T, stats bool) {
 				if n != 1 {
 					t.Fatal("missing ACK")
 				}
+				s := &rx.spaces[2]
+				if s.active != 0 && s.sent[s.active-1].pn == s.next-1 && s.sent[s.active-1].body.kind == 1 {
+					pinged = true
+				}
 				if err := tx.Receive(ackTime+10000, ack[:n]); err != nil {
 					t.Fatal(err)
 				}
@@ -107,6 +113,9 @@ func testSteadyStateAllocs(t *testing.T, stats bool) {
 			t.Logf("%.0f allocations per send, loss, retransmit, receive and ACK cycle", allocs)
 			if allocs != 0 {
 				t.Fatalf("steady state allocated %.2f times", allocs)
+			}
+			if !pinged {
+				t.Fatal("allocation test did not send an ACK bundled with a PING")
 			}
 			if s, ok := tx.SenderStats(); ok != stats || stats && (s.PacketsLost == 0 || s.PeakBytesInFlight == 0) {
 				t.Fatalf("sender stats enabled=%t, expected %t, stats %+v", ok, stats, s)
