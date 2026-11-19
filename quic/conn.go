@@ -432,7 +432,9 @@ func (c *Conn) parameters() []byte {
 		p = varint(p, uint64(len(v)))
 		p = append(p, v...)
 	}
-	p = append(p, 12, 0)
+	if c.server {
+		p = append(p, 0x0c, 0) // disable_active_migration (RFC 9000 §18.2)
+	}
 	return c.appendVersionInformation(p)
 }
 func (c *Conn) peerParameters(p []byte) error {

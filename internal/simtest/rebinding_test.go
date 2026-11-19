@@ -5,6 +5,7 @@ import (
 	"net"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -24,6 +25,86 @@ type rebindingConn struct{ net.PacketConn }
 func (c *rebindingConn) rebind(next net.PacketConn) {
 	c.PacketConn.Close()
 	c.PacketConn = next
+}
+
+// Apply the server's drop policy using the parameters decoded from the ClientHello.
+type migrationPolicyConn struct {
+	net.PacketConn
+	original netip.AddrPort
+	params   atomic.Pointer[qlog.ParametersSet]
+	dropped  atomic.Int64
+}
+
+func (c *migrationPolicyConn) ReadFrom(b []byte) (int, net.Addr, error) {
+	for {
+		n, addr, err := c.PacketConn.ReadFrom(b)
+		p := c.params.Load()
+		if err != nil || p == nil || !p.DisableActiveMigration || addr.(*net.UDPAddr).AddrPort() == c.original {
+			return n, addr, err
+		}
+		c.dropped.Add(1)
+	}
+}
+
+type migrationPolicyTrace struct{ server *migrationPolicyConn }
+
+func (r migrationPolicyTrace) AddProducer() qlogwriter.Recorder { return r }
+func (r migrationPolicyTrace) Close() error                     { return nil }
+
+func (r migrationPolicyTrace) RecordEvent(event qlogwriter.Event) {
+	if p, ok := event.(qlog.ParametersSet); ok && p.Initiator == qlog.InitiatorRemote {
+		r.server.params.Store(&p)
+	}
+}
+
+func TestRebindingWithPeerHonoringDisableActiveMigration(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		addr netip.AddrPort
+	}{
+		{"port", clientAddr(9001)},
+		{"address", netip.MustParseAddrPort("192.0.2.3:9000")},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				clientTLS, serverTLS, data := workload(t, 2)
+				n := newNetwork(30 * time.Millisecond)
+				old := clientAddr(9000)
+				server := &migrationPolicyConn{
+					PacketConn: packetConn{endpoint(n, serverAddr, simnet.LinkSettings{BitsPerSecond: 10 * mbps}, fastLink)},
+					original:   old,
+				}
+				client := &rebindingConn{packetConn{endpoint(n, old, fastLink, fastLink)}}
+				startNetwork(t, n)
+				defer client.Close()
+				startQServerWithConfig(t, server, serverTLS, data, &qgo.Config{
+					Tracer: func(context.Context, bool, qgo.ConnectionID) qlogwriter.Trace {
+						return migrationPolicyTrace{server}
+					},
+				})
+				ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+				defer cancel()
+				var switched time.Time
+				r := fetchM(ctx, client, clientTLS, func(loaded int) {
+					if loaded >= len(data)/4 && switched.IsZero() {
+						switched = time.Now()
+						client.rebind(packetConn{endpoint(n, c.addr, fastLink, fastLink)})
+					}
+				}, nil)
+				if server.params.Load() == nil {
+					t.Fatal("server did not decode the client's transport parameters")
+				}
+				if r.err != nil {
+					t.Fatalf("download stopped at %d of %d bytes with %d datagrams dropped by the migration policy: %v",
+						r.size, len(data), server.dropped.Load(), r.err)
+				}
+				r.check(t, data)
+				if switched.IsZero() || !r.end.After(switched) {
+					t.Fatalf("switch at %v, FIN at %v", switched, r.end)
+				}
+			})
+		})
+	}
 }
 
 // Keep the server from validating the new binding until it decodes an

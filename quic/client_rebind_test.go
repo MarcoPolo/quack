@@ -7,6 +7,42 @@ import (
 	"testing"
 )
 
+func TestDisableActiveMigrationTransportParameter(t *testing.T) {
+	for _, role := range []struct {
+		name   string
+		server bool
+	}{
+		{"client", false},
+		{"server", true},
+	} {
+		t.Run(role.name, func(t *testing.T) {
+			c := Conn{server: role.server}
+			r := reader{b: c.parameters()}
+			var count int
+			for len(r.b) > 0 && !r.bad {
+				id := r.v()
+				value := r.take(r.v())
+				if id == 0x0c {
+					count++
+					if len(value) != 0 {
+						t.Fatalf("disable_active_migration has length %d, want 0", len(value))
+					}
+				}
+			}
+			if r.bad {
+				t.Fatal("malformed transport parameters")
+			}
+			want := 0
+			if role.server {
+				want = 1
+			}
+			if count != want {
+				t.Fatalf("found %d disable_active_migration (0x0c) parameters, want %d", count, want)
+			}
+		})
+	}
+}
+
 func TestClientAnswersBatchedPathChallenges(t *testing.T) {
 	p := newCorePair(t, true, DatagramSize, DatagramSize)
 	p.prepare()
