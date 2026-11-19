@@ -414,7 +414,9 @@ func (c *Conn) sendPacket(i int, b []byte, mtuProbe bool, pathKind byte, pathTok
 	pn := s.next
 	b = binary.BigEndian.AppendUint32(b, uint32(pn))
 	var ackThrough uint64
-	if !early && (ackDue || s.largestEliciting > s.oldestPN) && !probingOnly {
+	// A Handshake ACK may be the only evidence that the peer's Finished
+	// was lost. Include it on outgoing packets even for ACK-only ranges.
+	if !early && !probingOnly && (ackDue || s.largestEliciting > s.oldestPN || i == 1 && s.recv.n != 0) {
 		before := len(b)
 		var delay uint64
 		if i == 2 {

@@ -184,6 +184,54 @@ func TestHandshakePTORepeatsACK(t *testing.T) {
 	finishFeatureHandshake(p)
 }
 
+func TestHandshakeProbeAcknowledgesACKOnlyPacket(t *testing.T) {
+	client, server := featureConfigs(t)
+	p := newFeaturePair(t, client, server)
+	p.sendClient()
+	for p.server = range p.endpoint.Connections() {
+	}
+	p.now += 5e6
+	p.sendServer()
+	p.now += 5e6
+	p.drop = func(fromClient bool, d Datagram) bool {
+		return fromClient && d.Data[0]&0x80 != 0 && packetKind(d.Data[0], Version1) == 2
+	}
+	p.sendClient() // Drop the first client Finished.
+	p.drop = nil
+	in, out := &p.client.spaces[1], &p.server.spaces[1]
+	if !p.client.Ready() || p.server.Ready() || in.active != 1 || in.sent[0].pn != 0 {
+		t.Fatal("expected unacknowledged client Finished in Handshake packet 0")
+	}
+	p.now = p.server.NextTimeout()
+	p.server.HandleTimeout(p.now)
+	probe := func() {
+		t.Helper()
+		p.prepare()
+		if p.server.Send(p.now, p.packets[:1]) != 1 || packetKind(p.packets[0].Data[0], Version1) != 2 {
+			t.Fatal("missing server Handshake probe")
+		}
+		if err := p.client.Receive(p.now, p.packets[:1]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	probe()
+	p.now += 5e6
+	p.sendClient()
+	if out.largestEliciting != 0 || !out.recv.contains(1) || out.ack {
+		t.Fatal("expected client Handshake packet 1 to carry only an ACK")
+	}
+	p.now += 5e6
+	probe()
+	if out.previous(out.next-1).ackThrough != 2 || in.retries != 1 {
+		t.Fatal("server probe failed to acknowledge packet 1 and expose the lost Finished")
+	}
+	p.sendClient()
+	p.sendServer()
+	if !p.server.Confirmed() || !p.client.Confirmed() {
+		t.Fatal("handshake did not finish after the client's loss detection")
+	}
+}
+
 func TestPathResponseRepeatsACKOnActivePath(t *testing.T) {
 	p := newCorePair(t, true, DatagramSize, DatagramSize)
 	p.client.keyUpdatePing = true
