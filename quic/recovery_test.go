@@ -18,7 +18,7 @@ func recoveryConn() *Conn {
 func recordRecoveryPacket(c *Conn, space int, pn uint64, sent Time) {
 	s := &c.spaces[space]
 	s.next = pn + 1
-	s.sent[s.active] = sentPacket{pn: pn, size: 1200, time: sent, body: segment{kind: 6, length: 1}}
+	s.sent[s.active] = sentPacket{pn: pn, size: 1200, time: sent, body: segment{kind: 0x10}}
 	s.active++
 	c.inFlight += 1200
 	*s.previous(pn) = packetHistory{time: sent, rttKnown: true, eliciting: true}
@@ -74,7 +74,9 @@ func TestServerPTOProbesInitialAndHandshake(t *testing.T) {
 					t.Fatal("missing Initial ACK-only packet")
 				}
 				for range 3 {
-					handshake.retry[0], handshake.retries = handshake.sent[0].body, 1
+					if !handshake.queueRetry(handshake.sent[0].body) {
+						t.Fatal("could not queue Handshake retransmission")
+					}
 					if n := c.Send(p.now, p.packets[:1]); n != 1 {
 						t.Fatal("missing Handshake retransmission")
 					}
@@ -82,7 +84,7 @@ func TestServerPTOProbesInitialAndHandshake(t *testing.T) {
 				c.setTime(p.now + 100*recoveryMS)
 				c.cwnd = 3 * c.MaxUDPPayloadSize()
 				ackRecovery(t, c, 0, 1)
-				if initial.active != 0 || initial.retries != 1 ||
+				if initial.active != 0 || !initial.hasPendingCrypto() ||
 					c.inFlight+c.MaxUDPPayloadSize() <= c.cwnd {
 					t.Fatal("expected Initial loss detection to queue CRYPTO with no congestion credit")
 				}
@@ -168,6 +170,147 @@ func TestServerPTORetransmitsFragmentedServerHello(t *testing.T) {
 	p.sendServer()
 	if !c.Confirmed() || !p.client.Confirmed() {
 		t.Fatal("handshake did not complete after the first PTO")
+	}
+}
+
+func TestServerPTOStartsWithUnacknowledgedCrypto(t *testing.T) {
+	for _, name := range []string{"in flight", "declared lost"} {
+		t.Run(name, func(t *testing.T) {
+			client, server := featureConfigs(t)
+			client.TLS.CurvePreferences = []tls.CurveID{tls.X25519MLKEM768}
+			server.TLS.CurvePreferences = client.TLS.CurvePreferences
+			p := newFeaturePair(t, client, server)
+			p.sendClient()
+			for p.server = range p.endpoint.Connections() {
+			}
+			if p.server == nil {
+				t.Fatal("server did not accept ClientHello")
+			}
+			c := p.server
+			initial := &c.spaces[0]
+			p.now += 5 * recoveryMS
+			p.prepare()
+			if n := c.Send(p.now, p.packets[:]); n < 2 || initial.active != 2 {
+				t.Fatalf("first flight had %d datagrams and %d Initial packets, want a split ServerHello", n, initial.active)
+			}
+			first, tail := initial.sent[0], initial.sent[1].body
+			if first.body.kind != 6 || first.body.offset != 0 || tail.kind != 6 || tail.offset != uint64(first.body.length) {
+				t.Fatalf("unexpected ServerHello fragments %+v and %+v", first.body, tail)
+			}
+			if err := p.client.Receive(p.now, p.packets[:1]); err != nil {
+				t.Fatal(err)
+			}
+			if name == "declared lost" {
+				// Model later ACK-only feedback arriving ahead of the ACK
+				// for the first ServerHello fragment.
+				for range packetThreshold {
+					p.prepare()
+					initial.ack = true
+					if n := c.Send(p.now, p.packets[:1]); n != 1 {
+						t.Fatalf("sent %d datagrams, want one ACK-only Initial", n)
+					}
+				}
+				ackRecovery(t, c, 0, initial.next-1)
+				if initial.previous(first.pn).status != packetLost {
+					t.Fatal("first ServerHello fragment was not declared lost")
+				}
+			}
+			p.now += 5 * recoveryMS
+			p.sendClient()
+			if initial.previous(first.pn).status != packetAcked {
+				t.Fatal("server did not process the client's ACK")
+			}
+			if p.client.Ready() {
+				t.Fatal("client completed TLS without the missing fragment")
+			}
+
+			deadline, space, loss := c.deadline()
+			if deadline == Never || space < 0 || space >= 2 || loss {
+				t.Fatal("missing handshake PTO")
+			}
+			p.now = deadline
+			c.HandleTimeout(p.now)
+			p.prepare()
+			firstProbe := initial.next
+			n := c.Send(p.now, p.packets[:])
+			if n != 2 || packetKind(p.packets[0].Data[0], Version1) != 0 {
+				t.Fatalf("sent %d datagrams, want two probes starting with an Initial", n)
+			}
+			checkedFirst := false
+			for _, packet := range initial.sent[:initial.active] {
+				if packet.pn < firstProbe || packet.body.kind != 6 {
+					continue
+				}
+				if packet.pn == firstProbe {
+					checkedFirst = true
+					if packet.body != tail {
+						t.Fatalf("first probe CRYPTO %+v, want missing tail %+v", packet.body, tail)
+					}
+				}
+				if packet.body.offset < tail.offset {
+					t.Fatalf("probe CRYPTO %+v overlaps the acknowledged prefix", packet.body)
+				}
+			}
+			if !checkedFirst || c.sentBytes > 3*c.receivedBytes {
+				t.Fatal("missing the first Initial CRYPTO probe or exceeded amplification credit")
+			}
+			// Keep losing the second datagram. The first must carry the
+			// ServerHello tail and coalesced Handshake data.
+			if err := p.client.Receive(p.now, p.packets[:1]); err != nil {
+				t.Fatal(err)
+			}
+			if !p.client.Ready() {
+				t.Fatal("first probe did not deliver enough CRYPTO for client Finished")
+			}
+			p.sendClient()
+			p.sendServer()
+			if !p.client.Confirmed() || !c.Confirmed() {
+				t.Fatal("handshake did not complete after delivering only the first probe")
+			}
+		})
+	}
+}
+
+func TestClientPTOSkipsAcknowledgedCrypto(t *testing.T) {
+	client, server := featureConfigs(t)
+	client.TLS.CurvePreferences = []tls.CurveID{tls.X25519MLKEM768}
+	p := newFeaturePair(t, client, server)
+	c := p.client
+	initial := &c.spaces[0]
+	p.prepare()
+	if n := c.Send(p.now, p.packets[:]); n != 2 || initial.active != 2 {
+		t.Fatalf("sent %d datagrams, want two Initials for ClientHello", n)
+	}
+	first, tail := initial.sent[0], initial.sent[1]
+	probe := func() []sentPacket {
+		t.Helper()
+		deadline, i, loss := c.deadline()
+		if deadline == Never || i != 0 || loss {
+			t.Fatal("missing Initial PTO")
+		}
+		c.HandleTimeout(deadline)
+		p.prepare()
+		if n := c.Send(deadline, p.packets[:]); n != 2 {
+			t.Fatalf("sent %d datagrams, want two Initial probes", n)
+		}
+		return initial.sent[initial.active-2 : initial.active]
+	}
+	probe() // Leave an unacknowledged copy of the original prefix in flight.
+	ackRecovery(t, c, 0, first.pn)
+	probes := probe()
+	if probes[0].body != tail.body {
+		t.Fatalf("first probe CRYPTO %+v, want missing tail %+v", probes[0].body, tail.body)
+	}
+	for _, got := range probes {
+		if got.body.kind == 6 && got.body.offset < tail.body.offset {
+			t.Fatalf("probe CRYPTO %+v overlaps the acknowledged prefix", got.body)
+		}
+	}
+	ackRecovery(t, c, 0, probes[0].pn)
+	for _, got := range probe() {
+		if got.body.kind != 1 {
+			t.Fatalf("probe selected %+v after all CRYPTO was acknowledged, want PING", got.body)
+		}
 	}
 }
 

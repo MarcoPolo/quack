@@ -461,13 +461,11 @@ func (c *Conn) sendPacket(i int, b []byte, mtuProbe bool, pathFrames []byte, pro
 	} else if !closing && (probing && s.active < len(s.sent) || c.inFlight+cap(b) <= c.cwnd && s.active < len(s.sent)-2) {
 		if canSend {
 			budget := cap(b) - len(b) - 16
-			if i == 0 && c.server && probing {
-				body = c.nextInitialProbe(budget)
-				if body.kind == 0 && c.probes[1] == 0 {
-					body.kind = 1
-				}
-			} else {
-				body = c.nextSegment(i, probing, uint64(budget))
+			body = c.nextSegment(i, probing, uint64(budget))
+			if i == 0 && c.server && probing && body.kind == 1 && c.probes[1] != 0 {
+				// Give Handshake the remaining probe when Initial has no
+				// more CRYPTO to send in this round.
+				body = segment{}
 			}
 		} else {
 			c.pacingBlocked = true
@@ -478,9 +476,13 @@ func (c *Conn) sendPacket(i int, b []byte, mtuProbe bool, pathFrames []byte, pro
 	}
 	s.next++
 	if s.next > uint64(len(s.history)) {
-		s.historyFloor = s.next - uint64(len(s.history))
+		s.historyFloor = max(s.historyFloor, s.next-uint64(len(s.history)))
 	}
-	*s.previous(pn) = packetHistory{time: c.now, ackThrough: ackThrough, rttKnown: c.srtt != 0, eliciting: body.kind != 0}
+	history := s.previous(pn)
+	*history = packetHistory{time: c.now, ackThrough: ackThrough, rttKnown: c.srtt != 0, eliciting: body.kind != 0}
+	if body.kind == 6 {
+		history.crypto = cryptoSpan{offset: uint16(body.offset), length: body.length}
+	}
 	// A probe can be lost because its path or size is still unvalidated.
 	// Keep the regular ACK scheduled so the probe cannot suppress it.
 	if ackThrough != 0 && !mtuProbe && len(pathFrames) == 0 {
@@ -635,44 +637,13 @@ func appendAck(b []byte, s *ranges, delay uint64, ecn [4]uint64) []byte {
 	}
 	return b
 }
-func (c *Conn) nextInitialProbe(budget int) segment {
-	p := c.initialProbeRange(c.initialProbeOffset)
-	if p.length == 0 {
-		return segment{}
-	}
-	// A CRYPTO frame carries the type, offset and length before its data.
-	// MaxDatagramSize limits the length field to one or two bytes.
-	var offset [8]byte
-	budget -= 1 + len(varint(offset[:0], p.offset))
-	if budget >= 66 {
-		budget -= 2
-	} else {
-		budget = min(budget-1, 63)
-	}
-	p.length = min(p.length, uint16(budget))
-	end := p.offset + uint64(p.length)
-	c.initialProbeOffset = end
-	s := &c.spaces[0]
-	s.cryptoSent = max(s.cryptoSent, end)
-	// Retire queued copies covered by this probe and keep their unsent tails.
-	n := 0
-	for _, retry := range s.retry[:s.retries] {
-		if retry.offset >= p.offset && retry.offset < end {
-			retryEnd := retry.offset + uint64(retry.length)
-			if retryEnd <= end {
-				continue
-			}
-			retry.offset, retry.length = end, uint16(retryEnd-end)
-		}
-		s.retry[n] = retry
-		n++
-	}
-	s.retries = n
-	return p
-}
-
 func (c *Conn) nextSegment(i int, probing bool, budget uint64) segment {
 	s := &c.spaces[i]
+	if probing {
+		if p := s.nextCrypto(true, int(budget)); p.kind != 0 {
+			return p
+		}
+	}
 	for s.retries > 0 {
 		s.retries--
 		p := c.trimStreamSegment(s.retry[s.retries])
@@ -690,14 +661,14 @@ func (c *Conn) nextSegment(i int, probing bool, budget uint64) segment {
 			return head
 		}
 	}
-	if s.cryptoSent < s.cryptoWrite {
+	if !probing && s.hasPendingCrypto() {
+		cryptoBudget := int(budget)
 		if i != 2 {
-			budget = min(budget, minInitialSize-64)
+			cryptoBudget = min(cryptoBudget, minInitialSize-64)
 		}
-		n := min(budget-11, s.cryptoWrite-s.cryptoSent)
-		p := segment{kind: 6, offset: s.cryptoSent, length: uint16(n)}
-		s.cryptoSent += n
-		return p
+		if p := s.nextCrypto(false, cryptoBudget-11); p.kind != 0 {
+			return p
+		}
 	}
 	if i == 2 {
 		if pending := c.clientCIDs.pending; pending != 0 && s.tx.aead != nil && budget >= 34 {
@@ -740,7 +711,7 @@ func (c *Conn) nextSegment(i int, probing bool, budget uint64) segment {
 		var oldest, next *sentPacket
 		for j := range s.sent[:s.active] {
 			p := &s.sent[j]
-			if p.size == 0 || p.body.kind == pmtuPing {
+			if p.size == 0 || p.body.kind == pmtuPing || p.body.kind == 6 {
 				continue
 			}
 			if oldest == nil {
@@ -755,8 +726,6 @@ func (c *Conn) nextSegment(i int, probing bool, budget uint64) segment {
 			next = oldest
 		}
 		if next != nil {
-			// Probe other outstanding offsets even when no ACK arrives to
-			// trigger loss detection for the rest of a fragmented flight.
 			s.probeCursor = next.pn + 1
 			p := c.trimStreamSegment(next.body)
 			if p.kind == 1 && s.earlyStreams != nil {
@@ -771,6 +740,14 @@ func (c *Conn) nextSegment(i int, probing bool, budget uint64) segment {
 				}
 			}
 			return fitSegment(p, budget)
+		}
+		if s.cryptoProbeFrom != 0 && (i != 0 || !c.server) {
+			// Both datagrams can recover a short flight when the second
+			// probe has no fresh data or other frames to carry.
+			s.cryptoProbeFrom = 0
+			if p := s.nextCrypto(true, int(budget)); p.kind != 0 {
+				return p
+			}
 		}
 		return segment{kind: 1}
 	}
@@ -820,7 +797,7 @@ func (c *Conn) trimStreamSegment(p segment) segment {
 }
 
 func fitSegment(p segment, budget uint64) segment {
-	if (p.kind == 8 || p.kind == 6) && uint64(p.length) > budget-19 {
+	if p.kind == 8 && uint64(p.length) > budget-19 {
 		p.length = uint16(budget - 19)
 		p.fin = false
 	}

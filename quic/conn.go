@@ -151,6 +151,7 @@ type packetHistory struct {
 	status              lossStatus
 	rttKnown, eliciting bool
 	timeThresholdLoss   bool
+	crypto              cryptoSpan
 }
 
 // The zero value encodes the RFC 9002 defaults.
@@ -183,13 +184,17 @@ type space struct {
 	earlyStreams map[uint64]earlyStreamSegments
 	// A new flight can be lost while earlier retransmissions are still
 	// queued, particularly when fitting a retry into a packet splits it.
-	retry                               [2 * sentPacketLimit]segment
-	retries                             int
-	probeCursor                         uint64
-	cryptoIn, cryptoOut                 [cryptoLimit]byte
-	cryptoRanges                        ranges
-	cryptoRead, cryptoWrite, cryptoSent uint64
-	discarded                           bool
+	retry                   [2 * sentPacketLimit]segment
+	retries                 int
+	probeCursor             uint64
+	cryptoIn, cryptoOut     [cryptoLimit]byte
+	cryptoRanges            ranges
+	cryptoRead, cryptoWrite uint64
+	// Pending CRYPTO is the subset of unacknowledged bytes that are
+	// unsent or declared lost. PendingFrom is cryptoWrite when none remain.
+	cryptoUnacked, cryptoPending       cryptoOffsets
+	cryptoPendingFrom, cryptoProbeFrom uint64
+	discarded                          bool
 }
 type stream struct {
 	recvHigh, localLimit                 uint64
@@ -255,8 +260,6 @@ type Conn struct {
 	ackExponent                     uint
 	maxAckDelay                     Time
 	probes                          [3]uint8
-	initialProbeOffset              uint64
-	initialCryptoAcked              ranges
 	now                             Time
 	err                             error
 	scratch                         []byte
@@ -575,7 +578,7 @@ func (c *Conn) tlsEvents() error {
 			if len(e.Data) > len(s.cryptoOut)-int(s.cryptoWrite) {
 				return ErrProtocol
 			}
-			s.cryptoWrite += uint64(copy(s.cryptoOut[s.cryptoWrite:], e.Data))
+			s.writeCrypto(e.Data)
 		case tls.QUICTransportParameters:
 			if err := c.peerParameters(e.Data); err != nil {
 				return err
@@ -872,7 +875,7 @@ func (c *Conn) Pending() bool {
 	}
 	for i := range c.spaces {
 		s := &c.spaces[i]
-		if !s.discarded && (s.ack || s.ackCount != 0 || s.retries != 0 || s.cryptoSent < s.cryptoWrite) {
+		if !s.discarded && (s.ack || s.ackCount != 0 || s.retries != 0 || s.hasPendingCrypto()) {
 			return true
 		}
 	}

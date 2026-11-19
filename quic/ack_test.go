@@ -223,7 +223,7 @@ func TestInitialProbeAcknowledgesACKOnlyPackets(t *testing.T) {
 			t.Errorf("client probe did not acknowledge server Initial packet %d", pn)
 		}
 	}
-	if out.largestAck < firstProbe+1+packetThreshold || out.previous(serverHello).status != packetLost || out.retries == 0 {
+	if out.largestAck < firstProbe+1+packetThreshold || out.previous(serverHello).status != packetLost || !out.hasPendingCrypto() {
 		t.Fatal("client probe ACK did not expose the missing ServerHello")
 	}
 }
@@ -295,7 +295,7 @@ func TestHandshakeProbeAcknowledgesACKOnlyPacket(t *testing.T) {
 	}
 	p.now += 5e6
 	probe()
-	if out.previous(out.next-1).ackThrough != 2 || in.retries != 1 {
+	if out.previous(out.next-1).ackThrough != 2 || !in.hasPendingCrypto() {
 		t.Fatal("server probe failed to acknowledge packet 1 and expose the lost Finished")
 	}
 	p.sendClient()

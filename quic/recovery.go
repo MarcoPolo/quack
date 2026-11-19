@@ -76,6 +76,9 @@ func (c *Conn) acknowledge(i int, r *reader, ecn bool) error {
 		for pn := max(start, s.historyFloor, s.ackedThrough); pn < end; pn++ {
 			p := s.previous(pn)
 			ackThrough = max(ackThrough, p.ackThrough)
+			if p.crypto.length != 0 && p.status != packetAcked {
+				s.acknowledgeCrypto(uint64(p.crypto.offset), uint64(p.crypto.length))
+			}
 			if p.status == packetLost {
 				c.recoveryStats.SpuriousLosses++
 				if p.lossEvent != 0 && p.lossEvent == c.undo.event {
@@ -118,9 +121,10 @@ func (c *Conn) acknowledge(i int, r *reader, ecn bool) error {
 					}
 				}
 			}
-			if c.server && i == 0 && p.body.kind == 6 {
+			// The sent queue can outlive an entry in the history ring.
+			if p.pn < s.historyFloor && p.body.kind == 6 {
 				b := p.body
-				c.initialCryptoAcked.add(b.offset, b.offset+uint64(b.length))
+				s.acknowledgeCrypto(b.offset, uint64(b.length))
 			}
 			p.size = 0
 			acked = true
@@ -418,6 +422,10 @@ func (s *space) queueRetry(b segment) bool {
 	if b.kind <= 1 {
 		return true
 	}
+	if b.kind == 6 {
+		s.retryCrypto(b.offset, uint64(b.length))
+		return true
+	}
 	if s.retries == len(s.retry) {
 		return false
 	}
@@ -562,32 +570,19 @@ func (c *Conn) HandleTimeout(now Time) {
 	var probes [3]uint8
 	probes[i] = 2
 	if c.server && i < 2 {
-		if !c.spaces[0].discarded && c.initialProbeRange(0).length != 0 {
-			// Continue through large flights across rounds. Restart after
-			// covering all the bytes or a round cut short by send limits.
-			if c.probes[0] != 0 || c.initialProbeRange(c.initialProbeOffset).length == 0 {
-				c.initialProbeOffset = 0
-			}
+		initial := &c.spaces[0]
+		if !initial.discarded && initial.cryptoUnacked.next(0, initial.cryptoWrite, true) < initial.cryptoWrite {
 			probes[0] = 2
 		}
 		handshake := &c.spaces[1]
-		if !handshake.discarded && (handshake.active != 0 || handshake.retries != 0 ||
-			handshake.cryptoSent < handshake.cryptoWrite) {
+		if !handshake.discarded && (handshake.active != 0 || handshake.retries != 0 || handshake.hasPendingCrypto()) {
 			probes[1] = 2
 		}
 	}
-	c.probes = probes
-}
-
-// initialProbeRange returns the first gap in acknowledged server Initial CRYPTO.
-func (c *Conn) initialProbeRange(offset uint64) segment {
-	end := c.spaces[0].cryptoWrite
-	for _, acked := range c.initialCryptoAcked.a[:c.initialCryptoAcked.n] {
-		if offset < acked.start {
-			end = acked.start
-			break
+	for i, count := range probes {
+		if count != 0 {
+			c.spaces[i].cryptoProbeFrom = 0
 		}
-		offset = max(offset, acked.end)
 	}
-	return segment{kind: 6, offset: offset, length: uint16(end - offset)}
+	c.probes = probes
 }

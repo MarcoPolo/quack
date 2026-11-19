@@ -48,7 +48,10 @@ func (c *Conn) receiveRetry(b, dst, src []byte, off int) error {
 	for _, p := range s.sent[:s.active] {
 		c.inFlight -= p.size
 	}
-	s.active, s.retries, s.cryptoSent = 0, 0, 0
+	s.active, s.retries = 0, 0
+	s.cryptoUnacked.update(0, s.cryptoWrite, true)
+	s.cryptoPending = s.cryptoUnacked
+	s.cryptoPendingFrom, s.cryptoProbeFrom = 0, 0
 	s.historyFloor, s.largestAck = s.next, s.next
 	s.reportedCE = 0
 	s.reordering = reorderingThresholds{}

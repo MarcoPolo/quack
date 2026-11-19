@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	cryptorand "crypto/rand"
+	"crypto/tls"
 	"math/rand/v2"
 	"net"
 	"sync/atomic"
@@ -88,6 +89,50 @@ func TestImpairment(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestFragmentedServerFlightWithSecondDatagramLoss(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clientTLS, serverTLS, data := workload(t, 1)
+		clientTLS.CurvePreferences = []tls.CurveID{tls.X25519MLKEM768}
+		serverTLS.CurvePreferences = clientTLS.CurvePreferences
+		// Enlarge the Handshake flight so that the first PTO can coalesce
+		// only part of it with the missing ServerHello fragment.
+		chain := &serverTLS.Certificates[0].Certificate
+		for range 5 {
+			*chain = append(*chain, (*chain)[0])
+		}
+		n := newNetwork(10 * time.Millisecond)
+		var lastFlight time.Time
+		flights := 0
+		server := &droppingConn{
+			PacketConn: packetConn{endpoint(n, serverAddr, fastLink, fastLink)},
+			drop: func(b []byte, _ net.Addr) bool {
+				if b[0]&0x80 == 0 || b[0]&0x30 == 0 && len(b) < 1200 {
+					return false // 1-RTT packets and standalone Initial ACKs.
+				}
+				now := time.Now()
+				if now == lastFlight {
+					return true
+				}
+				lastFlight = now
+				flights++
+				return flights > 3
+			},
+		}
+		client := packetConn{endpoint(n, clientAddr(9000), fastLink, fastLink)}
+		defer client.Close()
+		startNetwork(t, n)
+		startMServer(t, server, serverTLS, data[:128], nil)
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		r := fetchQ(ctx, client, clientTLS, nil)
+		r.check(t, data[:128])
+		synctest.Wait()
+		if flights != 3 || server.dropped < 3 {
+			t.Fatalf("got %d server flights and %d drops, want three flights with repeated loss", flights, server.dropped)
+		}
+	})
 }
 
 func TestRequestRecoveryWithOnlyPMTUFeedback(t *testing.T) {
