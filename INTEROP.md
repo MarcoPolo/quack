@@ -48,9 +48,9 @@ Test abbreviations: M multiplexing, Z zerortt, R resumption, S retry, A amplific
 | kwik | A, C1 now PASS (60e5e2b); L1 **BUG#1** (failed 1/2 runs) | PASS all |
 | xquic | C1 now PASS (2/2); A **peer** (same runner false positive as picoquic) | L1 PASS with 908a61d (held back, so expected to FAIL on main); M **peer** (STREAMS_BLOCKED in Initial), R **peer** (xquic client offers no PSK) |
 | mvfst | A **peer** (runner: server exceeded 3× amplification limit); BA **peer** (mvfst's first packet on new path lacks PATH_CHALLENGE) | Pass H,DC,LR,B,A,L2,C2,BP,BA. M PASS with nofile raised (was env: EMFILE at ~1016 streams); Z **peer** (mvfst writes no keylog, so the runner counts 0 handshakes); L1/C1 **peer** (mvfst uses one connection for all 50 requests, "Got: 1") |
-| quiche | BP/BA **BUG#2B** on f8a5c36. The updated client returns credit, but BP still timed out with a stream gap | PASS (M passes with nofile raised; with nofile=1024 the quiche client panics with EMFILE) |
+| quiche | BP/BA fail **peer-side** (quic-go, quinn and quicly clients also fail BP+BA vs quiche, control 2026-11-19); the client credit stall (BUG#2B) is fixed in 82267b6 | PASS (M passes with nofile raised; with nofile=1024 the quiche client panics with EMFILE) |
 | haproxy (server only) | PASS except BP/BA **peer**; CM unsupp | n/a |
-| nginx (server only) | BP PASS. BA download verified, but the runner flags the first packet on a rebound path (see BUG#2A); V2/CM unsupp | n/a |
+| nginx (server only) | PASS incl. BP+BA (2/2 runs on stage2 9e7639f; quic-go, quinn and quicly clients all fail BP+BA here); V2/CM unsupp | n/a |
 | go-x-net | PASS except BP/BA **peer** (C20,S,R,Z,L1,C1,V2,CM unsupp) | PASS (same unsupp set) |
 | neqo | PASS except CM **unimpl** | PASS all (CM unsupp) |
 | s2n-quic | PASS except CM **unimpl** (Z,V2 unsupp) | PASS all (C20,Z,U,V2,CM unsupp) |
@@ -69,7 +69,9 @@ M / nofile: on our VMs every container got `ulimit -n` = 1024 (docker default). 
 | BUG#1 client PTO without Handshake keys | 0988f23 | unit tests fail before / pass after; interop: see kwik note below |
 | BUG#2 periodic PING from an ACK-only sender | 8444572 | a correct RFC 9000 §13.2.4 change, but **not** the cause of the BP/BA failures (below) |
 | BUG#3 burst after Retry | be08c01 (tests only) | not reproducible on the current base |
-| BUG#5 1-RTT PTO probes are PING-only | none | candidate, open |
+| BUG#5 1-RTT PTO probes are PING-only | 310fc6b | fixed (probes carry the oldest unacked STREAM data; recovery probes before PMTU) |
+| BUG#2A client CID supply (nginx BP/BA) | f10a340 (+f8a5c36) | fixed: nginx BP+BA pass 2/2 |
+| BUG#2B receive credit stall on a gap | 82267b6 | fixed in client; quiche BP/BA still fail = peer (reference clients fail too) |
 
 Short regression with image 8444572 (relands + BUG#1 + BUG#2): the m-quic client against quic-go, quinn and quicly servers passes everything (V2/Z unsupported). The m-quic server against m-quic, quic-go, quinn and quicly clients shows no new failures. The quinn client L1 failure is a known flake that also failed 2/3 at 3f2d754, and quinn V2 is a known artifact.
 
@@ -86,6 +88,7 @@ kwik server vs m-quic client: C1 now fails intermittently (3/3 runs on 8444572).
    - Regression test: simnet, client role. Drop every server Initial after the server has ACKed the full ClientHello. Assert that the client keeps sending Initial probes with exponential backoff and completes once a ServerHello gets through.
 2. **BUG#2: m-quic client rebind-port and rebind-addr follow-up.**
    - 8444572 adds periodic PINGs during ACK-only stretches (RFC 9000 §13.2.4). f8a5c36 removes the client's `disable_active_migration` transport parameter (RFC 9000 §9, §18.2). All four peers below still failed on f8a5c36 with a NAT rebind every five seconds.
+   - **Ground truth (control run, 2026-11-19 ~12:50 PST, no other runner active):** quic-go, quinn and quicly clients fail BP and BA against haproxy, nginx, quiche and go-x-net (24/24 cells; the runner then labels the columns "unsupported"). With stage2 (9e7639f) the m-quic client passes BP+BA vs nginx 2/2; haproxy, quiche, go-x-net remain peer-side failures.
    - **HAProxy (peer limitation).** The server sets its own `disable_active_migration` parameter. Its migration handler drops packets from the rebound address based on that local setting. [Transport parameter initialization](https://github.com/haproxy/haproxy/blob/master/src/quic_tp.c), [migration handler](https://github.com/haproxy/haproxy/blob/master/src/quic_conn.c).
    - **go-x-net (peer limitation).** The server advertises `disable_active_migration` and documents that it does not support address migration. [Package documentation](https://github.com/golang/net/blob/master/quic/doc.go), [transport parameters](https://github.com/golang/net/blob/master/quic/conn.go).
    - **nginx (BUG#2A, client CID supply).** With a limit of two, nginx consumes the lone spare CID on the first rebind and keeps the old path as backup. It has no unused client CID for the second rebind. The client now supplies up to four CIDs within the peer's limit and replenishes the pool when the last spare is used. It requests retirement of older CIDs and keeps routing them until the peer sends RETIRE_CONNECTION_ID. [nginx path selection](https://github.com/nginx/nginx/blob/master/src/event/quic/ngx_event_quic_migration.c), [RFC 9000 §§5.1.1–5.1.2](https://www.rfc-editor.org/rfc/rfc9000.html#section-5.1.1), [§9.5](https://www.rfc-editor.org/rfc/rfc9000.html#section-9.5).
