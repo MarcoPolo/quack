@@ -219,7 +219,7 @@ func fetch(targets []string, output, outDir, root string, insecure, smallWindow,
 			if err != nil {
 				return err
 			}
-			err = udp.FetchManyWithOptions(ctx, sock, addr, transport, requests[i:i+1], nil, options)
+			err = fetchBeforeSocketClose(ctx, sock, addr, transport, requests[i:i+1], options)
 			sock.Close()
 			if err != nil {
 				return err
@@ -250,6 +250,13 @@ func fetch(targets []string, output, outDir, root string, insecure, smallWindow,
 		options.RequireResumption = true
 		options.RequireEarlyData = transport.AllowEarlyData
 	}
+	return fetchBeforeSocketClose(ctx, sock, addr, transport, requests, options)
+}
+
+func fetchBeforeSocketClose(ctx context.Context, sock net.PacketConn, addr netip.AddrPort, transport quic.Config, requests []udp.Request, options udp.FetchOptions) error {
+	// The caller closes this socket after the fetch, so late packets cannot
+	// elicit a response. Don't spend three PTOs waiting after sending CLOSE.
+	options.ReturnAfterClose = true
 	return udp.FetchManyWithOptions(ctx, sock, addr, transport, requests, nil, options)
 }
 
