@@ -28,12 +28,23 @@ The reruns verified the 0-RTT 1-RTT payload fixes (`8ebd408` and `a0fd2d5`), the
 
 Logs are under `/workspace/quic-logs/qir` in `head-932b6ba-srv.txt`, `head-932b6ba-cli.txt`, `rerun-baebf37-srv.txt`, and `rerun-baebf37-cli.txt`. See [BENCHMARKS.md](BENCHMARKS.md#official-runner-goodput) for the runner measurements.
 
+## Known failures
+
 ### Quinn client handshake corruption (C1)
 
 Two failures were observed with 30% corruption in each direction.
 
 - **Lost ACK feedback.** Quinn 0.11.4 lost its first 1-RTT request in packet 0 and all four standalone server ACK_ECN packets on `359c518` and `135f2b9`. Six server packets arrived carrying PMTU probes or HANDSHAKE_DONE alone. Quinn's PTO probes repeated NEW_CONNECTION_ID until the idle timeout. Commit `7b35c46` piggybacks unconfirmed ACK ranges on outgoing packets in the same packet number space and retires those ranges when the peer acknowledges a carrier. The sans-I/O and simulated socket tests drop standalone ACKs and verify request recovery through surviving packets. [RFC 9000 §13.2.4](https://www.rfc-editor.org/rfc/rfc9000.html#section-13.2.4)
 - **1-RTT before client Finished.** The capture shows Quinn's request in 1-RTT packet 0 (STREAM 0 with FIN) and a separate NEW_CONNECTION_ID reaching the server at 7.39 s. Corruption delayed the client Finished until 32.29 s. The server discarded both early packets before it had the 1-RTT read key, then sent HANDSHAKE_DONE without acknowledging the request. Quinn's PTO probes repeated NEW_CONNECTION_ID until the idle timeout. Commit `152d7ea` buffers up to four Handshake or 1-RTT packets and replays them when their read keys are available. The server processes 1-RTT only after TLS completes. The sans-I/O and simulated socket tests drop three client Finished packets and verify a response without retransmitting the request. A client-side test verifies an early response and Handshake packets arriving before their keys. [RFC 9001 §5.7](https://www.rfc-editor.org/rfc/rfc9001.html#section-5.7)
+
+### Server handshake loss (L1) at `c7a89fd`
+
+Each peer completed 49 of 50 connections at approximately 30% loss in each direction. Both pairs passed one earlier run at `135f2b9`, which also probed one space per PTO and skipped piggybacking when it had received only ACK-only Handshake packets.
+
+- **m-quic recovery · quicly client, port 47507.** Initial packets 0, 2 and 4 carried ServerHello and were all dropped. ACKs of Initial packets 1, 3 and 6 exposed those losses through the time threshold. After the third loss, outstanding Handshake copies filled the congestion window enough to block the queued Initial retransmission. Subsequent PTOs sent only Handshake CRYPTO, which the client could not decrypt without ServerHello. Commit `1cfc993` probes both spaces when both have outstanding or queued retransmission data. The deterministic test covers both an Initial in flight and a queued Initial blocked by the congestion window. [RFC 9002 §6.2.4](https://www.rfc-editor.org/rfc/rfc9002.html#section-6.2.4)
+- **Quinn PTO backoff and m-quic ACK feedback · Quinn client, port 34307.** The client Finished in Handshake packet 0 was dropped. The server deferred the received 1-RTT request and later received ACK-only Handshake packets 2 and 4. Its remaining Handshake transmissions carried CRYPTO without ACK ranges, so Quinn had no Handshake loss feedback. After four Initial PTOs and a first RTT sample of about 1.03 s, Quinn's estimated Handshake PTO was about 49.6 s after Finished, beyond its 30 s idle timeout. Commit `c1d81cb` piggybacks received ACK-only ranges on outgoing Handshake packets. The deterministic test recovers Finished through client loss detection before a client PTO. [RFC 9000 §13.2.1](https://www.rfc-editor.org/rfc/rfc9000.html#section-13.2.1) · [RFC 9002 §6.2.1](https://www.rfc-editor.org/rfc/rfc9002.html#section-6.2.1)
+
+The saved captures and packet-by-packet analysis are on the benchmark VM under `~/work/qir/srv-c7a89fd/` and `~/work/logs/l1-analysis.md`. Both fixes passed local tests. Official runner results above are from the original images.
 
 ## Run locally
 
