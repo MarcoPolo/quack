@@ -418,9 +418,9 @@ func (c *Conn) sendPacket(i int, b []byte, mtuProbe bool, pathKind byte, pathTok
 	pn := s.next
 	b = binary.BigEndian.AppendUint32(b, uint32(pn))
 	var ackThrough uint64
-	// A Handshake ACK may be the only evidence that the peer's Finished
-	// was lost. Include it on outgoing packets even for ACK-only ranges.
-	if !early && !probingOnly && (ackDue || s.largestEliciting > s.oldestPN || i == 1 && s.recv.n != 0) {
+	// Initial and Handshake ACKs can expose lost CRYPTO to the peer even
+	// when only ACK-only packets arrived. Piggyback their ranges as well.
+	if !early && !probingOnly && (ackDue || s.largestEliciting > s.oldestPN || i < 2 && s.recv.n != 0) {
 		before := len(b)
 		var delay uint64
 		if i == 2 {
@@ -436,6 +436,9 @@ func (c *Conn) sendPacket(i int, b []byte, mtuProbe bool, pathKind byte, pathTok
 			ack := appendAck(scratch[:0], &s.recv, delay, s.receivedECN)
 			if len(ack) <= cap(b)-len(b)-16-reserve {
 				b = append(b, ack...)
+			} else if minSize != 0 {
+				// Coalesce only when the Handshake probe can carry its ACK.
+				return 0
 			}
 		} else {
 			b = appendAck(b, &s.recv, delay, s.receivedECN)

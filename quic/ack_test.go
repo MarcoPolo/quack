@@ -2,6 +2,7 @@ package quic
 
 import (
 	"bytes"
+	"crypto/tls"
 	"net/netip"
 	"testing"
 )
@@ -152,6 +153,78 @@ func TestACKOfACKOnlyPacketTrimsRanges(t *testing.T) {
 	p.prepare()
 	if p.server.Send(p.now, p.packets[:1]) != 1 || s.previous(s.next-1).ackThrough != 0 {
 		t.Fatal("retired ACK was repeated on a later PING")
+	}
+}
+
+func TestInitialProbeAcknowledgesACKOnlyPackets(t *testing.T) {
+	client, server := featureConfigs(t)
+	client.TLS.CurvePreferences = []tls.CurveID{tls.X25519MLKEM768}
+	server.TLS.CurvePreferences = client.TLS.CurvePreferences
+	p := newFeaturePair(t, client, server)
+	p.sendClient()
+	for p.server = range p.endpoint.Connections() {
+	}
+	if p.server == nil || p.client.spaces[0].next != 2 {
+		t.Fatal("expected a two-packet ClientHello")
+	}
+	in, out := &p.client.spaces[0], &p.server.spaces[0]
+	p.now += 5 * recoveryMS
+	p.prepare()
+	p.server.Send(p.now, p.packets[:]) // Lose the first ServerHello flight.
+	if out.active == 0 || out.sent[0].body.kind != 6 {
+		t.Fatal("missing server Initial CRYPTO")
+	}
+	serverHello := out.sent[0].pn
+	firstProbe := out.next
+	p.now = p.server.NextTimeout()
+	p.server.HandleTimeout(p.now)
+	p.prepare()
+	p.server.Send(p.now, p.packets[:]) // Lose the ServerHello probes too.
+	if out.next <= firstProbe || out.active == 0 || out.sent[out.active-1].body.kind != 6 {
+		t.Fatal("missing ServerHello retransmissions")
+	}
+
+	// Model a peer that stops probing Initial. It sends only Initial ACKs
+	// in response to the client's retransmitted ClientHello.
+	p.now = max(p.now, p.client.NextTimeout())
+	p.client.HandleTimeout(p.now)
+	var ackOnly [2]uint64
+	p.prepare()
+	if p.client.Send(p.now, p.packets[:len(ackOnly)]) != len(ackOnly) || in.active != 4 {
+		t.Fatal("missing ClientHello probes")
+	}
+	reply := p.packets[len(ackOnly) : len(ackOnly)+1]
+	for i := range ackOnly {
+		p.addressed[0] = AddressedDatagram{Datagram: p.packets[i], Addr: p.peer}
+		p.endpoint.Receive(p.now, p.addressed[:1])
+		p.now += 5 * recoveryMS
+		ackOnly[i] = out.next
+		if p.server.Send(p.now, reply) != 1 || out.next != ackOnly[i]+1 || out.previous(ackOnly[i]).eliciting {
+			t.Fatal("expected a standalone server Initial ACK")
+		}
+		if err := p.client.Receive(p.now, reply); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p.prepare()
+	if in.active != 0 || in.largestEliciting != 0 || p.client.Send(p.now, p.packets[:1]) != 0 {
+		t.Fatal("expected all ClientHello packets acknowledged and no standalone client ACK")
+	}
+
+	p.now = p.client.NextTimeout()
+	p.client.HandleTimeout(p.now)
+	p.prepare()
+	if p.client.Send(p.now, p.packets[:1]) != 1 || in.active != 1 || in.sent[0].body.kind != 1 {
+		t.Fatal("expected an Initial PING probe")
+	}
+	p.receiveServer(1)
+	for _, pn := range ackOnly {
+		if out.previous(pn).status != packetAcked {
+			t.Errorf("client probe did not acknowledge server Initial packet %d", pn)
+		}
+	}
+	if out.largestAck < firstProbe+1+packetThreshold || out.previous(serverHello).status != packetLost || out.retries == 0 {
+		t.Fatal("client probe ACK did not expose the missing ServerHello")
 	}
 }
 
