@@ -123,10 +123,15 @@ func (c *Conn) acknowledge(i int, r *reader, ecn bool) error {
 		start = end - length - 1
 		count--
 	}
+	ceIncreased := false
 	if ecn {
 		r.v()
 		r.v()
-		r.v()
+		ce := r.v()
+		if !r.bad && ce > s.reportedCE {
+			s.reportedCE = ce
+			ceIncreased = true
+		}
 	}
 	if r.bad {
 		return ErrProtocol
@@ -150,7 +155,11 @@ func (c *Conn) acknowledge(i int, r *reader, ecn bool) error {
 		c.ptoCount = 0
 	}
 	c.detectLoss(i)
-	if undoReady {
+	if ceIncreased {
+		// We send Not-ECT. Treat reported CE as a veto on undo, including
+		// for losses detected by this ACK.
+		c.undo.event = 0
+	} else if undoReady {
 		// This ACK can also expose further losses in the same recovery
 		// period or start a new one. Process those before restoring.
 		c.undoCongestion()

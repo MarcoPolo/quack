@@ -167,6 +167,7 @@ type space struct {
 	ackCount                                            uint8
 	ackAt, largestReceivedAt                            Time
 	receivedECN                                         [4]uint64
+	reportedCE                                          uint64 // Highest cumulative CE count reported by the peer.
 	next, largestAck                                    uint64 // largest acknowledged plus one
 	reordering                                          reorderingThresholds
 	sent                                                [512]sentPacket

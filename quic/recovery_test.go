@@ -23,12 +23,17 @@ func recordRecoveryPacket(c *Conn, space int, pn uint64, sent Time) {
 
 func ackRecovery(t *testing.T, c *Conn, space int, pns ...uint64) {
 	t.Helper()
+	ackRecoveryECN(t, c, space, 0, pns...)
+}
+
+func ackRecoveryECN(t *testing.T, c *Conn, space int, ce uint64, pns ...uint64) {
+	t.Helper()
 	var received ranges
 	for _, pn := range pns {
 		received.add(pn, pn+1)
 	}
-	b := appendAck(nil, &received, 0, [4]uint64{})
-	if err := c.acknowledge(space, &reader{b: b[1:]}, false); err != nil {
+	b := appendAck(nil, &received, 0, [4]uint64{CE: ce})
+	if err := c.acknowledge(space, &reader{b: b[1:]}, ce != 0); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -235,5 +240,48 @@ func TestUndoRequiresRetainedLossHistory(t *testing.T) {
 	ackRecovery(t, c, 2, 0, 1)
 	if c.cubicState != reduced || c.RecoveryStats().CongestionUndos != 0 || c.RecoveryStats().SpuriousLosses != 1 {
 		t.Fatalf("incomplete history led to an undo; stats %+v", c.RecoveryStats())
+	}
+}
+
+func TestCEReportInvalidatesUndo(t *testing.T) {
+	c := recoveryConn()
+	s := &c.spaces[2]
+	recordRecoveryPacket(c, 2, 0, 0)
+	s.next, s.largestAck = 4, 4
+	c.now = 30 * recoveryMS
+	c.detectLoss(2)
+	reduced := c.cubicState
+
+	// The late ACK also reports CE.
+	ackRecoveryECN(t, c, 2, 2, 0)
+	if c.cubicState != reduced || c.RecoveryStats().CongestionUndos != 0 {
+		t.Fatal("an ACK reporting new CE undid the active congestion event")
+	}
+
+	recordRecoveryPacket(c, 2, 4, c.now+1)
+	s.next, s.largestAck = 9, 9
+	c.now += 31 * recoveryMS
+	c.detectLoss(2)
+	// Lower and unchanged counts cannot veto undo for a later loss.
+	ackRecoveryECN(t, c, 2, 1, 5)
+	ackRecoveryECN(t, c, 2, 2, 4)
+	if c.cubicState != reduced || c.RecoveryStats().CongestionUndos != 1 {
+		t.Fatal("a repeated CE count prevented undo of a later spurious reduction")
+	}
+}
+
+func TestCEReportWithNewCongestionEvent(t *testing.T) {
+	c := recoveryConn()
+	s := &c.spaces[2]
+	recordRecoveryPacket(c, 2, 0, 0)
+	s.next = 4
+	*s.previous(3) = packetHistory{eliciting: true}
+	c.now = 30 * recoveryMS
+	ackRecoveryECN(t, c, 2, 1, 3)
+
+	reduced := c.cubicState
+	ackRecovery(t, c, 2, 0)
+	if reduced.cwnd >= 12000 || c.cubicState != reduced || c.RecoveryStats().CongestionUndos != 0 {
+		t.Fatalf("undo changed reduction from ACK with new CE; state %+v, stats %+v", c.cubicState, c.RecoveryStats())
 	}
 }
