@@ -52,6 +52,10 @@ The VM2 runner completed 7 of 50 handshakes in L1 and 18 of 50 in C1. In both ca
 
 Commit `e696391` shares the two PTO datagrams across Initial and Handshake, packs missing Initial CRYPTO first, and coalesces Handshake CRYPTO where it fits. The deterministic X25519MLKEM768 test drops the first flight and confirms the handshake after one PTO round. The historical three-run comparison is in `~/work/logs/qgl1.txt`. The fix was verified with local tests. [RFC 9002 §6.2.4](https://www.rfc-editor.org/rfc/rfc9002.html#section-6.2.4)
 
+### m-quic client handshake corruption (C1) against quic-go at `8a9accf`
+
+On client port 38850, quic-go's ServerHello and its Initial retransmissions were lost. The server eventually probed only in Handshake and answered the client's Initial probes with standalone ACKs. The client's Initial PINGs omitted ACKs for those packets, leaving quic-go without the Initial packet numbers it needed to detect the loss. m-quic now includes received ACK-only ranges on outgoing Initial packets as it does in Handshake. The deterministic test verifies that an Initial PING probe acknowledges the server's standalone ACKs and exposes the missing ServerHello. [RFC 9000 §13.2.1](https://www.rfc-editor.org/rfc/rfc9000.html#section-13.2.1) · [RFC 9000 §13.2.4](https://www.rfc-editor.org/rfc/rfc9000.html#section-13.2.4)
+
 ## Run locally
 
 Use Linux with Go, Bash, Python 3, OpenSSL, iproute2 (`ss`), GNU coreutils and ripgrep. The runner expects the following binaries under `INTEROP_PEERS`, which defaults to `/workspace/interop-peers`.
