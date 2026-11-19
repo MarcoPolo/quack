@@ -233,7 +233,9 @@ func (c *Conn) framesAt(i int, data []byte, early bool, localSequence uint64) (u
 			if c.server {
 				return 0, typ, ErrProtocol
 			}
-			r.take(r.v())
+			if token := r.take(r.v()); len(token) == 0 {
+				return 0, typ, errFrameEncoding
+			}
 		case typ == 0x1e:
 			if c.server {
 				return 0, typ, ErrProtocol

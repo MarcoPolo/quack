@@ -43,6 +43,7 @@ func TestFrameTransportErrors(t *testing.T) {
 		{name: "negative ACK range after gap", frame: []byte{2, 0, 0, 1, 0, 0, 0}, frameType: 2, code: 7},
 		{name: "ACK of unsent packet", frame: append(varint([]byte{2}, maxOffset), 0, 0, 0), frameType: 2, code: 0x0a},
 		{name: "truncated CRYPTO", frame: []byte{6, 0, 1}, frameType: 6, code: 7},
+		{name: "empty NEW_TOKEN", fromServer: true, prefix: []byte{7, 1, 0xff}, frame: []byte{7, 0}, frameType: 7, code: 7},
 		{name: "CRYPTO offset overflow", frame: cryptoAt(maxOffset, 'x'), frameType: 6, code: 7},
 		{name: "CRYPTO buffer limit", frame: cryptoAt(cryptoLimit, 'x'), frameType: 6, code: 0x0d},
 		{name: "MAX_STREAMS bidi overflow", frame: varint([]byte{0x12}, maxStreamCount+1), frameType: 0x12, code: 7},
