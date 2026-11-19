@@ -176,26 +176,55 @@ func (c *Conn) receivePacket(b []byte, ecn ECN, receivedAt Time) (int, bool, uin
 	}
 	pn := decodePN(expected, truncated, uint(n*8))
 	h := p[:off+n]
-	update := false
-	if i == 2 && !early && (p[0]&4 != 0) != s.rxPhase {
-		if pn < s.phaseStart {
-			key = &s.rxOld
-		} else {
+	var alternate *packetKey
+	if i == 2 && !early {
+		if s.rxOld.aead != nil {
+			alternate = &s.rxOld
+		}
+		if (p[0]&4 != 0) != s.rxPhase {
 			key = &s.rxNext
-			update = true
+			if pn < s.phaseStart && alternate != nil {
+				key, alternate = alternate, key
+			}
 		}
 	}
 	if key.aead == nil {
 		return end, false, 0, nil
 	}
 	data, err := key.aead.Open(p[off+n:off+n], key.packetNonce(pn), p[off+n:], h)
+	if err != nil && alternate != nil {
+		// The previous and next keys have the same phase bit. Try both on
+		// failure while the old key is retained, even for an apparent current
+		// phase, so failed authentication does the same work for either bit.
+		// The first Open may have overwritten the ciphertext in scratch.
+		fallback, fallbackErr := alternate.aead.Open(p[off+n:off+n], alternate.packetNonce(pn), b[off+n:end], h)
+		if key != &s.rx {
+			key, data, err = alternate, fallback, fallbackErr
+		}
+	}
 	if err != nil {
 		c.authFailures++
 		return end, false, 0, c.checkIntegrityLimit(key.suite)
 	}
-	// Authenticate duplicates before deciding whether to check for a reset.
-	if c.close.state == Active && pn < expected && (pn < s.oldestPN || s.recv.contains(pn)) {
-		return end, true, 0, nil
+	if c.close.state == Active {
+		switch key {
+		case &s.rxOld:
+			if pn > s.phaseStart {
+				return end, true, 0, errKeyUpdate
+			}
+			s.largestOldPN = max(s.largestOldPN, pn)
+		case &s.rx:
+			if pn < s.phaseStart {
+				if pn < s.largestOldPN {
+					return end, true, 0, errKeyUpdate
+				}
+				s.phaseStart = pn
+			}
+		}
+		// Authenticate duplicates before deciding whether to check for a reset.
+		if pn < expected && (pn < s.oldestPN || s.recv.contains(pn)) {
+			return end, true, 0, nil
+		}
 	}
 	reserved := (i == 2 && !early && p[0]&0x18 != 0) || ((i != 2 || early) && p[0]&0x0c != 0)
 	if c.close.state == Closing {
@@ -213,7 +242,7 @@ func (c *Conn) receivePacket(b []byte, ecn ECN, receivedAt Time) (int, bool, uin
 	if reserved {
 		return end, true, 0, ErrProtocol
 	}
-	if update {
+	if key == &s.rxNext {
 		if !c.confirmed || pn < expected {
 			return end, true, 0, errKeyUpdate
 		}
@@ -221,6 +250,7 @@ func (c *Conn) receivePacket(b []byte, ecn ECN, receivedAt Time) (int, bool, uin
 		s.oldKeyUntil = c.now + 3*c.ptoPeriod(2)
 		s.rxPhase = !s.rxPhase
 		s.phaseStart = pn
+		s.largestOldPN = max(expected, 1) - 1
 		if err := s.rx.next(&s.rxNext); err != nil {
 			return end, true, 0, err
 		}

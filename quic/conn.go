@@ -175,7 +175,9 @@ type space struct {
 	active                                              int
 	rxNext, rxOld, txNext                               packetKey
 	rxPhase, txPhase                                    bool
-	phaseStart, txPhaseStart                            uint64
+	phaseStart                                          uint64 // Lowest packet number authenticated with the current read key after an update.
+	largestOldPN                                        uint64 // Highest packet number authenticated with the previous read key.
+	txPhaseStart                                        uint64
 	rx, tx                                              packetKey
 	recv                                                ranges
 	largestEliciting                                    uint64 // Largest received ack-eliciting packet number, plus one.

@@ -1,6 +1,7 @@
 package quic
 
 import (
+	"bytes"
 	"encoding/binary"
 	"testing"
 )
@@ -88,5 +89,65 @@ func TestClientDiscardsInitialWithToken(t *testing.T) {
 	}
 	if s := &c.spaces[0]; s.recv.contains(0) || !s.recv.contains(1) || c.State() != Active {
 		t.Fatalf("Initial receive ranges = %+v, state = %v, want only the packet without a token on an active connection", s.recv.a[:s.recv.n], c.State())
+	}
+}
+
+func TestKeyUpdatePacketNumberOrdering(t *testing.T) {
+	type packet struct {
+		offset uint64
+		old    bool
+	}
+	for _, tc := range []struct {
+		name     string
+		accepted []packet
+		rejected packet
+	}{
+		{"old after new", []packet{{1, false}, {0, true}}, packet{2, true}},
+		{"old after reordered new", []packet{{3, false}, {1, false}, {0, true}}, packet{2, true}},
+		{"reordered new after old", []packet{{3, false}, {2, true}}, packet{1, false}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newCorePair(t, false, DatagramSize, DatagramSize)
+			from, to := p.client, p.server
+			tx, rx := &from.spaces[2], &to.spaces[2]
+			firstPN, oldKey, oldPhase := tx.next, tx.tx, tx.txPhase
+			if err := tx.advanceWriteKeys(); err != nil {
+				t.Fatal(err)
+			}
+			ping := func(p packet) []byte {
+				key, phase := &tx.tx, tx.txPhase
+				if p.old {
+					key, phase = &oldKey, oldPhase
+				}
+				first := byte(0x43)
+				if phase {
+					first |= 4
+				}
+				pn := firstPN + p.offset
+				tx.next = max(tx.next, pn+1)
+				return protectTestPacket(key, append([]byte{first}, to.LocalID()...), []byte{1}, pn)
+			}
+			receive := func(b []byte) error { return to.Receive(p.now, []Datagram{{Data: b}}) }
+			for _, pkt := range tc.accepted {
+				if err := receive(ping(pkt)); err != nil || !rx.recv.contains(firstPN+pkt.offset) {
+					t.Fatalf("did not accept reordered packet %+v: %v", pkt, err)
+				}
+			}
+			if rx.rxPhase != tx.txPhase || rx.rxOld.aead == nil {
+				t.Fatal("receiver did not update while retaining old keys")
+			}
+			violating := ping(tc.rejected)
+			corrupt := bytes.Clone(violating)
+			corrupt[len(corrupt)-1] ^= 1
+			failures := to.authFailures
+			if err := receive(corrupt); err != nil || to.authFailures != failures+1 || to.State() != Active {
+				t.Fatalf("corrupt packet returned %v, failures=%d, state=%v", err, to.authFailures, to.State())
+			}
+			assertLocalTransportError(t, to, receive(violating), 0x0e)
+			if rx.recv.contains(firstPN+tc.rejected.offset) || to.authFailures != failures+1 {
+				t.Fatal("authenticated packet with inconsistent key ordering was recorded as received or as an authentication failure")
+			}
+			deliverTransportClose(p, from, to, 0x0e)
+		})
 	}
 }
