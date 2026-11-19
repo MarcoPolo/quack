@@ -55,9 +55,7 @@ func (c *Conn) discard(i int) {
 	}
 	s.active = 0
 	c.ptoCount = 0
-	if c.probeSpace == i {
-		c.probe = 0
-	}
+	c.probes[i] = 0
 }
 func (c *Conn) acknowledge(i int, r *reader, ecn bool) error {
 	s := &c.spaces[i]
@@ -515,6 +513,16 @@ func (c *Conn) HandleTimeout(now Time) {
 		}
 	}
 	c.ptoCount++
-	c.probeSpace = i
-	c.probe = 2
+	c.probes = [3]uint8{}
+	c.probes[i] = 2
+	if c.server && i < 2 {
+		other := 1 - i
+		s := &c.spaces[other]
+		// Until the client receives ServerHello it can only read Initials.
+		// Probe both spaces when possible, including lost CRYPTO queued
+		// behind a congestion window filled by the other space.
+		if !s.discarded && (s.active != 0 || s.retries != 0) {
+			c.probes[i], c.probes[other] = 1, 1
+		}
+	}
 }

@@ -172,7 +172,7 @@ func TestHandshakePTORepeatsACK(t *testing.T) {
 	}
 	p.now = p.client.NextTimeout()
 	p.client.HandleTimeout(p.now)
-	if p.client.probe == 0 || p.client.probeSpace != 1 {
+	if p.client.probes != [3]uint8{1: 2} {
 		t.Fatal("expected a Handshake PTO")
 	}
 	p.prepare()

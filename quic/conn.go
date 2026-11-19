@@ -250,8 +250,7 @@ type Conn struct {
 	ptoCount                        uint
 	ackExponent                     uint
 	maxAckDelay                     Time
-	probe                           int
-	probeSpace                      int
+	probes                          [3]uint8
 	now                             Time
 	err                             error
 	scratch                         []byte

@@ -67,7 +67,7 @@ func (c *Conn) resetPathRecovery(old, peer netip.AddrPort) {
 	c.path.recoveryPN = c.spaces[2].next
 	c.spaces[2].persistentEnd = c.path.recoveryPN
 	c.spaces[2].reordering = reorderingThresholds{}
-	c.ptoCount, c.probe = 0, 0
+	c.ptoCount, c.probes = 0, [3]uint8{}
 }
 
 func (c *Conn) pathTimeout() Time {

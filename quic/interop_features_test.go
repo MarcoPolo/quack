@@ -307,7 +307,7 @@ func TestServerCloseRateLimitAndDrain(t *testing.T) {
 		t.Fatalf("initial close sent %d datagrams", n)
 	}
 	// Drop the first close, then provoke retransmission with an authenticated PING.
-	p.client.probe, p.client.probeSpace = 1, 2
+	p.client.probes[2] = 1
 	p.prepare()
 	n := p.client.Send(p.now, p.packets[:])
 	if n == 0 {
@@ -359,7 +359,7 @@ func TestEndpointRebinding(t *testing.T) {
 			old := p.peer
 			p.peer = netip.MustParseAddrPort(addr)
 			p.now += 100000
-			p.client.probe, p.client.probeSpace = 1, 2
+			p.client.probes[2] = 1
 			p.prepare()
 			if n := p.client.Send(p.now, p.packets[:]); n == 0 {
 				t.Fatal("missing authenticated packet")
@@ -399,7 +399,7 @@ func TestPathValidationRetriesAndExpires(t *testing.T) {
 	old := p.peer
 	p.peer = netip.MustParseAddrPort("127.0.0.1:23456")
 	p.now += 100000
-	p.client.probe, p.client.probeSpace = 1, 2
+	p.client.probes[2] = 1
 	p.sendClient()
 
 	p.drop = func(fromClient bool, _ Datagram) bool { return !fromClient }

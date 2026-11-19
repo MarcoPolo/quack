@@ -435,7 +435,7 @@ func (c *Conn) sendPacket(i int, b []byte, mtuProbe bool, pathKind byte, pathTok
 		}
 	}
 	var body segment
-	probing := !closing && c.probe > 0 && c.probeSpace == i
+	probing := !closing && c.probes[i] != 0
 	canSend := i != 2 || probing || c.pacingLimit < 0 || c.inFlight+cap(b) <= c.pacingLimit
 	if pathKind != 0 {
 		body.kind = 1
@@ -525,7 +525,7 @@ func (c *Conn) sendPacket(i int, b []byte, mtuProbe bool, pathKind byte, pathTok
 			c.sentSinceReceive = true
 		}
 		if probing && !mtuProbe {
-			c.probe--
+			c.probes[i]--
 		}
 	}
 	if !c.server && i == 1 {

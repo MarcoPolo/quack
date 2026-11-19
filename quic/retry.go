@@ -52,7 +52,7 @@ func (c *Conn) receiveRetry(b, dst, src []byte, off int) error {
 	s.historyFloor, s.largestAck = s.next, s.next
 	s.reportedCE = 0
 	s.reordering = reorderingThresholds{}
-	c.ptoCount, c.probe = 0, 0
+	c.ptoCount, c.probes = 0, [3]uint8{}
 	c.srtt, c.rttvar, c.minRTT, c.latestRTT = 0, 0, 0, 0
 	c.cwnd = initialCwnd(c.PLPMTU())
 	c.undo.event = 0

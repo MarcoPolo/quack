@@ -1,6 +1,9 @@
 package quic
 
-import "testing"
+import (
+	"crypto/tls"
+	"testing"
+)
 
 const recoveryMS Time = 1e6
 
@@ -38,29 +41,77 @@ func ackRecoveryECN(t *testing.T, c *Conn, space int, ce uint64, pns ...uint64) 
 	}
 }
 
-func TestLossQueuesAnotherFlightWhileRetransmissionsArePending(t *testing.T) {
-	c := recoveryConn()
-	c.senderStats = new(senderStats)
-	s := &c.spaces[2]
-	for range sentPacketLimit {
-		s.retry[s.retries] = segment{kind: 8, length: 1, offset: uint64(s.retries)}
-		s.retries++
-	}
-	const flight = sentPacketLimit - 2
-	for pn := range uint64(flight) {
-		recordRecoveryPacket(c, 2, pn, 0)
-		s.sent[pn].body = segment{kind: 8, length: 1, offset: sentPacketLimit + pn}
-	}
-	s.next++
-	s.largestAck = s.next
-	c.now = c.lossDelay(s)
-	c.detectLoss(2)
-	if c.Err() != nil || s.active != 0 || c.inFlight != 0 || s.retries != sentPacketLimit+flight {
-		t.Fatalf("after losing a flight with pending retries: err=%v, active=%d, flight bytes=%d, retries=%d",
-			c.Err(), s.active, c.inFlight, s.retries)
-	}
-	if stats, _ := c.SenderStats(); stats.PeakRetransmissionQueue != s.retries {
-		t.Fatalf("peak retransmission queue %d, want %d", stats.PeakRetransmissionQueue, s.retries)
+func TestServerPTOProbesInitialAndHandshake(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		lost bool
+	}{
+		{"Initial in flight", false},
+		{"Initial queued behind congestion window", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client, server := featureConfigs(t)
+			client.TLS.CurvePreferences = []tls.CurveID{tls.X25519}
+			server.TLS.CurvePreferences = client.TLS.CurvePreferences
+			p := newFeaturePair(t, client, server)
+			p.sendClient()
+			p.receiveServer(1) // A second padded datagram supplies amplification credit.
+			for p.server = range p.endpoint.Connections() {
+			}
+			c := p.server
+			initial, handshake := &c.spaces[0], &c.spaces[1]
+			p.now += 5 * recoveryMS
+			p.prepare()
+			if n := c.Send(p.now, p.packets[:]); n != 2 || initial.active != 1 || handshake.active != 1 {
+				t.Fatalf("expected separate Initial and Handshake packets, sent %d datagrams", n)
+			}
+			// Drop the first flight. A Handshake packet alone cannot advance TLS.
+			if tc.lost {
+				// Model the later Initial ACK-only traffic and the duplicate
+				// Handshake flight from earlier PTOs.
+				initial.ack = true
+				if n := c.Send(p.now, p.packets[:1]); n != 1 || initial.active != 1 {
+					t.Fatal("missing Initial ACK-only packet")
+				}
+				for range 3 {
+					handshake.retry[0], handshake.retries = handshake.sent[0].body, 1
+					if n := c.Send(p.now, p.packets[:1]); n != 1 {
+						t.Fatal("missing Handshake retransmission")
+					}
+				}
+				c.setTime(p.now + 100*recoveryMS)
+				c.cwnd = 3 * c.MaxUDPPayloadSize()
+				ackRecovery(t, c, 0, 1)
+				if initial.active != 0 || initial.retries != 1 ||
+					c.inFlight+c.MaxUDPPayloadSize() <= c.cwnd {
+					t.Fatal("expected Initial loss detection to queue CRYPTO with no congestion credit")
+				}
+				p.prepare()
+				if n := c.Send(c.now, p.packets[:]); n != 0 {
+					t.Fatalf("sent %d datagrams before PTO", n)
+				}
+			}
+
+			p.now = c.NextTimeout()
+			c.HandleTimeout(p.now)
+			p.prepare()
+			n := c.Send(p.now, p.packets[:])
+			if n != 2 || packetKind(p.packets[0].Data[0], Version1) != 0 ||
+				packetKind(p.packets[1].Data[0], Version1) != 2 {
+				t.Fatal("PTO did not send one Initial and one Handshake datagram")
+			}
+			if !c.validated && c.sentBytes > 3*c.receivedBytes {
+				t.Fatal("probes exceeded the amplification limit")
+			}
+			if err := p.client.Receive(p.now, p.packets[:n]); err != nil {
+				t.Fatal(err)
+			}
+			p.sendClient()
+			p.sendServer()
+			if !p.client.Confirmed() || !c.Confirmed() {
+				t.Fatal("handshake did not complete after receiving the probes")
+			}
+		})
 	}
 }
 
@@ -309,5 +360,31 @@ func TestCEReportWithNewCongestionEvent(t *testing.T) {
 	ackRecovery(t, c, 2, 0)
 	if reduced.cwnd >= 12000 || c.cubicState != reduced || c.RecoveryStats().CongestionUndos != 0 {
 		t.Fatalf("undo changed reduction from ACK with new CE; state %+v, stats %+v", c.cubicState, c.RecoveryStats())
+	}
+}
+
+func TestLossQueuesAnotherFlightWhileRetransmissionsArePending(t *testing.T) {
+	c := recoveryConn()
+	c.senderStats = new(senderStats)
+	s := &c.spaces[2]
+	for range sentPacketLimit {
+		s.retry[s.retries] = segment{kind: 8, length: 1, offset: uint64(s.retries)}
+		s.retries++
+	}
+	const flight = sentPacketLimit - 2
+	for pn := range uint64(flight) {
+		recordRecoveryPacket(c, 2, pn, 0)
+		s.sent[pn].body = segment{kind: 8, length: 1, offset: sentPacketLimit + pn}
+	}
+	s.next++
+	s.largestAck = s.next
+	c.now = c.lossDelay(s)
+	c.detectLoss(2)
+	if c.Err() != nil || s.active != 0 || c.inFlight != 0 || s.retries != sentPacketLimit+flight {
+		t.Fatalf("after losing a flight with pending retries: err=%v, active=%d, flight bytes=%d, retries=%d",
+			c.Err(), s.active, c.inFlight, s.retries)
+	}
+	if stats, _ := c.SenderStats(); stats.PeakRetransmissionQueue != s.retries {
+		t.Fatalf("peak retransmission queue %d, want %d", stats.PeakRetransmissionQueue, s.retries)
 	}
 }
