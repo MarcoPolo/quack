@@ -66,6 +66,7 @@ func (c *Conn) changePMTU(size int) {
 	}
 	c.mtu.size = size
 	// Keep the byte window and restart CUBIC's packet-size-dependent epoch.
+	c.undo.event = 0
 	c.cwnd = max(c.cwnd, 2*size)
 	c.cubicEpoch = -1
 	c.cubicMax, c.cubicPrior, c.cubicCredit = 0, 0, 0

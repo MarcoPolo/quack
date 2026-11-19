@@ -142,6 +142,7 @@ const (
 
 type packetHistory struct {
 	time                Time
+	lossEvent           uint32
 	status              lossStatus
 	rttKnown, eliciting bool
 	timeThresholdLoss   bool
@@ -213,7 +214,6 @@ type Conn struct {
 	advertiseData                                            bool
 	started, peerValidated                                   bool
 	lastSend, appLimitedSince                                Time
-	cubicPrior, cubicCredit                                  float64
 	idleAt, idlePeriod                                       Time
 	sentSinceReceive                                         bool
 	tls                                                      *tls.QUICConn
@@ -229,25 +229,24 @@ type Conn struct {
 	inlineStreams                                            [MaxConcurrentStreams]stream
 	peerData, peerStream, peerBidi, dataSent                 uint64
 	receivedBytes, sentBytes                                 int
-	inFlight, cwnd, ssthresh                                 int
-	recoveryStats                                            RecoveryStats
-	pacing                                                   pacer
-	pacingBlocked                                            bool
-	pacingLimit                                              int
-	recoveryStart, srtt, rttvar, minRTT, latestRTT           Time
-	cubicEpoch                                               Time
-	cubicMax, cubicOrigin, cubicK                            float64
-	renoWindow                                               float64
-	ptoCount                                                 uint
-	ackExponent                                              uint
-	maxAckDelay                                              Time
-	probe                                                    int
-	probeSpace                                               int
-	now                                                      Time
-	err                                                      error
-	scratch                                                  []byte
-	mtu                                                      pathMTU
-	udpPayload, peerPayload                                  int
+	inFlight                                                 int
+	cubicState
+	undo                            congestionUndo
+	recoveryStats                   RecoveryStats
+	pacing                          pacer
+	pacingBlocked                   bool
+	pacingLimit                     int
+	srtt, rttvar, minRTT, latestRTT Time
+	ptoCount                        uint
+	ackExponent                     uint
+	maxAckDelay                     Time
+	probe                           int
+	probeSpace                      int
+	now                             Time
+	err                             error
+	scratch                         []byte
+	mtu                             pathMTU
+	udpPayload, peerPayload         int
 }
 
 func NewClient(cfg Config) (*Conn, error) {
@@ -295,7 +294,9 @@ func newConn(cfg Config, dst, src []byte, server bool, slot int, original []byte
 	}
 	c := &Conn{udpPayload: cfg.MaxUDPPayloadSize, peerPayload: MaxDatagramSize,
 		mtu:     pathMTU{size: minInitialSize, route: pathPayloadLimit(cfg.PathUDPPayloadLimit), target: minInitialSize},
-		scratch: make([]byte, cfg.MaxUDPPayloadSize), server: server, localLen: 8, cwnd: initialCwnd(minInitialSize), ssthresh: 1 << 30, recoveryStart: -1, cubicEpoch: -1, ackExponent: 3, maxAckDelay: 25e6, idlePeriod: 30e9, idleAt: 30e9, appLimitedSince: -1}
+		scratch: make([]byte, cfg.MaxUDPPayloadSize), server: server, localLen: 8,
+		cubicState:  cubicState{cwnd: initialCwnd(minInitialSize), ssthresh: 1 << 30, recoveryStart: -1, cubicEpoch: -1},
+		ackExponent: 3, maxAckDelay: 25e6, idlePeriod: 30e9, idleAt: 30e9, appLimitedSince: -1}
 	c.versions = versionState{original: version, current: version, enabled: cfg.EnableVersion2}
 	c.sessions, c.allowEarly = cfg.EnableSessions, cfg.EnableSessions && cfg.AllowEarlyData
 	if slots := cfg.streamSlots(); slots <= len(c.inlineStreams) {

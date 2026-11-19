@@ -54,6 +54,7 @@ func (c *Conn) receiveRetry(b, dst, src []byte, off int) error {
 	c.ptoCount, c.probe = 0, 0
 	c.srtt, c.rttvar, c.minRTT, c.latestRTT = 0, 0, 0, 0
 	c.cwnd = initialCwnd(c.PLPMTU())
+	c.undo.event = 0
 	c.ssthresh, c.recoveryStart, c.cubicEpoch = 1<<30, -1, -1
 	c.cubicPrior, c.cubicMax, c.cubicOrigin, c.cubicK, c.cubicCredit, c.renoWindow = 0, 0, 0, 0, 0, 0
 	if c.early.aead != nil {

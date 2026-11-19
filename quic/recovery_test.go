@@ -6,8 +6,8 @@ const recoveryMS Time = 1e6
 
 func recoveryConn() *Conn {
 	return &Conn{
-		cwnd: 12000, ssthresh: 1 << 30, recoveryStart: -1, cubicEpoch: -1,
-		srtt: 30 * recoveryMS, minRTT: 30 * recoveryMS,
+		cubicState: cubicState{cwnd: 12000, ssthresh: 1 << 30, recoveryStart: -1, cubicEpoch: -1},
+		srtt:       30 * recoveryMS, minRTT: 30 * recoveryMS,
 		idleAt: Never, started: true, confirmed: true,
 	}
 }
@@ -118,5 +118,122 @@ func TestAdaptiveTimeThreshold(t *testing.T) {
 	ackRecovery(t, c, 2, 2)
 	if delay = c.lossDelay(s); delay != 2*c.srtt {
 		t.Fatalf("loss delay %d, want cap %d", delay, 2*c.srtt)
+	}
+}
+
+func TestUndoRequiresAllLossesInRecovery(t *testing.T) {
+	c := recoveryConn()
+	c.cubicState = cubicState{
+		cwnd: 18000, ssthresh: 14000, recoveryStart: -1, cubicEpoch: 0,
+		cubicMax: 16, cubicOrigin: 16, cubicK: 1, cubicPrior: 14, cubicCredit: .5, renoWindow: 15,
+	}
+	prior := c.cubicState
+
+	s := &c.spaces[2]
+	recordRecoveryPacket(c, 2, 0, 0)
+	recordRecoveryPacket(c, 2, 1, 0)
+	s.next, s.largestAck = 5, 5
+	c.now = 30 * recoveryMS
+	c.detectLoss(2)
+
+	h := &c.spaces[1]
+	recordRecoveryPacket(c, 1, 0, 0)
+	h.next, h.largestAck = 4, 4
+	c.detectLoss(1)
+	if c.cwnd >= prior.cwnd || c.RecoveryStats().CongestionEvents != 1 {
+		t.Fatalf("wanted a single window reduction, got cwnd %d and %+v", c.cwnd, c.RecoveryStats())
+	}
+
+	ackRecovery(t, c, 2, 0)
+	ackRecovery(t, c, 2, 0)
+	ackRecovery(t, c, 2, 1)
+	if c.cwnd >= prior.cwnd || c.RecoveryStats().CongestionUndos != 0 {
+		t.Fatal("restored CUBIC while a loss in the handshake space was still outstanding")
+	}
+
+	ackRecovery(t, c, 1, 0)
+	if c.cubicState != prior || c.RecoveryStats().CongestionUndos != 1 {
+		t.Fatalf("CUBIC state %+v, want %+v after undo; stats %+v", c.cubicState, prior, c.RecoveryStats())
+	}
+	if c.inFlight != 0 || s.retries != 2 || h.retries != 1 {
+		t.Fatal("undo changed bytes in flight or queued retransmissions")
+	}
+}
+
+func TestUndoKeepsEarlierReduction(t *testing.T) {
+	c := recoveryConn()
+	s := &c.spaces[2]
+	recordRecoveryPacket(c, 2, 0, 0)
+	s.next, s.largestAck = 4, 4
+	c.now = 30 * recoveryMS
+	c.detectLoss(2)
+	first := c.cubicState
+
+	recordRecoveryPacket(c, 2, 4, c.now+1)
+	s.next, s.largestAck = 8, 8
+	c.now += 31 * recoveryMS
+	c.detectLoss(2)
+	second := c.cubicState
+
+	ackRecovery(t, c, 2, 0)
+	if c.cubicState != second || c.RecoveryStats().CongestionUndos != 0 {
+		t.Fatal("ACK for the first loss undid the newer event")
+	}
+	ackRecovery(t, c, 2, 4)
+	if c.cubicState != first || c.RecoveryStats().CongestionUndos != 1 {
+		t.Fatal("undo failed to preserve the first event's reduction")
+	}
+}
+
+func TestUndoKeepsLargerCurrentWindow(t *testing.T) {
+	c := recoveryConn()
+	s := &c.spaces[2]
+	recordRecoveryPacket(c, 2, 0, 0)
+	s.next, s.largestAck = 4, 4
+	c.now = 30 * recoveryMS
+	c.detectLoss(2)
+
+	c.cwnd = 13000
+	current := c.cubicState
+	ackRecovery(t, c, 2, 0)
+	if c.cubicState != current || c.RecoveryStats().CongestionUndos != 0 {
+		t.Fatal("undo replaced the current CUBIC state after the window grew")
+	}
+}
+
+func TestPersistentCongestionInvalidatesUndo(t *testing.T) {
+	c := recoveryConn()
+	s := &c.spaces[2]
+	recordRecoveryPacket(c, 2, 0, 0)
+	recordRecoveryPacket(c, 2, 1, 100*recoveryMS)
+	s.next, s.largestAck = 5, 5
+	c.now = 135 * recoveryMS
+	c.detectLoss(2)
+	if c.cwnd != 2*c.MaxUDPPayloadSize() || c.minRTT != 0 {
+		t.Fatal("loss run did not declare persistent congestion")
+	}
+
+	ackRecovery(t, c, 2, 0, 1)
+	if c.cwnd != 2*c.MaxUDPPayloadSize() || c.RecoveryStats().CongestionUndos != 0 || c.RecoveryStats().SpuriousLosses != 2 {
+		t.Fatalf("late ACKs changed the collapsed window to %d; stats %+v", c.cwnd, c.RecoveryStats())
+	}
+}
+
+func TestUndoRequiresRetainedLossHistory(t *testing.T) {
+	c := recoveryConn()
+	s := &c.spaces[2]
+	recordRecoveryPacket(c, 2, 0, 0)
+	recordRecoveryPacket(c, 2, 1, 0)
+	s.next, s.largestAck = 5, 5
+	c.now = 30 * recoveryMS
+	c.detectLoss(2)
+	reduced := c.cubicState
+
+	// The history ring has overwritten packet zero.
+	s.next, s.historyFloor = uint64(len(s.history)+1), 1
+	*s.previous(0) = packetHistory{}
+	ackRecovery(t, c, 2, 0, 1)
+	if c.cubicState != reduced || c.RecoveryStats().CongestionUndos != 0 || c.RecoveryStats().SpuriousLosses != 1 {
+		t.Fatalf("incomplete history led to an undo; stats %+v", c.RecoveryStats())
 	}
 }

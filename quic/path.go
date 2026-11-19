@@ -58,6 +58,7 @@ func (c *Conn) resetPathRecovery(old, peer netip.AddrPort) {
 		return
 	}
 	c.resetPMTU()
+	c.undo.event = 0
 	c.cwnd, c.ssthresh = initialCwnd(c.MaxUDPPayloadSize()), 1<<30
 	c.recoveryStart, c.cubicEpoch = c.now, -1
 	c.srtt, c.rttvar, c.latestRTT, c.minRTT = 0, 0, 0, 0

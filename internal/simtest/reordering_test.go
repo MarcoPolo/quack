@@ -67,6 +67,9 @@ func TestReordering(t *testing.T) {
 						if r.rate() < 7 {
 							t.Errorf("reordered goodput %.3f Mbit/s, want at least 7", r.rate())
 						}
+						if serverStats.CongestionUndos == 0 {
+							t.Error("reordering did not exercise CUBIC undo")
+						}
 					}
 				})
 			})

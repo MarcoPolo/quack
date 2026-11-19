@@ -76,6 +76,9 @@ func TestImpairment(t *testing.T) {
 				if c.burst && server.dropped != 12 {
 					t.Fatalf("dropped %d in burst, want 12", server.dropped)
 				}
+				if stats.CongestionUndos != 0 {
+					t.Errorf("undid %d reductions in the loss-only scenario", stats.CongestionUndos)
+				}
 				t.Logf("loss goodput_mbps=%.3f server_drops=%d client_drops=%d spurious_losses=%d congestion_events=%d undos=%d",
 					r.rate(), server.dropped, client.dropped, stats.SpuriousLosses, stats.CongestionEvents, stats.CongestionUndos)
 			})

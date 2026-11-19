@@ -11,12 +11,26 @@ const (
 
 // RecoveryStats reports cumulative loss-recovery events for a connection.
 type RecoveryStats struct {
-	// CongestionEvents counts multiplicative window reductions.
-	SpuriousLosses, CongestionEvents, CongestionUndos uint64
+	SpuriousLosses   uint64
+	CongestionEvents uint64 // Multiplicative window reductions.
+	CongestionUndos  uint64
 }
 
 // RecoveryStats returns the connection's current recovery counters.
 func (c *Conn) RecoveryStats() RecoveryStats { return c.recoveryStats }
+
+type cubicState struct {
+	cwnd, ssthresh                      int
+	recoveryStart, cubicEpoch           Time
+	cubicMax, cubicOrigin, cubicK       float64
+	cubicPrior, cubicCredit, renoWindow float64
+}
+
+type congestionUndo struct {
+	prior   cubicState
+	event   uint32 // Zero when there is no eligible reduction.
+	pending int
+}
 
 func initialCwnd(payload int) int { return min(10*payload, max(14720, 2*payload)) }
 
@@ -45,6 +59,7 @@ func (c *Conn) acknowledge(i int, r *reader, ecn bool) error {
 	var sample Time
 	var haveSample, acked, newlyAckedEliciting bool
 	var ackThrough uint64
+	undoReady := false
 	if largest+1 > s.largestAck && largest >= s.historyFloor && (i != 2 || largest >= c.path.recoveryPN) {
 		sample = max(1, c.now-s.previous(largest).time)
 		haveSample = true
@@ -54,6 +69,10 @@ func (c *Conn) acknowledge(i int, r *reader, ecn bool) error {
 			p := s.previous(pn)
 			if p.status == packetLost {
 				c.recoveryStats.SpuriousLosses++
+				if p.lossEvent != 0 && p.lossEvent == c.undo.event {
+					c.undo.pending--
+					undoReady = c.undo.pending == 0
+				}
 				if i != 2 || pn >= c.path.recoveryPN {
 					distance := max(largest+1, s.largestAck) - (pn + 1)
 					c.adaptReordering(s, p, distance)
@@ -131,6 +150,11 @@ func (c *Conn) acknowledge(i int, r *reader, ecn bool) error {
 		c.ptoCount = 0
 	}
 	c.detectLoss(i)
+	if undoReady {
+		// This ACK can also expose further losses in the same recovery
+		// period or start a new one. Process those before restoring.
+		c.undoCongestion()
+	}
 	return nil
 }
 func (c *Conn) updateRTT(i int, sample Time, delay uint64) {
@@ -200,6 +224,11 @@ func (c *Conn) reduce(p *sentPacket) {
 		return
 	}
 	c.recoveryStats.CongestionEvents++
+	c.undo.event = 0
+	// Keep event tags within the existing history entry. A tag is never reused.
+	if event := c.recoveryStats.CongestionEvents; event <= math.MaxUint32 {
+		c.undo = congestionUndo{prior: c.cubicState, event: uint32(event)}
+	}
 	w := float64(c.cwnd) / float64(c.MaxUDPPayloadSize())
 	if w < c.cubicMax {
 		c.cubicMax = w * 0.85
@@ -212,6 +241,18 @@ func (c *Conn) reduce(p *sentPacket) {
 	c.cubicEpoch = -1
 	c.cubicPrior = w
 	c.cubicCredit = 0
+}
+
+func (c *Conn) undoCongestion() {
+	u := &c.undo
+	if u.event == 0 || u.pending != 0 {
+		return
+	}
+	u.event = 0
+	if c.cwnd < u.prior.cwnd {
+		c.cubicState = u.prior
+		c.recoveryStats.CongestionUndos++
+	}
 }
 
 // Leave room for the original packet to arrive at the observed distance.
@@ -277,7 +318,14 @@ func (c *Conn) detectLoss(i int) {
 		if p.pn >= s.historyFloor {
 			h := s.previous(p.pn)
 			h.status, h.timeThresholdLoss = packetLost, byTime
+			if c.undo.event != 0 {
+				h.lossEvent = c.undo.event
+				c.undo.pending++
+			}
 			anyLost = true
+		} else {
+			// The original ACK can no longer prove this loss spurious.
+			c.undo.event = 0
 		}
 		c.inFlight -= p.size
 		if p.body.kind != 1 {
@@ -319,6 +367,8 @@ func (c *Conn) persistentCongestion(s *space) {
 			first = p.time
 			haveFirst = true
 		} else if p.time-first > threshold {
+			// Persistent congestion supersedes the ordinary reduction.
+			c.undo.event = 0
 			c.cwnd = 2 * c.MaxUDPPayloadSize()
 			c.cubicEpoch = -1
 			c.cubicCredit = 0

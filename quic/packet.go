@@ -480,6 +480,9 @@ func (c *Conn) sendPacket(i int, b []byte, mtuProbe bool, pathKind byte, pathTok
 			if c.cubicEpoch >= 0 {
 				c.cubicEpoch += c.now - c.appLimitedSince
 			}
+			if c.undo.event != 0 && c.undo.prior.cubicEpoch >= 0 {
+				c.undo.prior.cubicEpoch += c.now - c.appLimitedSince
+			}
 			c.appLimitedSince = -1
 		}
 		c.inFlight += len(b)

@@ -90,6 +90,7 @@ func (c *Conn) rewindEarly() {
 	s.active, s.retries = 0, 0
 	s.historyFloor = s.next
 	s.reordering = reorderingThresholds{}
+	c.undo.event = 0
 	c.dataSent = 0
 	for i := range c.streams {
 		c.streams[i].sent = 0

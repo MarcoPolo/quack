@@ -14,7 +14,7 @@ func TestSteadyStateAllocs(t *testing.T) {
 				c := &Conn{
 					ready: true, confirmed: true, validated: true, peerData: streamLimit, peerStream: streamLimit,
 					scratch:  make([]byte, DatagramSize),
-					peerBidi: 1, cwnd: 10 * DatagramSize, ssthresh: 1 << 30, recoveryStart: -1, cubicEpoch: -1,
+					peerBidi: 1, cubicState: cubicState{cwnd: 10 * DatagramSize, ssthresh: 1 << 30, recoveryStart: -1, cubicEpoch: -1},
 					idlePeriod: 30e9, idleAt: 30e9, streamCapacity: ringSize, streamWindow: ringSize, connWindow: streamLimit, localData: streamLimit,
 				}
 				c.streams = c.inlineStreams[:]
