@@ -33,6 +33,9 @@ func TestFrameTransportErrors(t *testing.T) {
 		{name: "unopened local stream", fromServer: true, frame: streamAt(0), frameType: 0x0e, code: 5},
 		{name: "send-only stream", fromServer: true, frame: []byte{0x0a, 2, 0}, frameType: 0x0a, code: 5},
 		{name: "stop unopened local stream", frame: []byte{5, 1, 0}, frameType: 5, code: 5},
+		{name: "MAX_STREAM_DATA on unopened client stream", fromServer: true, frame: []byte{0x11, 0, 1}, frameType: 0x11, code: 5},
+		{name: "MAX_STREAM_DATA on unopened server stream", frame: []byte{0x11, 1, 1}, frameType: 0x11, code: 5},
+		{name: "truncated MAX_STREAM_DATA", fromServer: true, frame: []byte{0x11, 0}, frameType: 0x11, code: 7},
 		{name: "stream grows final size", prefix: []byte{0x0b, 0, 0}, frame: streamAt(0), frameType: 0x0e, code: 6},
 		{name: "stream offset overflow", frame: streamAt(maxOffset), frameType: 0x0e, code: 7},
 		{name: "truncated stream", frame: []byte{0x0a, 0, 1}, frameType: 0x0a, code: 7},
@@ -77,6 +80,25 @@ func TestFrameTransportErrors(t *testing.T) {
 			}
 			deliverTransportClose(p, from, to, tc.code)
 		})
+	}
+}
+
+func TestMaxStreamDataOnCreatedLocalStream(t *testing.T) {
+	p := newCorePair(t, false, DatagramSize, DatagramSize)
+	id := openResetTestStream(t, p.client)
+	s := p.client.streamFor(id)
+	limit := s.peerLimit + 1
+	frame := streamControlFrame(0x11, id, limit)
+	if err := receiveStreamControl(p.now, p.server, p.client, frame); err != nil || s.peerLimit != limit {
+		t.Fatalf("opened stream limit = %d, error = %v, want %d", s.peerLimit, err, limit)
+	}
+	s.finRead, s.finAcked = true, true
+	p.client.retireStream(s)
+	if p.client.StreamOpen(id) {
+		t.Fatal("stream was not retired")
+	}
+	if err := receiveStreamControl(p.now, p.server, p.client, frame); err != nil || p.client.StreamOpen(id) {
+		t.Fatalf("MAX_STREAM_DATA on a retired stream returned %v, open = %t", err, p.client.StreamOpen(id))
 	}
 }
 

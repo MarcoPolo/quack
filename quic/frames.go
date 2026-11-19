@@ -165,6 +165,12 @@ func (c *Conn) framesAt(i int, data []byte, early bool, localSequence uint64) (u
 		case typ == 0x11:
 			id := r.v()
 			n := r.v()
+			if r.bad {
+				return 0, typ, errFrameEncoding
+			}
+			if (id&1 != 0) == c.server && (id&2 != 0 || id/4 >= c.nextBidi) {
+				return 0, typ, errStreamState
+			}
 			if s := c.streamFor(id); s != nil {
 				s.peerLimit = max(s.peerLimit, n)
 			}
