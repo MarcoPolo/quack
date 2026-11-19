@@ -30,6 +30,7 @@ type ServerEvent struct {
 	Streams               int
 	State                 quic.State
 	Session               quic.SessionInfo
+	Recovery              quic.RecoveryStats
 	Confirmed, KeyUpdated bool
 	Retry                 bool
 	PeerClose             *quic.PeerClose
@@ -132,7 +133,7 @@ func serve(ctx context.Context, sock net.PacketConn, cfg quic.Config, files fs.F
 				if entry.id == "" {
 					entry.id = string(c.LocalID())
 				}
-				event := ServerEvent{PeerAddress: endpoint.PeerAddress(c), PathValidated: c.PathValidated(), ID: entry.id, Version: c.Version(), PLPMTU: c.PLPMTU(), Retry: c.RetryValidated(), State: c.State(), Session: c.SessionInfo(), Confirmed: c.Confirmed(), KeyUpdated: c.KeyUpdateConfirmed()}
+				event := ServerEvent{PeerAddress: endpoint.PeerAddress(c), PathValidated: c.PathValidated(), ID: entry.id, Version: c.Version(), PLPMTU: c.PLPMTU(), Retry: c.RetryValidated(), State: c.State(), Session: c.SessionInfo(), Recovery: c.RecoveryStats(), Confirmed: c.Confirmed(), KeyUpdated: c.KeyUpdateConfirmed()}
 				if r != nil {
 					event.Streams = r.Served()
 				}

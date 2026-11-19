@@ -2,6 +2,13 @@ package quic
 
 import "math"
 
+// RecoveryStats reports cumulative loss-recovery events for a connection.
+type RecoveryStats struct {
+	SpuriousLosses, CongestionEvents, CongestionUndos uint64
+}
+
+func (c *Conn) RecoveryStats() RecoveryStats { return c.recoveryStats }
+
 func initialCwnd(payload int) int { return min(10*payload, max(14720, 2*payload)) }
 
 func (c *Conn) discard(i int) {
@@ -36,6 +43,9 @@ func (c *Conn) acknowledge(i int, r *reader, ecn bool) error {
 	for {
 		for pn := max(start, s.historyFloor, s.ackedThrough); pn < end; pn++ {
 			p := s.previous(pn)
+			if p.status == packetLost {
+				c.recoveryStats.SpuriousLosses++
+			}
 			newlyAckedEliciting = newlyAckedEliciting || p.eliciting && p.status != packetAcked
 			p.status = packetAcked
 		}
@@ -176,6 +186,7 @@ func (c *Conn) reduce(p *sentPacket) {
 	if p.time <= c.recoveryStart {
 		return
 	}
+	c.recoveryStats.CongestionEvents++
 	w := float64(c.cwnd) / float64(c.MaxUDPPayloadSize())
 	if w < c.cubicMax {
 		c.cubicMax = w * 0.85

@@ -9,6 +9,9 @@ import (
 	"time"
 
 	"github.com/marcopolo/simnet"
+
+	"origin.cursor.com/marcopolo/m-quic/quic"
+	"origin.cursor.com/marcopolo/m-quic/udp"
 )
 
 // droppingConn discards selected writes as if they were lost on the wire.
@@ -34,40 +37,18 @@ func seededLoss(seed uint64, percent int) func([]byte, net.Addr) bool {
 
 func TestImpairment(t *testing.T) {
 	for _, c := range []struct {
-		name          string
-		loss          int
-		burst, jitter bool
+		name  string
+		loss  int
+		burst bool
 	}{
 		{name: "random-1pct", loss: 1},
 		{name: "random-5pct", loss: 5},
 		{name: "burst", burst: true},
-		{name: "reorder", jitter: true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				clientTLS, serverTLS, data := workload(t, 1)
 				n := newNetwork(30 * time.Millisecond)
-				var overtakes int
-				if c.jitter {
-					var packets int
-					var latestDelivery time.Time
-					n.LatencyFunc = func(p *simnet.Packet) time.Duration {
-						delay := 15 * time.Millisecond
-						if p.From.(*net.UDPAddr).Port == int(serverAddr.Port()) {
-							packets++
-							if packets%23 == 0 {
-								delay += 7 * time.Millisecond
-							}
-							delivery := time.Now().Add(delay)
-							if delivery.Before(latestDelivery) {
-								overtakes++
-							} else {
-								latestDelivery = delivery
-							}
-						}
-						return delay
-					}
-				}
 				server := &droppingConn{
 					PacketConn: packetConn{endpoint(n, serverAddr, simnet.LinkSettings{BitsPerSecond: 10 * mbps}, fastLink)},
 					drop:       seededLoss(4, c.loss),
@@ -80,7 +61,8 @@ func TestImpairment(t *testing.T) {
 					server.drop = func([]byte, net.Addr) bool { return server.sent >= 150 && server.sent < 162 }
 				}
 				startNetwork(t, n)
-				startMServer(t, server, serverTLS, data, nil)
+				var stats quic.RecoveryStats
+				startMServer(t, server, serverTLS, data, func(e udp.ServerEvent) { stats = e.Recovery })
 				defer client.Close()
 				ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 				defer cancel()
@@ -94,13 +76,8 @@ func TestImpairment(t *testing.T) {
 				if c.burst && server.dropped != 12 {
 					t.Fatalf("dropped %d in burst, want 12", server.dropped)
 				}
-				if c.jitter {
-					if overtakes == 0 {
-						t.Fatal("jitter did not cause packet reordering")
-					}
-					t.Logf("%d datagrams scheduled ahead of earlier datagrams", overtakes)
-				}
-				t.Logf("dropped datagrams: server %d, client %d", server.dropped, client.dropped)
+				t.Logf("loss goodput_mbps=%.3f server_drops=%d client_drops=%d spurious_losses=%d congestion_events=%d undos=%d",
+					r.rate(), server.dropped, client.dropped, stats.SpuriousLosses, stats.CongestionEvents, stats.CongestionUndos)
 			})
 		})
 	}

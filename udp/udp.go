@@ -81,6 +81,7 @@ type ClientEvent struct {
 	Version                                                  uint32
 	Streams                                                  int
 	Session                                                  quic.SessionInfo
+	Recovery                                                 quic.RecoveryStats
 	Confirmed, Retry, KeyUpdateInitiated, KeyUpdateConfirmed bool
 }
 
@@ -123,7 +124,7 @@ func FetchManyWithOptions(ctx context.Context, sock net.PacketConn, peer netip.A
 	if options.Report != nil {
 		defer func() {
 			options.Report(ClientEvent{ID: string(c.LocalID()), Version: c.Version(), PLPMTU: c.PLPMTU(), Streams: requested - remaining,
-				Session: c.SessionInfo(), Confirmed: c.Confirmed(), Retry: c.RetryReceived(),
+				Session: c.SessionInfo(), Recovery: c.RecoveryStats(), Confirmed: c.Confirmed(), Retry: c.RetryReceived(),
 				KeyUpdateInitiated: options.UpdateKeys && !updateKeys, KeyUpdateConfirmed: c.KeyUpdateConfirmed()})
 		}()
 	}
