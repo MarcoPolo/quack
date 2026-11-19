@@ -40,6 +40,16 @@ func (c *Conn) discard(i int) {
 		return
 	}
 	s.discarded = true
+	if q := c.deferred; q != nil {
+		for j := q.count - 1; j >= 0; j-- {
+			if q.packets[j].space == i {
+				q.remove(j)
+			}
+		}
+		if q.count == 0 && c.ready {
+			c.deferred = nil
+		}
+	}
 	for j := range s.sent[:s.active] {
 		c.inFlight -= s.sent[j].size
 	}

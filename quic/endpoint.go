@@ -89,7 +89,7 @@ func (e *Endpoint) Connections() iter.Seq[*Conn] {
 	}
 }
 
-func (e *Endpoint) route(id []byte, addr netip.AddrPort) *Conn {
+func (e *Endpoint) route(id []byte, addr netip.AddrPort, short bool) *Conn {
 	if len(id) != endpointCIDLen {
 		return nil
 	}
@@ -98,7 +98,7 @@ func (e *Endpoint) route(id []byte, addr netip.AddrPort) *Conn {
 		return nil
 	}
 	slot := &e.slots[i]
-	if slot.conn != nil && (slot.conn.path.peer == addr || slot.conn.confirmed) && equalCID(id, slot.conn.LocalID()) {
+	if slot.conn != nil && (short || slot.conn.path.peer == addr || slot.conn.confirmed) && equalCID(id, slot.conn.LocalID()) {
 		return slot.conn
 	}
 	return nil
@@ -111,7 +111,7 @@ func (e *Endpoint) destination(d AddressedDatagram) (*Conn, initialRoute, bool) 
 	}
 	if b[0]&0x80 == 0 {
 		if len(b) >= 1+endpointCIDLen {
-			return e.route(b[1:1+endpointCIDLen], d.Addr), initialRoute{}, false
+			return e.route(b[1:1+endpointCIDLen], d.Addr, true), initialRoute{}, false
 		}
 		return nil, initialRoute{}, false
 	}
@@ -119,7 +119,7 @@ func (e *Endpoint) destination(d AddressedDatagram) (*Conn, initialRoute, bool) 
 	if !ok || !supportsVersion(binary.BigEndian.Uint32(b[1:5]), e.config.EnableVersion2) {
 		return nil, initialRoute{}, false
 	}
-	if c := e.route(dst, d.Addr); c != nil {
+	if c := e.route(dst, d.Addr, false); c != nil {
 		return c, initialRoute{}, false
 	}
 	// Initials and 0-RTT packets can still target the client's first DCID.

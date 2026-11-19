@@ -25,7 +25,10 @@ func (c *Conn) receiveFrom(now Time, batch []Datagram, source netip.AddrPort) er
 			c.receivedBytes += len(d.Data)
 		}
 		for b := d.Data; len(b) > 0; {
-			n, err := c.receivePacket(b, d.ECN)
+			n, err := c.receivePacket(b, d.ECN, now)
+			if b[0]&0x80 != 0 && c.deferred != nil && err == nil {
+				err = c.replayDeferred()
+			}
 			if err != nil {
 				c.err = err
 				code := uint64(0xa)
@@ -46,7 +49,7 @@ func (c *Conn) receiveFrom(now Time, batch []Datagram, source netip.AddrPort) er
 	}
 	return nil
 }
-func (c *Conn) receivePacket(b []byte, ecn ECN) (int, error) {
+func (c *Conn) receivePacket(b []byte, ecn ECN, receivedAt Time) (int, error) {
 	i, off, end := 2, 1+c.localLen, len(b)
 	var src []byte
 	var localSequence uint64
@@ -117,6 +120,10 @@ func (c *Conn) receivePacket(b []byte, ecn ECN) (int, error) {
 			return end, err
 		}
 	} else if !early && version != c.versions.current {
+		// A v2 Handshake can precede the v2 Initial that selects its version.
+		if i == 1 && !c.server && !c.gotRemote && c.versions.enabled && key.aead == nil && end >= off+20 {
+			c.deferPacket(i, b[:end], ecn)
+		}
 		return end, nil
 	}
 	if early {
@@ -125,7 +132,12 @@ func (c *Conn) receivePacket(b []byte, ecn ECN) (int, error) {
 		}
 		key = &c.early
 	}
+	// crypto/tls provides the 1-RTT read key after handshake completion,
+	// so the same key check gates Handshake and 1-RTT (RFC 9001 §5.7).
 	if s.discarded || key.aead == nil || end > len(c.scratch) || end < off+20 {
+		if key.aead == nil && i != 0 && !early && end >= off+20 {
+			c.deferPacket(i, b[:end], ecn)
+		}
 		return end, nil
 	}
 	p := c.scratch[:end]
@@ -226,7 +238,7 @@ func (c *Conn) receivePacket(b []byte, ecn ECN) (int, error) {
 	c.resetIdle()
 	c.sentSinceReceive = false
 	if pn >= expected {
-		s.largestReceivedAt = c.now
+		s.largestReceivedAt = receivedAt
 	}
 	if pn == expected && s.recv.n > 0 {
 		// Extend the newest range directly for in-order packets.

@@ -248,6 +248,7 @@ type Conn struct {
 	now                             Time
 	err                             error
 	scratch                         []byte
+	deferred                        *deferredPackets
 	mtu                             pathMTU
 	udpPayload, peerPayload         int
 }
@@ -827,6 +828,7 @@ func longHeaderIDs(b []byte) (int, []byte, []byte, bool) {
 // Close releases the TLS handshake driver, including on an abandoned handshake.
 func (c *Conn) Close() error {
 	c.close.state = Closed
+	c.deferred = nil
 	if c.tls != nil {
 		return c.tls.Close()
 	}

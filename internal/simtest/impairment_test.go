@@ -198,3 +198,100 @@ func TestRequestRecoveryWithOnlyPMTUFeedback(t *testing.T) {
 		}
 	})
 }
+
+func TestEarlyRequestWithClientFinishedLoss(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clientTLS, serverTLS, data := workload(t, 1)
+		data = data[:128]
+		n := newNetwork(10 * time.Millisecond)
+		server := packetConn{endpoint(n, serverAddr, fastLink, fastLink)}
+		const dropFinished = 3
+		finished, application := 0, 0
+		sock := &droppingConn{
+			PacketConn: packetConn{endpoint(n, clientAddr(9000), fastLink, fastLink)},
+			drop: func(b []byte, _ net.Addr) bool {
+				if b[0]&0x80 == 0 {
+					application++
+				} else if b[0]&0x30 == 0x20 { // QUIC v1 Handshake
+					finished++
+					return finished <= dropFinished
+				}
+				return false
+			},
+		}
+		startNetwork(t, n)
+		startMServer(t, server, serverTLS, data, nil)
+		defer sock.Close()
+
+		client, err := quic.NewClient(quic.Config{TLS: clientTLS, Random: cryptorand.Reader, PathUDPPayloadLimit: 1200})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer client.Close()
+		peer := net.UDPAddrFromAddrPort(serverAddr)
+		start := time.Now()
+		now := func() quic.Time { return quic.Time(time.Since(start)) }
+		if err := sock.SetReadDeadline(start.Add(3 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		var wire [quic.DatagramSize]byte
+		out := []quic.Datagram{{Data: wire[:0]}}
+		send := func() {
+			t.Helper()
+			for client.Send(now(), out) == 1 {
+				if _, err := sock.WriteTo(out[0].Data, peer); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		receive := func() {
+			t.Helper()
+			n, _, err := sock.ReadFrom(wire[:])
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := client.Receive(now(), []quic.Datagram{{Data: wire[:n]}}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for !client.Ready() {
+			send()
+			receive()
+		}
+		id, err := hq.Request(client, "/file")
+		if err != nil {
+			t.Fatal(err)
+		}
+		send()
+		if finished != 1 || application != 2 {
+			t.Fatalf("first flight sent %d Finished and %d application datagrams", finished, application)
+		}
+		for range 2 {
+			deadline := client.NextTimeout()
+			if deadline >= quic.Time(3*time.Second) {
+				t.Fatal("missing Handshake PTO")
+			}
+			time.Sleep(time.Duration(deadline - now()))
+			client.HandleTimeout(now())
+			send()
+		}
+		if finished <= dropFinished || sock.dropped != dropFinished || application != 2 {
+			t.Fatalf("sent %d Finished (%d dropped) and %d application datagrams", finished, sock.dropped, application)
+		}
+
+		// Read until FIN without sending any more client packets.
+		var got [128]byte
+		read := 0
+		for {
+			receive()
+			n, fin := client.Read(id, got[read:])
+			read += n
+			if fin {
+				break
+			}
+		}
+		if !bytes.Equal(got[:read], data) {
+			t.Fatalf("received %d response bytes, want %d matching bytes", read, len(data))
+		}
+	})
+}

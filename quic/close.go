@@ -48,6 +48,7 @@ func (c *Conn) startClose(code uint64, app bool, reason string) {
 	if c.close.state != Active {
 		return
 	}
+	c.deferred = nil
 	c.close = closeState{
 		state: Closing, until: c.now + 3*c.ptoPeriod(2),
 		code: code, app: app, reason: reason,
@@ -84,6 +85,7 @@ func (c *Conn) receiveClose(i int, typ uint64, r *reader) {
 	}
 	c.close.state = Draining
 	c.close.pending = 0
+	c.deferred = nil
 	c.err = &PeerClose{Code: code, Application: typ == 0x1d, Reason: string(reason)}
 }
 
