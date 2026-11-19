@@ -59,7 +59,7 @@ Test abbreviations: M multiplexing, Z zerortt, R resumption, S retry, A amplific
 
 M / nofile: on our VMs every container got `ulimit -n` = 1024 (docker default). Clients and servers that keep one fd per file fail at about 1016 streams: the ngtcp2 server returns 404 from stream 4060, the mvfst client can't create output files, and the quiche client panics with EMFILE. This is an environment issue. Reruns with daemon `default-ulimits nofile=1048576`: see "M reruns".
 
-### Fix status (2026-11-19, 14:38 PST, origin/main fa7851d; stage5 a33c692 pending push)
+### Fix status (2026-11-19, 14:38 PST, origin/main fa7851d; origin/main pending stage5 a283556)
 
 | Bug | Commit | Status |
 |---|---|---|
@@ -78,15 +78,17 @@ M / nofile: on our VMs every container got `ulimit -n` = 1024 (docker default). 
 | D. peer NEW_CONNECTION_ID / RETIRE + TP 0x0e | 66bcbcd | fixed, in stage4 (unified with client CID issuance) |
 | E. specific transport + TLS close codes | 7e795f7 | fixed, in stage4 |
 | kwik Pattern B (Finished PTO ~46 s) | e6d6fe8 | fixed: reseed RTT on Initial discard, early Finished retry; L1+C1+A pass 5/5 on st4; quicly L1 A/B 7e795f7 5/5 vs 8444572 5/5 (no regression) |
-| F. Stateless Reset detection | b905638 | fixed (local; VM regression running): TP 0x02 + NEW_CONNECTION_ID tokens, constant-time compare, draining |
-| G. client Version Negotiation | 3bf37be | fixed (local; VM regression running): abandon on no common version; v1↔v2 switch once |
-| AEAD usage limits / auto key update | f108e55 | fixed (local; VM regression running): update with 2^16 headroom; else AEAD_LIMIT_REACHED 0x0f |
-| #107 revalidate previous path | 4269d00 | fixed (local; VM regression running): PATH_CHALLENGE on old path; fallback only after a response |
-| #106 failed path validation, no fallback | a33c692 | fixed (local; VM regression running): silent discard, ErrPathValidation |
+| F. Stateless Reset detection | b905638 | fixed, pending push of stage5 a283556: TP 0x02 + NEW_CONNECTION_ID tokens, constant-time compare, draining |
+| G. client Version Negotiation | 3bf37be | fixed, pending push of stage5 a283556: abandon on no common version; v1↔v2 switch once |
+| AEAD usage limits / auto key update | f108e55 | fixed, pending push of stage5 a283556: update with 2^16 headroom; else AEAD_LIMIT_REACHED 0x0f |
+| #107 revalidate previous path | 4269d00 | fixed, pending push of stage5 a283556: PATH_CHALLENGE on old path; fallback only after a response |
+| #106 failed path validation, no fallback | a33c692 | fixed, pending push of stage5 a283556: silent discard, ErrPathValidation |
 
 Short regression with image 8444572 (relands + BUG#1 + BUG#2): the m-quic client against quic-go, quinn and quicly servers passes everything (V2/Z unsupported). The m-quic server against m-quic, quic-go, quinn and quicly clients shows no new failures. The quinn client L1 failure is a known flake that also failed 2/3 at 3f2d754, and quinn V2 is a known artifact.
 
 kwik server vs m-quic client: a bisect (da63d58, 1143e01, 0988f23, 8444572) found the L1/C1 failures pre-existing on main (about 3/4 runs). Two patterns: (A) the same half of a 2-datagram PQ ClientHello is lost every round and kwik never ACKs a partial ClientHello; (B) delayed Initial ACKs inflated the Handshake PTO to ~46 s, so a lost client Finished was retried too late. e6d6fe8 reseeds the RTT when Initial keys are discarded and retries Finished early on duplicate server Handshake CRYPTO. st4 image 7e795f7: kwik L1+C1+A passed 5/5 (VM1×2, VM2×3). Pattern A can still appear when the same half is lost every round.
+
+Short regression of stage5 (a283556: stateless reset, client VN, AEAD limits, path validation): m-quic client vs quic-go, quinn, quicly — all pass (V2 unsupported). m-quic server vs m-quic, quic-go, quinn, quicly — all pass except quinn V2 (known), one quicly L1 flake, and one m-quic amplificationlimit fail that reran 2/2 (runner had 4500 B Handshake CRYPTO in a truncated server-side pcap; downloads had succeeded). nginx BP/BA transfers complete; the runner PATH_CHALLENGE check remains flaky. kwik L1+C1+A: 1/3 full pass, 2/3 L1 fail / 1/3 C1 fail (pre-existing Pattern A rate).
 
 Short regression of stage4 (7e795f7): m-quic client vs quic-go, quinn, quicly servers — all pass (V2 unsupported by those servers). m-quic server vs m-quic, quic-go, quinn, quicly clients — all pass except quinn V2 (known) and one quicly L1 fail (1 KB file downloaded as 0 bytes; same class as stage2; A/B vs 8444572 running).
 
