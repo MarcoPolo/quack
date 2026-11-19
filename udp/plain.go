@@ -11,10 +11,11 @@ import (
 )
 
 type plainSocket struct {
-	conn    *net.UDPConn
-	peer    netip.AddrPort
-	generic *plainPacketSocket
-	buffers SocketCapabilities
+	conn      *net.UDPConn
+	peer      netip.AddrPort
+	generic   *plainPacketSocket
+	buffers   SocketCapabilities
+	sendStats *SocketSendStats
 }
 
 func (s *plainSocket) setPeer(peer netip.AddrPort) error {

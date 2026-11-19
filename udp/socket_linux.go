@@ -191,6 +191,10 @@ func (s *linuxSocket) send(out []quic.Datagram) error {
 		}
 		if s.gso && n > 1 && s.conn.RemoteAddr() == nil {
 			if err := s.sendGSO(out[:n], size); err == nil {
+				if stats := s.sendStats; stats != nil {
+					stats.GSOBatches++
+					stats.GSODatagrams += uint64(n)
+				}
 				out = out[n:]
 				continue
 			} else if unsupported(err) {
@@ -241,7 +245,13 @@ func (s *linuxSocket) sendGSO(out []quic.Datagram, size int) error {
 	err := s.raw.Write(func(fd uintptr) bool {
 		_, _, op = unix.Syscall(unix.SYS_SENDMSG, fd, uintptr(unsafe.Pointer(&msg)), unix.MSG_DONTWAIT)
 		runtime.KeepAlive(s)
-		return op != unix.EAGAIN && op != unix.EINTR
+		if op == unix.EAGAIN {
+			if s.sendStats != nil {
+				s.sendStats.EAGAINWaits++
+			}
+			return false
+		}
+		return op != unix.EINTR
 	})
 	if err != nil {
 		return err
@@ -382,7 +392,13 @@ func (s *linuxSocket) mmsg(read bool, count int) (int, error) {
 	err := wait(func(fd uintptr) bool {
 		n, _, errno = unix.Syscall6(op, fd, uintptr(unsafe.Pointer(messages)), uintptr(count), unix.MSG_DONTWAIT, 0, 0)
 		runtime.KeepAlive(s)
-		return errno != unix.EAGAIN && errno != unix.EINTR
+		if errno == unix.EAGAIN {
+			if !read && s.sendStats != nil {
+				s.sendStats.EAGAINWaits++
+			}
+			return false
+		}
+		return errno != unix.EINTR
 	})
 	if err != nil {
 		return 0, err

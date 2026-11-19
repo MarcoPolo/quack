@@ -238,6 +238,16 @@ func (e *Endpoint) negotiate(d AddressedDatagram) {
 // Send fills caller-owned buffers and associates each packet with its peer.
 // Supply the configured maximum payload capacity for every entry.
 func (e *Endpoint) Send(now Time, out []AddressedDatagram) int {
+	return e.send(now, out, nil)
+}
+
+// SendWithOwners associates each output with the connection that sent it.
+// Owners must have room for every output buffer. Stateless sends have a nil owner.
+func (e *Endpoint) SendWithOwners(now Time, out []AddressedDatagram, owners []*Conn) int {
+	return e.send(now, out, owners[:len(out)])
+}
+
+func (e *Endpoint) send(now Time, out []AddressedDatagram, owners []*Conn) int {
 	n := 0
 	for n < min(e.statelessCount, len(out)) {
 		v := &e.stateless[n]
@@ -247,6 +257,9 @@ func (e *Endpoint) Send(now Time, out []AddressedDatagram) int {
 		out[n].Datagram = Datagram{Data: append(out[n].Data[:0], v.data[:v.length]...)}
 		out[n].Addr = v.addr
 		n++
+	}
+	if owners != nil {
+		clear(owners[:n])
 	}
 	if n != 0 {
 		copy(e.stateless[:], e.stateless[n:e.statelessCount])
@@ -264,6 +277,11 @@ func (e *Endpoint) Send(now Time, out []AddressedDatagram) int {
 			b[i] = out[n+i].Datagram
 		}
 		k := slot.conn.Send(now, b)
+		if owners != nil {
+			for i := range k {
+				owners[n+i] = slot.conn
+			}
+		}
 		for i := range k {
 			addr := b[i].pathAddr
 			if !addr.IsValid() {

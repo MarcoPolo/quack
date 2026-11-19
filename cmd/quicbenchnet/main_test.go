@@ -111,7 +111,15 @@ func checkSocketSample(t *testing.T, sample connectionSample) {
 		sample.UDPPayloadCeiling < 1200 || sample.ReceiveBuffer <= 0 || sample.SendBuffer <= 0 {
 		t.Fatalf("invalid socket or CPU sample: %+v", sample)
 	}
-	if sample.Impl == mQuic && (sample.PLPMTU < 1200 || sample.PLPMTU > sample.UDPPayloadCeiling) {
-		t.Fatalf("invalid m-quic PLPMTU: %+v", sample)
+	if sample.Impl == mQuic {
+		if sample.PLPMTU < 1200 || sample.PLPMTU > sample.UDPPayloadCeiling {
+			t.Fatalf("invalid m-quic PLPMTU: %+v", sample)
+		}
+		if sample.Sender == nil || sample.Sender.PeakCwnd <= 0 || sample.Sender.PeakBytesInFlight <= 0 {
+			t.Fatalf("missing m-quic sender stats: %+v", sample.Sender)
+		}
+		if sample.Type == "connection" && sample.GSO && sample.Sender.GSOBatches == 0 {
+			t.Fatal("missing server GSO batches")
+		}
 	}
 }

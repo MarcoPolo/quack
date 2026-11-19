@@ -86,6 +86,8 @@ type Config struct {
 	InitialMaxData, InitialMaxStreamData uint64
 	// Zero maxima use the full bounded receive capacity.
 	MaxData, MaxStreamData uint64
+	// EnableSenderStats collects optional send diagnostics for each connection.
+	EnableSenderStats bool
 }
 
 func (cfg Config) streamCapacity() int {
@@ -236,6 +238,7 @@ type Conn struct {
 	cubicState
 	undo                            congestionUndo
 	recoveryStats                   RecoveryStats
+	senderStats                     *senderStats
 	pacing                          pacer
 	pacingBlocked                   bool
 	pacingLimit                     int
@@ -302,6 +305,9 @@ func newConn(cfg Config, dst, src []byte, server bool, slot int, original []byte
 		cubicState:  cubicState{cwnd: initialCwnd(minInitialSize), ssthresh: 1 << 30, recoveryStart: -1, cubicEpoch: -1},
 		ackExponent: 3, maxAckDelay: 25e6, idlePeriod: 30e9, idleAt: 30e9, appLimitedSince: -1}
 	c.versions = versionState{original: version, current: version, enabled: cfg.EnableVersion2}
+	if cfg.EnableSenderStats {
+		c.senderStats = &senderStats{SenderStats: SenderStats{PeakCwnd: c.cwnd}}
+	}
 	c.sessions, c.allowEarly = cfg.EnableSessions, cfg.EnableSessions && cfg.AllowEarlyData
 	if slots := cfg.streamSlots(); slots <= len(c.inlineStreams) {
 		c.streams = c.inlineStreams[:slots]
@@ -860,6 +866,9 @@ func (c *Conn) Pending() bool {
 }
 
 func (c *Conn) setTime(now Time) {
+	if s := c.senderStats; s != nil && c.close.state == Active {
+		s.limited[s.reason] += max(0, now-c.now)
+	}
 	c.now = now
 	if !c.started {
 		c.started = true

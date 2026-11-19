@@ -141,11 +141,19 @@ func (c *Conn) framesAt(i int, data []byte, early bool, localSequence uint64) (b
 			if n < c.localBidi {
 				c.advertiseBidi = true
 			}
-		case typ == 0x13 || typ == 0x14 || typ == 0x17:
+		case typ == 0x13 || typ == 0x17:
 			r.v()
+		case typ == 0x14:
+			r.v()
+			if stats := c.senderStats; stats != nil && !r.bad {
+				stats.DataBlockedReceived++
+			}
 		case typ == 0x15:
 			r.v()
 			r.v()
+			if stats := c.senderStats; stats != nil && !r.bad {
+				stats.StreamDataBlockedReceived++
+			}
 		case typ == 0x18:
 			r.v()
 			r.v()

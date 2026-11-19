@@ -40,7 +40,7 @@ func serveMQuic(ctx context.Context, sock *net.UDPConn, tlsConfig *tls.Config, r
 	defer cancel()
 	var reportErr error
 	starts := make(map[string]cpuTime)
-	conf := quic.Config{TLS: tlsConfig, Random: rand.Reader, WallTime: time.Now()}
+	conf := quic.Config{TLS: tlsConfig, Random: rand.Reader, WallTime: time.Now(), EnableSenderStats: true}
 	err := udp.ServeWithEvents(ctx, sock, conf, syntheticFS{}, func(e udp.ServerEvent) {
 		if reportErr != nil {
 			return
@@ -54,7 +54,9 @@ func serveMQuic(ctx context.Context, sock *net.UDPConn, tlsConfig *tls.Config, r
 		} else if start, seen := starts[e.ID]; seen {
 			delete(starts, e.ID)
 			if e.Streams > 0 && e.PeerClose != nil && e.PeerClose.Application && e.PeerClose.Code == 0 {
-				reportErr = reportServer(report, sock, mQuic, start, e.BytesServed, e.PLPMTU, e.Socket.GSO, e.Socket.GRO, quic.DatagramSize)
+				sample := connectionSample{Impl: mQuic, Bytes: e.BytesServed, PLPMTU: e.PLPMTU,
+					Sender: &senderSample{e.Sender, e.Recovery, e.SocketSend}}
+				reportErr = reportServer(report, sock, start, sample, e.Socket.GSO, e.Socket.GRO, quic.DatagramSize)
 			}
 		}
 		if reportErr != nil {
@@ -102,7 +104,8 @@ func serveQuicGo(ctx context.Context, sock *net.UDPConn, tlsConfig *tls.Config, 
 			continue
 		}
 		start := conn.Context().Value(acceptedCPUKey{}).(cpuTime)
-		if err := reportServer(report, sock, quicGo, start, uint64(size), 0, conn.ConnectionState().GSO, false, quicGoPayloadCeiling); err != nil {
+		sample := connectionSample{Impl: quicGo, Bytes: uint64(size)}
+		if err := reportServer(report, sock, start, sample, conn.ConnectionState().GSO, false, quicGoPayloadCeiling); err != nil {
 			return err
 		}
 	}
@@ -135,7 +138,7 @@ func respondQuicGo(ctx context.Context, conn *qgo.Conn) (int64, error) {
 	return size, benchworker.WaitForPeerClose(ctx, conn)
 }
 
-func reportServer(report func(any) error, sock *net.UDPConn, impl string, start cpuTime, size uint64, plpmtu int, gso, gro bool, ceiling int) error {
+func reportServer(report func(any) error, sock *net.UDPConn, start cpuTime, sample connectionSample, gso, gro bool, ceiling int) error {
 	end, err := processCPU()
 	if err != nil {
 		return err
@@ -144,10 +147,8 @@ func reportServer(report func(any) error, sock *net.UDPConn, impl string, start 
 	if err != nil {
 		return err
 	}
-	return report(connectionSample{
-		Type: "connection", Impl: impl, Bytes: size, PLPMTU: plpmtu,
-		cpuTime: end.since(start), socketSample: socket,
-	})
+	sample.Type, sample.cpuTime, sample.socketSample = "connection", end.since(start), socket
+	return report(sample)
 }
 
 type download struct {
@@ -193,6 +194,10 @@ func runClient(ctx context.Context, impl string, peer netip.AddrPort, size int64
 	for i := 1; i <= runs; i++ {
 		sample, err := fetch(ctx, impl, peer, size, tlsConfig)
 		if err != nil {
+			var close *quic.PeerClose
+			if errors.As(err, &close) {
+				return fmt.Errorf("run %d (peer close code %#x, application=%t): %w", i, close.Code, close.Application, err)
+			}
 			return fmt.Errorf("run %d: %w", i, err)
 		}
 		sample.Run, sample.Mode = i, mode
@@ -221,10 +226,11 @@ func fetch(ctx context.Context, impl string, peer netip.AddrPort, size int64, tl
 	var gso, gro bool
 	ceiling := quic.DatagramSize
 	if impl == mQuic {
-		conf := quic.Config{TLS: tlsConfig, Random: rand.Reader, WallTime: time.Now()}
+		conf := quic.Config{TLS: tlsConfig, Random: rand.Reader, WallTime: time.Now(), EnableSenderStats: true}
 		requests := []udp.Request{{Path: path, Destination: d, Complete: d.finish}}
 		options := udp.FetchOptions{ReturnAfterClose: true, Report: func(e udp.ClientEvent) {
 			d.sample.PLPMTU = e.PLPMTU
+			d.sample.Sender = &senderSample{e.Sender, e.Recovery, e.SocketSend}
 			gso, gro = e.Socket.GSO, e.Socket.GRO
 		}}
 		if err := d.begin(); err != nil {

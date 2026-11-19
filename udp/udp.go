@@ -81,6 +81,14 @@ type SocketCapabilities struct {
 	ReceiveBuffer, SendBuffer int
 }
 
+// SocketSendStats counts Linux sendmsg/sendmmsg EAGAIN waits and successful
+// UDP_SEGMENT batches. The plain net.UDPConn path hides its poller waits.
+type SocketSendStats struct {
+	EAGAINWaits  uint64 `json:"send_eagain_waits"`
+	GSOBatches   uint64 `json:"gso_batches"`
+	GSODatagrams uint64 `json:"gso_datagrams"`
+}
+
 // ClientEvent describes a connection attempt when the fetch driver exits.
 type ClientEvent struct {
 	Socket                                                   SocketCapabilities
@@ -90,6 +98,8 @@ type ClientEvent struct {
 	Streams                                                  int
 	Session                                                  quic.SessionInfo
 	Recovery                                                 quic.RecoveryStats
+	Sender                                                   quic.SenderStats
+	SocketSend                                               SocketSendStats
 	Confirmed, Retry, KeyUpdateInitiated, KeyUpdateConfirmed bool
 }
 
@@ -134,12 +144,21 @@ func FetchManyWithOptions(ctx context.Context, sock net.PacketConn, peer netip.A
 	remaining := len(requests)
 	updateKeys := options.UpdateKeys
 	var capabilities *SocketCapabilities
+	var socketSend *SocketSendStats
 	if options.Report != nil {
 		capabilities = new(SocketCapabilities)
+		if cfg.EnableSenderStats {
+			socketSend = new(SocketSendStats)
+		}
 		defer func() {
-			options.Report(ClientEvent{Socket: *capabilities, ID: string(c.LocalID()), Version: c.Version(), PLPMTU: c.PLPMTU(), Streams: requested - remaining,
+			sender, _ := c.SenderStats()
+			event := ClientEvent{Socket: *capabilities, ID: string(c.LocalID()), Version: c.Version(), PLPMTU: c.PLPMTU(), Streams: requested - remaining,
 				Session: c.SessionInfo(), Recovery: c.RecoveryStats(), Confirmed: c.Confirmed(), Retry: c.RetryReceived(),
-				KeyUpdateInitiated: options.UpdateKeys && !updateKeys, KeyUpdateConfirmed: c.KeyUpdateConfirmed()})
+				KeyUpdateInitiated: options.UpdateKeys && !updateKeys, KeyUpdateConfirmed: c.KeyUpdateConfirmed(), Sender: sender}
+			if socketSend != nil {
+				event.SocketSend = *socketSend
+			}
+			options.Report(event)
 		}()
 	}
 	if cfg.PathUDPPayloadLimit == 0 {
@@ -214,7 +233,7 @@ func FetchManyWithOptions(ctx context.Context, sock net.PacketConn, peer netip.A
 			return false, nil
 		}
 		return remaining == 0, nil
-	}, obs, options, capabilities)
+	}, obs, options, capabilities, socketSend)
 }
 
 func unmap(p netip.AddrPort) netip.AddrPort { return netip.AddrPortFrom(p.Addr().Unmap(), p.Port()) }
@@ -232,7 +251,7 @@ func isTimeout(err error) bool {
 	return err != nil && errors.As(err, &e) && e.Timeout()
 }
 
-func run(ctx context.Context, sock net.PacketConn, peer netip.AddrPort, c *quic.Conn, app func() (bool, error), obs Observer, options FetchOptions, capabilities *SocketCapabilities) error {
+func run(ctx context.Context, sock net.PacketConn, peer netip.AddrPort, c *quic.Conn, app func() (bool, error), obs Observer, options FetchOptions, capabilities *SocketCapabilities, socketSend *SocketSendStats) error {
 	start := time.Now()
 	var in, out batch
 	established, completed := false, false
@@ -242,6 +261,7 @@ func run(ctx context.Context, sock net.PacketConn, peer netip.AddrPort, c *quic.
 		return err
 	}
 	defer wire.close()
+	wire.sendStats = socketSend
 	if capabilities != nil {
 		defer func() { *capabilities = wire.capabilities() }()
 	}

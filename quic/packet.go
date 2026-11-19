@@ -309,6 +309,15 @@ func (c *Conn) Send(now Time, out []Datagram) int {
 	if credit >= 0 {
 		c.pacing.sent(c.now, c.srtt, c.cwnd, limit, max(0, c.inFlight-flight), c.pacingBlocked)
 	}
+	if s := c.senderStats; s != nil {
+		s.PeakBytesInFlight = max(s.PeakBytesInFlight, c.inFlight)
+		if c.confirmed && c.close.state == Active && len(out) != 0 {
+			s.reason = sendReady
+			if n < len(out) && cap(out[n].Data) >= limit {
+				s.reason = c.senderLimit(limit)
+			}
+		}
+	}
 	return n
 }
 
@@ -520,6 +529,11 @@ func (c *Conn) sendPacket(i int, b []byte, mtuProbe bool, pathKind byte, pathTok
 		}
 	}
 	if !c.server && i == 1 {
+		// Normally bytes in flight only increase during Send. This discard
+		// can retire Initial packets before the end of the batch.
+		if stats := c.senderStats; stats != nil {
+			stats.PeakBytesInFlight = max(stats.PeakBytesInFlight, c.inFlight)
+		}
 		c.discard(0)
 		c.versions.alternateRX = packetKey{}
 	}

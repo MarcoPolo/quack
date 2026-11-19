@@ -11,9 +11,9 @@ const (
 
 // RecoveryStats reports cumulative loss-recovery events for a connection.
 type RecoveryStats struct {
-	SpuriousLosses   uint64
-	CongestionEvents uint64 // Multiplicative window reductions.
-	CongestionUndos  uint64
+	SpuriousLosses   uint64 `json:"spurious_losses"`
+	CongestionEvents uint64 `json:"congestion_events"` // Multiplicative window reductions.
+	CongestionUndos  uint64 `json:"congestion_undos"`
 }
 
 // RecoveryStats returns the connection's current recovery counters.
@@ -164,6 +164,9 @@ func (c *Conn) acknowledge(i int, r *reader, ecn bool) error {
 	if acked && c.peerValidated {
 		c.ptoCount = 0
 	}
+	if stats := c.senderStats; stats != nil {
+		stats.PeakCwnd = max(stats.PeakCwnd, c.cwnd)
+	}
 	c.detectLoss(i)
 	if ceIncreased {
 		// We send Not-ECT. Treat reported CE as a veto on undo, including
@@ -277,6 +280,9 @@ func (c *Conn) undoCongestion() {
 // Leave room for the original packet to arrive at the observed distance.
 // The caps cover modest reordering while bounding the wait for a real loss.
 func (c *Conn) adaptReordering(s *space, p *packetHistory, distance uint64) {
+	if stats := c.senderStats; stats != nil {
+		stats.MaxReorderingDistance = max(stats.MaxReorderingDistance, distance)
+	}
 	threshold := min(max(distance+1, packetThreshold), maxPacketThreshold)
 	s.reordering.packets = max(s.reordering.packets, uint8(threshold-packetThreshold))
 	rtt := max(c.srtt, c.latestRTT)
@@ -328,6 +334,12 @@ func (c *Conn) detectLoss(i int) {
 			c.inFlight -= p.size
 			p.size = 0
 			continue
+		}
+		if stats := c.senderStats; stats != nil {
+			stats.PacketsLost++
+			if byTime {
+				stats.TimeThresholdLosses++
+			}
 		}
 		c.reduce(p)
 		if i == 2 && c.largePMTUPacket(p) && p.pn+1 > c.mtu.lastLargeACK {

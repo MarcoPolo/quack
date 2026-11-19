@@ -33,6 +33,8 @@ type ServerEvent struct {
 	State                 quic.State
 	Session               quic.SessionInfo
 	Recovery              quic.RecoveryStats
+	Sender                quic.SenderStats
+	SocketSend            SocketSendStats
 	Confirmed, KeyUpdated bool
 	Retry                 bool
 	PeerClose             *quic.PeerClose
@@ -69,7 +71,9 @@ func serve(ctx context.Context, sock net.PacketConn, cfg quic.Config, files fs.F
 		responder *hq.Responder
 		id        string
 		event     ServerEvent
+		sendStats *SocketSendStats
 	}
+	collectSocketStats := report != nil && cfg.EnableSenderStats
 	apps := make(map[*quic.Conn]connection, capacity)
 	defer func() {
 		for _, app := range apps {
@@ -81,6 +85,7 @@ func serve(ctx context.Context, sock net.PacketConn, cfg quic.Config, files fs.F
 	start := time.Now()
 	var in, out batch
 	var rx, tx [batchSize]quic.AddressedDatagram
+	var owners [batchSize]*quic.Conn
 	established, closing := false, false
 	for {
 		if err := ctx.Err(); err != nil {
@@ -101,6 +106,10 @@ func serve(ctx context.Context, sock net.PacketConn, cfg quic.Config, files fs.F
 			if c.State() == quic.Closed {
 				if report != nil {
 					app.event.State = quic.Closed
+					if app.sendStats != nil {
+						app.event.Sender, _ = c.SenderStats()
+						app.event.SocketSend = *app.sendStats
+					}
 					report(app.event)
 				}
 				delete(apps, c)
@@ -113,6 +122,9 @@ func serve(ctx context.Context, sock net.PacketConn, cfg quic.Config, files fs.F
 		for c := range endpoint.Connections() {
 			confirmed = confirmed || c.Confirmed()
 			entry, seen := apps[c]
+			if !seen && collectSocketStats {
+				entry.sendStats = new(SocketSendStats)
+			}
 			if !seen && cfg.PathUDPPayloadLimit == 0 {
 				if err := c.SetPathUDPPayloadLimit(packetRouteUDPPayload(sock, endpoint.PeerAddress(c))); err != nil {
 					if once {
@@ -150,8 +162,12 @@ func serve(ctx context.Context, sock net.PacketConn, cfg quic.Config, files fs.F
 					event.PeerClose = peerClose
 				}
 				if event != entry.event {
-					report(event)
 					entry.event = event
+					if entry.sendStats != nil {
+						event.Sender, _ = c.SenderStats()
+						event.SocketSend = *entry.sendStats
+					}
+					report(event)
 				}
 			}
 			apps[c] = entry
@@ -174,14 +190,20 @@ func serve(ctx context.Context, sock net.PacketConn, cfg quic.Config, files fs.F
 			if obs != nil {
 				obs.Begin(Send)
 			}
-			n := endpoint.Send(now, tx[:])
+			var n int
+			if collectSocketStats {
+				n = endpoint.SendWithOwners(now, tx[:], owners[:])
+			} else {
+				n = endpoint.Send(now, tx[:])
+			}
 			if obs != nil {
 				obs.End(Send)
 			}
 			for sent := 0; sent < n; {
 				addr := tx[sent].Addr
+				owner := owners[sent]
 				end := sent
-				for end < n && tx[end].Addr == addr {
+				for end < n && tx[end].Addr == addr && owners[end] == owner {
 					out.packets[end] = tx[end].Datagram
 					end++
 				}
@@ -190,6 +212,9 @@ func serve(ctx context.Context, sock net.PacketConn, cfg quic.Config, files fs.F
 				}
 				if sends != nil {
 					sends.ObserveSend(out.packets[sent:end])
+				}
+				if collectSocketStats {
+					wire.sendStats = apps[owner].sendStats
 				}
 				if err := wire.send(out.packets[sent:end]); err != nil {
 					return err

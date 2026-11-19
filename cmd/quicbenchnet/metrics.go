@@ -10,6 +10,9 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"origin.cursor.com/marcopolo/m-quic/quic"
+	"origin.cursor.com/marcopolo/m-quic/udp"
 )
 
 type cpuTime struct {
@@ -75,12 +78,19 @@ type readySample struct {
 }
 
 type connectionSample struct {
-	Type   string `json:"type"`
-	Impl   string `json:"impl"`
-	Bytes  uint64 `json:"bytes"`
-	PLPMTU int    `json:"plpmtu_bytes,omitempty"`
+	Type   string        `json:"type"`
+	Impl   string        `json:"impl"`
+	Bytes  uint64        `json:"bytes"`
+	PLPMTU int           `json:"plpmtu_bytes,omitempty"`
+	Sender *senderSample `json:"sender,omitempty"`
 	cpuTime
 	socketSample
+}
+
+type senderSample struct {
+	quic.SenderStats
+	quic.RecoveryStats
+	udp.SocketSendStats
 }
 
 type clientSample struct {

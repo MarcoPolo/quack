@@ -7,6 +7,11 @@ import (
 )
 
 func TestSteadyStateAllocs(t *testing.T) {
+	t.Run("default", func(t *testing.T) { testSteadyStateAllocs(t, false) })
+	t.Run("sender_stats", func(t *testing.T) { testSteadyStateAllocs(t, true) })
+}
+
+func testSteadyStateAllocs(t *testing.T, stats bool) {
 	for _, suite := range []uint16{tls.TLS_AES_128_GCM_SHA256, tls.TLS_AES_256_GCM_SHA384, tls.TLS_CHACHA20_POLY1305_SHA256} {
 		t.Run(tls.CipherSuiteName(suite), func(t *testing.T) {
 			const ringSize = 64 << 10
@@ -16,6 +21,9 @@ func TestSteadyStateAllocs(t *testing.T) {
 					scratch:  make([]byte, DatagramSize),
 					peerBidi: 1, cubicState: cubicState{cwnd: 10 * DatagramSize, ssthresh: 1 << 30, recoveryStart: -1, cubicEpoch: -1},
 					idlePeriod: 30e9, idleAt: 30e9, streamCapacity: ringSize, streamWindow: ringSize, connWindow: streamLimit, localData: streamLimit,
+				}
+				if stats {
+					c.senderStats = new(senderStats)
 				}
 				c.streams = c.inlineStreams[:]
 				c.spaces[0].discarded = true
@@ -99,6 +107,9 @@ func TestSteadyStateAllocs(t *testing.T) {
 			t.Logf("%.0f allocations per send, loss, retransmit, receive and ACK cycle", allocs)
 			if allocs != 0 {
 				t.Fatalf("steady state allocated %.2f times", allocs)
+			}
+			if s, ok := tx.SenderStats(); ok != stats || stats && (s.PacketsLost == 0 || s.PeakBytesInFlight == 0) {
+				t.Fatalf("sender stats enabled=%t, expected %t, stats %+v", ok, stats, s)
 			}
 		})
 	}
