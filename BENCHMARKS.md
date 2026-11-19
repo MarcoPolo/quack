@@ -4,7 +4,98 @@ The harness reports the median and minimum for each role and phase. Download tot
 
 The official runner, 10 MiB loopback at `932b6ba`, and 1 MiB Callgrind summaries below report development box results.
 
-## Cross-host UDP benchmark
+## Cross-VM (GCP)
+
+The full `bench/crossvm.sh` matrix ran on 2026-11-19 with two otherwise idle
+GCP `n2-standard-4` VMs in `us-west1-b`, both on Ubuntu 24.04 with kernel
+`7.0.0-1017-gcp` and `virtio_net`. The server was `m-quic-bench-2`
+(`10.138.0.6`) and the client was `m-quic-bench` (`10.138.0.2`), using internal
+IPv4 addresses. The 1,460-byte VPC MTU gave m-quic a 1,432-byte PLPMTU.
+Software GSO and GRO were enabled, ECN was on, and the VMs used `fq_codel`.
+At runtime, `net.core.rmem_max` and `net.core.wmem_max` were both 16 MiB.
+m-quic requested its library-default 7 MiB for each UDP socket buffer, and
+Linux reported 14 MiB for each.
+
+m-quic was at `ad4930b` and `go.mod` pinned quic-go at `v0.65.0`. The
+upstream quicly build was `e3aa7e94` with picotls `4b8e871`, Release
+(`-O3 -DNDEBUG`), fusion enabled, and OpenSSL 3.0.13. Both quicly endpoints used
+`-G -b 7340032 -a hq-interop`.
+
+### Findings
+
+- In 1 GiB same-implementation transfers, median goodput was 4.63 Gbit/s for
+  m-quic, 5.44 for quicly, and 2.92 for quic-go. Server CPU was about
+  2.0 s/GiB for m-quic, 1.08 for quicly, and 4.63 for quic-go. Client CPU was
+  about 1.7 s/GiB for m-quic, 1.44 for quicly, and 6.0 for quic-go.
+- With the m-quic client, median handshake latency was 4.0 ms against m-quic,
+  3.0 ms against quicly, and 3.5 ms against quic-go. Across clients, the
+  m-quic server median was 1.0–1.4 ms higher than the quicly server median
+  and 0–0.5 ms higher than the quic-go server median.
+- Marco judged m-quic versus quicly “close enough”. No further CPU work is
+  planned for now.
+
+### Transfer results
+
+Each row summarizes five transfers. Goodput statistics are in Gbit/s and use
+population standard deviation. CPU is in seconds per GiB, with user/system
+seconds in parentheses. The quicly CPU measurements come from child-process
+rusage. UDP error counts are host-wide receive/send buffer error deltas,
+summed across IPv4 and IPv6. At 1 MiB, connection setup and process startup
+dominate goodput. The harness launches a quicly client CLI process for each
+transfer.
+
+| Client → server | Size | Median | Min | Max | Stddev | Client CPU (u/s) | Server CPU (u/s) | Client UDP errors (r/s) | Server UDP errors (r/s) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| m-quic → m-quic | 1 MiB | 0.921 | 0.660 | 1.053 | 0.128 | 5.705 (3.007/2.697) | 4.270 (1.970/2.300) | 0/0 | 0/0 |
+| m-quic → m-quic | 100 MiB | 4.221 | 3.200 | 5.025 | 0.589 | 1.772 (1.116/0.656) | 2.220 (1.044/1.177) | 0/0 | 0/0 |
+| m-quic → m-quic | 1 GiB | 4.634 | 4.411 | 4.805 | 0.134 | 1.678 (1.026/0.652) | 2.007 (0.965/1.041) | 0/0 | 0/0 |
+| quicly → m-quic | 1 MiB | 0.784 | 0.534 | 0.956 | 0.150 | 6.656 (4.896/1.760) | 3.156 (1.444/1.712) | 0/0 | 0/0 |
+| quicly → m-quic | 100 MiB | 4.557 | 3.370 | 4.677 | 0.494 | 1.583 (0.739/0.843) | 1.365 (0.615/0.750) | 0/0 | 0/0 |
+| quicly → m-quic | 1 GiB | 4.163 | 3.410 | 4.813 | 0.605 | 1.676 (0.776/0.901) | 1.355 (0.694/0.662) | 0/0 | 0/0 |
+| quic-go → m-quic | 1 MiB | 0.978 | 0.915 | 1.047 | 0.051 | 8.789 (4.229/4.560) | 4.019 (2.474/1.545) | 0/0 | 0/0 |
+| quic-go → m-quic | 100 MiB | 2.819 | 2.643 | 3.006 | 0.124 | 6.043 (3.119/2.924) | 2.195 (1.240/0.955) | 0/0 | 0/0 |
+| quic-go → m-quic | 1 GiB | 2.922 | 2.819 | 2.939 | 0.043 | 5.922 (3.096/2.826) | 2.000 (1.064/0.936) | 0/0 | 0/0 |
+| m-quic → quicly | 1 MiB | 1.249 | 1.117 | 1.633 | 0.196 | 7.074 (2.666/4.407) | 3.277 (2.070/1.207) | 0/0 | 0/0 |
+| m-quic → quicly | 100 MiB | 4.255 | 4.167 | 6.241 | 0.827 | 1.667 (0.907/0.760) | 1.541 (0.668/0.873) | 0/0 | 0/0 |
+| m-quic → quicly | 1 GiB | 4.417 | 4.375 | 5.419 | 0.403 | 1.732 (0.999/0.734) | 1.746 (0.754/0.993) | 0/0 | 0/0 |
+| quicly → quicly | 1 MiB | 1.047 | 0.964 | 1.161 | 0.064 | 6.094 (3.228/2.866) | 3.173 (2.538/0.634) | 0/0 | 0/0 |
+| quicly → quicly | 100 MiB | 3.536 | 3.331 | 4.008 | 0.229 | 2.195 (1.099/1.096) | 1.171 (0.549/0.621) | 0/0 | 0/0 |
+| quicly → quicly | 1 GiB | 5.443 | 5.345 | 5.561 | 0.081 | 1.440 (0.602/0.838) | 1.077 (0.440/0.637) | 0/0 | 0/0 |
+| quic-go → quicly | 1 MiB | 1.255 | 0.911 | 1.367 | 0.158 | 8.823 (4.259/4.564) | 3.622 (2.213/1.408) | 0/0 | 0/0 |
+| quic-go → quicly | 100 MiB | 3.045 | 2.986 | 3.147 | 0.064 | 5.686 (2.924/2.762) | 1.474 (0.630/0.844) | 0/0 | 0/0 |
+| quic-go → quicly | 1 GiB | 3.040 | 2.926 | 3.068 | 0.052 | 5.793 (3.046/2.747) | 1.314 (0.497/0.818) | 0/0 | 0/0 |
+| m-quic → quic-go | 1 MiB | 1.091 | 0.906 | 1.202 | 0.097 | 5.417 (3.868/1.549) | 8.723 (4.994/3.729) | 0/0 | 0/0 |
+| m-quic → quic-go | 100 MiB | 3.776 | 3.753 | 3.796 | 0.015 | 1.773 (1.026/0.747) | 4.332 (2.636/1.696) | 0/0 | 0/0 |
+| m-quic → quic-go | 1 GiB | 3.899 | 3.872 | 3.913 | 0.014 | 1.623 (0.949/0.674) | 4.256 (2.642/1.614) | 0/0 | 0/0 |
+| quicly → quic-go | 1 MiB | 0.925 | 0.871 | 0.946 | 0.028 | 5.896 (3.072/2.824) | 8.084 (5.087/2.997) | 0/0 | 0/0 |
+| quicly → quic-go | 100 MiB | 4.166 | 3.505 | 4.234 | 0.269 | 1.563 (0.694/0.869) | 3.857 (2.327/1.530) | 0/0 | 0/0 |
+| quicly → quic-go | 1 GiB | 3.834 | 3.706 | 4.065 | 0.143 | 1.748 (0.752/0.995) | 3.864 (2.366/1.498) | 0/0 | 0/0 |
+| quic-go → quic-go | 1 MiB | 1.108 | 0.936 | 1.131 | 0.071 | 9.658 (4.078/5.581) | 8.936 (5.592/3.344) | 0/0 | 0/0 |
+| quic-go → quic-go | 100 MiB | 2.787 | 2.628 | 2.788 | 0.062 | 6.362 (3.091/3.271) | 4.785 (2.921/1.864) | 0/0 | 0/0 |
+| quic-go → quic-go | 1 GiB | 2.923 | 2.892 | 2.948 | 0.020 | 5.990 (2.931/3.059) | 4.629 (2.803/1.826) | 0/0 | 0/0 |
+
+### Handshake results
+
+Each row summarizes 500 sequential connections. P90 and P99 use nearest
+rank. Both VMs recorded zero UDP buffer errors during these workloads.
+The harness launches and reaps a quicly CLI process for every connection.
+That overhead makes quicly's 7–28 conns/s unsuitable for direct comparison
+with the in-process m-quic and quic-go client rates. The quicly trace
+timestamps have 1 ms resolution.
+
+| Client → server | Median (ms) | P90 (ms) | P99 (ms) | Conns/s |
+| --- | ---: | ---: | ---: | ---: |
+| m-quic → m-quic | 3.989 | 4.732 | 5.549 | 207.0 |
+| quicly → m-quic | 3.000 | 4.000 | 4.000 | 28.0 |
+| quic-go → m-quic | 3.375 | 3.807 | 4.259 | 248.3 |
+| m-quic → quicly | 3.022 | 3.414 | 3.825 | 279.7 |
+| quicly → quicly | 2.000 | 2.000 | 2.000 | 8.1 |
+| quic-go → quicly | 2.009 | 2.224 | 2.623 | 426.7 |
+| m-quic → quic-go | 3.517 | 4.104 | 4.709 | 230.6 |
+| quicly → quic-go | 3.000 | 4.000 | 4.000 | 7.0 |
+| quic-go → quic-go | 3.051 | 3.672 | 4.101 | 271.6 |
+
+### Running the matrix
 
 Build a Linux binary from the coordinator. Use `local` for a local endpoint
 and an SSH destination for a remote endpoint. Both endpoints need `nstat`
@@ -38,13 +129,14 @@ and the script stops it before starting the next workload.
   `QUICBENCHNET_CERT` and `QUICBENCHNET_KEY` are staged on the server.
   With neither set, the benchmark generates a P-256 certificate.
 
-The result directory contains JSON lines, stderr logs, and absolute `nstat`
-snapshots for both endpoints before and after each workload. The tables report
-median, min, max and population standard deviation for goodput, CPU seconds
-per GiB with a user/system split, and the change in host-wide UDP receive/send
-buffer error counters summed across IPv4 and IPv6. JSON also includes the
-population variance. Concurrent host activity can contribute to the UDP
-counters.
+The result directory contains `matrix.tsv`, JSON lines, stderr logs, and
+absolute `nstat` snapshots for both endpoints before and after each workload.
+The JSON summaries also include population variance. Concurrent host
+activity can contribute to the UDP counters.
+
+On the server VM, this run's artifacts are in
+`~/work/quic/quicbenchnet-results.lzntLHmM/` and the console summary is in
+`~/work/logs/matrix-ad4930b.log`.
 
 ### Protocol and measurements
 
@@ -61,10 +153,8 @@ times for these connection samples. Their JSON records also expose the
 effective socket buffer sizes, ECN receive setting, PMTUD mode and UDP payload
 ceiling. m-quic reports the observed PLPMTU.
 
-The reference quicly build is `e3aa7e94` with picotls `4b8e871`, Release
-(`-O3 -DNDEBUG`), fusion enabled, and OpenSSL 3.0.13. The exact child
-arguments are in `argv` on the quicly server's ready record and each quicly
-client sample:
+The quicly server's ready record and each quicly client sample record the
+exact child arguments in `argv`.
 
 ```text
 cli -G -b 7340032 -a hq-interop -c CERT -k KEY --sockfd 3 IP PORT
@@ -87,10 +177,8 @@ per-connection CPU.
 Handshake mode downloads one byte on each fresh connection. Latency ends
 at m-quic's QUIC confirmation, quic-go's TLS completion, or quicly's QUIC
 confirmation. The quicly handshake client reads `handshake-confirmed-msec`
-from its temporary event trace, with millisecond resolution. Transfer runs
-leave the quicly trace disabled and omit its handshake time. The median,
-nearest-rank p90/p99, and completed connections per second summarize the
-sequence. The quicly connection rate includes launching and reaping each CLI.
+from its temporary event trace. Transfer runs leave the quicly trace
+disabled and omit its handshake time.
 
 For direct runs, choose `-impl quicly` and set `-quicly-bin` or
 `QUICLY_BIN` on each endpoint. Enable the optional loopback pairings with
@@ -98,9 +186,10 @@ For direct runs, choose `-impl quicly` and set `-quicly-bin` or
 
 ### Sender bottleneck (cross-VM)
 
-Measured on 2026-11-19 with 1 GiB HQ downloads from `10.138.0.6:4433`
-to `10.138.0.2` over IPv4 with a 1,460-byte link MTU. CPU seconds below
-are per GiB, with user and system medians shown separately.
+The full matrix above supersedes these interim measurements. This sender
+bottleneck investigation used 1 GiB HQ downloads on 2026-11-19 from
+`10.138.0.6:4433` to `10.138.0.2` over IPv4 with a 1,460-byte link MTU.
+CPU seconds below are per GiB, with user and system medians shown separately.
 
 | Pair and socket setup | Runs | Median Gbit/s | Client CPU | Server CPU |
 | --- | ---: | ---: | ---: | ---: |
