@@ -6,34 +6,95 @@ The official runner, 10 MiB loopback at `932b6ba`, and 1 MiB Callgrind summaries
 
 ## Cross-host UDP benchmark
 
-Build a Linux binary for the benchmark VMs from the coordinator, then run the
-SSH matrix using the server VM's internal IP.
+Build a Linux binary from the coordinator. Use `local` for a local endpoint
+and an SSH destination for a remote endpoint. Both endpoints need `nstat`
+from iproute2. On m-quic-bench-2, the full matrix command is
 
 ```sh
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o quicbenchnet ./cmd/quicbenchnet
-bench/crossvm.sh box@server box@client 10.0.0.2
+QUICBENCHNET_PORT=44331 \
+QUICLY_SERVER_BIN="$HOME/work/quicly-upstream/build/cli" \
+QUICLY_CLIENT_BIN=/tmp/quicly-cli \
+QUICBENCHNET_CERT="$HOME/work/quicly-upstream/t/assets/server.crt" \
+QUICBENCHNET_KEY="$HOME/work/quicly-upstream/t/assets/server.key" \
+bench/crossvm.sh local box@10.138.0.2 10.138.0.6
 ```
 
-The script prints the directory containing the server and client JSON lines
-and summarizes throughput, CPU, and handshake latency. Run the tool directly
-with `quicbenchnet server -impl m-quic -addr 0.0.0.0:4433` and
-`quicbenchnet client -impl quic-go -server 10.0.0.2:4433 -size 1048576 -n 20`.
-Both implementations serve zero-filled HQ responses. The server can load
-`-cert` and `-key` or generate an in-memory certificate. Benchmark clients
-accept either certificate without peer verification.
+The matrix runs all nine ordered pairings of m-quic, quicly, and quic-go.
+Each pair runs five transfers each at 1 MiB, 100 MiB, and 1 GiB, followed
+by 500 sequential handshake connections. Each workload gets a fresh listener,
+and the script stops it before starting the next workload.
 
-Client wall and process CPU measurements run from dial through response FIN.
-Server process CPU runs from acceptance to peer close. m-quic samples when
-the UDP driver first observes the accepted connection after Initial packet
-processing. quic-go samples in its transport's connection context callback.
-Handshake latency ends at m-quic's QUIC confirmation or quic-go's TLS completion.
-`-mode handshake` downloads one byte per connection and reports nearest-rank
-p90/p99 latency and completed connections per second for the whole run.
-Goodput standard deviation is computed over all runs. The JSON records expose
-the effective socket buffer sizes, whether the socket receives ECN bits, the
-kernel PMTUD mode, and the implementation's UDP payload ceiling. m-quic also
-reports the connection's observed PLPMTU. quic-go's PLPMTU is available through
-qlog tracing, which the benchmark leaves disabled.
+- `QUICBENCHNET_PAIRS` accepts a space-separated list of `client:server` pairs,
+  such as `m-quic:quicly quicly:m-quic`.
+- `QUICBENCHNET_SIZES` selects any of `1MiB 100MiB 1GiB`. Set it to an empty
+  string for handshake-only runs. `QUICBENCHNET_RUNS` sets the transfer count
+  per size, and `QUICBENCHNET_HANDSHAKES=0` disables the handshake workload.
+- `QUICBENCHNET_BIN` selects the prebuilt Go binary. `QUICBENCHNET_PORT` and
+  `QUICBENCHNET_PHASE_TIMEOUT` default to 44330 and 630 seconds.
+- The quicly endpoints use `QUICLY_SERVER_BIN` and `QUICLY_CLIENT_BIN`.
+  Each falls back to `QUICLY_BIN`, then to `quicly-cli` on the endpoint's PATH.
+  The reference CLI supports IPv4. The optional local PEM files
+  `QUICBENCHNET_CERT` and `QUICBENCHNET_KEY` are staged on the server.
+  With neither set, the benchmark generates a P-256 certificate.
+
+The result directory contains JSON lines, stderr logs, and absolute `nstat`
+snapshots for both endpoints before and after each workload. The tables report
+median, min, max and population standard deviation for goodput, CPU seconds
+per GiB with a user/system split, and the change in host-wide UDP receive/send
+buffer error counters summed across IPv4 and IPv6. JSON also includes the
+population variance. Concurrent host activity can contribute to the UDP
+counters.
+
+### Protocol and measurements
+
+All pairings use ALPN `hq-interop` and a single `GET /N\r\n` request with
+a stream FIN. The two Go servers generate zero-filled responses and quicly
+generates text. Clients use benchmark TLS without peer verification.
+
+The Go clients measure wall time and process CPU from dial through response
+FIN, counting the delivered bytes. Go servers measure process CPU from
+acceptance to peer close. m-quic starts when the UDP driver first observes the
+accepted connection after Initial processing. quic-go starts in the transport's
+connection context callback. CPU summaries use the median user and system
+times for these connection samples. Their JSON records also expose the
+effective socket buffer sizes, ECN receive setting, PMTUD mode and UDP payload
+ceiling. m-quic reports the observed PLPMTU.
+
+The reference quicly build is `e3aa7e94` with picotls `4b8e871`, Release
+(`-O3 -DNDEBUG`), fusion enabled, and OpenSSL 3.0.13. The exact child
+arguments are in `argv` on the quicly server's ready record and each quicly
+client sample:
+
+```text
+cli -G -b 7340032 -a hq-interop -c CERT -k KEY --sockfd 3 IP PORT
+cli -G -b 7340032 -a hq-interop -O -p /N IP PORT
+cli -G -b 7340032 -a hq-interop -e /dev/fd/3 -O -p /1 IP PORT
+```
+
+The quicly client measures wall time from just before launch to receipt of
+the CLI's request-complete stats line on stderr. The line is emitted when
+the stream is gone, before connection shutdown. With `-O`, the client
+uses the requested byte count after a successful completion and checks for
+connection and stream errors. Its user and system CPU come from the child
+process's wait rusage and include startup and shutdown. The quicly server
+emits a connection record for each clean peer close and a `server_summary`
+with child rusage on shutdown. Its CPU seconds per GiB use the whole listener's
+CPU divided by the workload's transferred GiB. This includes startup and
+shutdown and gives an aggregate for the workload. Go server samples provide
+per-connection CPU.
+
+Handshake mode downloads one byte on each fresh connection. Latency ends
+at m-quic's QUIC confirmation, quic-go's TLS completion, or quicly's QUIC
+confirmation. The quicly handshake client reads `handshake-confirmed-msec`
+from its temporary event trace, with millisecond resolution. Transfer runs
+leave the quicly trace disabled and omit its handshake time. The median,
+nearest-rank p90/p99, and completed connections per second summarize the
+sequence. The quicly connection rate includes launching and reaping each CLI.
+
+For direct runs, choose `-impl quicly` and set `-quicly-bin` or
+`QUICLY_BIN` on each endpoint. Enable the optional loopback pairings with
+`QUICLY_BIN="$HOME/work/quicly-upstream/build/cli" go test ./cmd/quicbenchnet -run TestLoopback`.
 
 ### Sender bottleneck (cross-VM)
 
