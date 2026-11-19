@@ -3,7 +3,6 @@ package quic
 import (
 	"crypto/tls"
 	"encoding/binary"
-	"errors"
 
 	"golang.org/x/crypto/cryptobyte"
 )
@@ -14,8 +13,6 @@ const (
 
 	versionInformation = 0x11
 )
-
-var errVersionNegotiation = errors.New("quic: invalid version information")
 
 type versionState struct {
 	original, current      uint32
@@ -147,7 +144,7 @@ func (c *Conn) negotiateBeforeHelloRetry(hello cryptobyte.String) error {
 				}
 			}
 			if r.bad {
-				return ErrProtocol
+				return errTransportParameter
 			}
 			if info != nil {
 				return c.peerVersionInformation(info)
@@ -155,7 +152,7 @@ func (c *Conn) negotiateBeforeHelloRetry(hello cryptobyte.String) error {
 			return nil
 		}
 	}
-	return ErrProtocol
+	return tls.AlertError(109) // missing_extension
 }
 
 func (c *Conn) alternateInitialKey(version uint32) (*packetKey, error) {

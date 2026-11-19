@@ -71,7 +71,10 @@ func (c *Conn) discard(i int) {
 func (c *Conn) acknowledge(i int, r *reader, ecn bool) error {
 	s := &c.spaces[i]
 	largest, delay, count, span := r.v(), r.v(), r.v(), r.v()
-	if r.bad || largest >= s.next || span > largest || count > uint64(len(r.b)/2) {
+	if r.bad || span > largest || count > uint64(len(r.b)/2) {
+		return errFrameEncoding
+	}
+	if largest >= s.next {
 		return ErrProtocol
 	}
 	end, start := largest+1, largest-span
@@ -132,7 +135,7 @@ func (c *Conn) acknowledge(i int, r *reader, ecn bool) error {
 				c.grow(p)
 			}
 			if p.body.kind == 8 && !c.acknowledgeStream(p.body) {
-				return ErrProtocol
+				return errInternal
 			}
 			if p.body.kind == 4 {
 				// An outstanding packet can outlive its history entry.
@@ -144,7 +147,7 @@ func (c *Conn) acknowledge(i int, r *reader, ecn bool) error {
 			if s.earlyStreams != nil {
 				for _, b := range s.takeEarlyStreams(p.pn) {
 					if b.kind == 8 && !c.acknowledgeStream(b) {
-						return ErrProtocol
+						return errInternal
 					}
 				}
 			}
@@ -161,7 +164,7 @@ func (c *Conn) acknowledge(i int, r *reader, ecn bool) error {
 		}
 		gap, length := r.v(), r.v()
 		if r.bad || gap+2 > start || length >= start-gap-1 {
-			return ErrProtocol
+			return errFrameEncoding
 		}
 		end = start - gap - 1
 		start = end - length - 1
@@ -178,7 +181,7 @@ func (c *Conn) acknowledge(i int, r *reader, ecn bool) error {
 		}
 	}
 	if r.bad {
-		return ErrProtocol
+		return errFrameEncoding
 	}
 	s.compactSent()
 	if ackThrough > s.oldestPN {
@@ -409,8 +412,8 @@ func (c *Conn) detectLoss(i int) {
 		if p.body.kind == retireConnectionIDFrame {
 			c.peerCIDs.lostRetirement(p.body, p.pn)
 		} else if !s.queuePacketRetries(p) {
-			c.err = ErrProtocol
-			c.startClose(0x1, false, "retransmission queue full")
+			c.err = errInternal
+			c.startClose(uint64(errInternal), 0, false, "retransmission queue full")
 			return
 		}
 		if stats := c.senderStats; stats != nil {

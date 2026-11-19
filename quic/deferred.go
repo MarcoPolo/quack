@@ -49,7 +49,7 @@ func (q *deferredPackets) remove(i int) {
 	q.packets[q.count] = deferredPacket{slot: slot}
 }
 
-func (c *Conn) replayDeferred() error {
+func (c *Conn) replayDeferred() (uint64, error) {
 	q := c.deferred
 	source, size := c.path.source, c.path.received
 	defer func() { c.path.source, c.path.received = source, size }()
@@ -66,8 +66,8 @@ func (c *Conn) replayDeferred() error {
 		// Receive already credited the datagram at arrival. Restore its
 		// metadata for ECN and any path validation triggered by this packet.
 		c.path.source, c.path.received = p.source, p.datagramSize
-		if _, err := c.receivePacket(q.data[p.slot][:p.length], p.ecn, p.receivedAt); err != nil {
-			return err
+		if _, frame, err := c.receivePacket(q.data[p.slot][:p.length], p.ecn, p.receivedAt); err != nil {
+			return frame, err
 		}
 		i = 0
 	}
@@ -75,5 +75,5 @@ func (c *Conn) replayDeferred() error {
 	if q.count == 0 && c.ready {
 		c.deferred = nil
 	}
-	return nil
+	return 0, nil
 }

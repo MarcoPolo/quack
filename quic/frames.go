@@ -1,16 +1,21 @@
 package quic
 
-import "encoding/binary"
+import (
+	"crypto/tls"
+	"encoding/binary"
+	"errors"
+)
 
 func (c *Conn) frames(i int, data []byte) (bool, error) {
-	eliciting, err := c.framesAt(i, data, false, 0)
+	eliciting, _, err := c.framesAt(i, data, false, 0)
 	return eliciting != 0, err
 }
 
-// framesAt returns the highest ack-eliciting frame type, or zero for a non-ack-eliciting packet.
-func (c *Conn) framesAt(i int, data []byte, early bool, localSequence uint64) (uint64, error) {
+// framesAt returns the highest ack-eliciting frame type and, on error, the
+// triggering frame type. A zero result means there is no such frame.
+func (c *Conn) framesAt(i int, data []byte, early bool, localSequence uint64) (uint64, uint64, error) {
 	r := reader{b: data}
-	var eliciting uint64
+	var eliciting, typ uint64
 	firstChallenge := true
 	duplicateHandshakeCrypto := false
 	for len(r.b) > 0 && !r.bad {
@@ -24,35 +29,44 @@ func (c *Conn) framesAt(i int, data []byte, early bool, localSequence uint64) (u
 			}
 			continue
 		}
-		typ := r.v()
+		typ = r.v()
+		if r.bad {
+			return 0, 0, errFrameEncoding
+		}
 		if typ != 0 && typ != newConnectionIDFrame && typ != 0x1a && typ != 0x1b {
 			c.path.nonProbing = true
 		}
 		if early && (typ == 2 || typ == 3 || typ == 6 || typ == 7 || typ == 0x1a || typ == 0x1b || typ == 0x1e) {
-			return 0, ErrProtocol
+			return 0, typ, ErrProtocol
 		}
 		switch {
 		case typ == 0:
 			continue
 		case typ == 2 || typ == 3:
 			if err := c.acknowledge(i, &r, typ == 3); err != nil {
-				return 0, err
+				return 0, typ, err
 			}
 			continue
 		case typ == 0x1c || typ == 0x1d:
+			if typ == 0x1d && i != 2 {
+				return 0, typ, ErrProtocol
+			}
 			c.receiveClose(i, typ, &r)
 			if r.bad {
-				return 0, ErrProtocol
+				return 0, typ, errFrameEncoding
 			}
-			return 0, nil
+			return 0, 0, nil
 		case typ == 1:
 		case typ == 6:
 			offset := r.v()
 			p := r.take(r.v())
 			s := &c.spaces[i]
 			end := offset + uint64(len(p))
-			if r.bad || end > cryptoLimit || !s.cryptoRanges.add(offset, end) {
-				return 0, ErrProtocol
+			if r.bad || end > maxOffset {
+				return 0, typ, errFrameEncoding
+			}
+			if end > cryptoLimit || !s.cryptoRanges.add(offset, end) {
+				return 0, typ, errCryptoBuffer
 			}
 			if i == 1 && len(p) != 0 && end <= s.cryptoRead {
 				duplicateHandshakeCrypto = true
@@ -63,15 +77,18 @@ func (c *Conn) framesAt(i int, data []byte, early bool, localSequence uint64) (u
 			}
 			if until := s.cryptoRanges.contiguous(); until > s.cryptoRead {
 				if err := c.tls.HandleData(levels[i], s.cryptoIn[s.cryptoRead:until]); err != nil {
-					return 0, err
+					if i == 2 {
+						err = postHandshakeTLSError(err, s.cryptoIn[:until])
+					}
+					return 0, typ, err
 				}
 				s.cryptoRead = until
 				if err := c.tlsEvents(); err != nil {
-					return 0, err
+					return 0, typ, err
 				}
 			}
-		case i != 2:
-			return 0, ErrProtocol
+		case i != 2 && typ <= 0x1e:
+			return 0, typ, ErrProtocol
 		case typ == 4 || typ == 5:
 			id, code := r.v(), r.v()
 			var final uint64
@@ -79,11 +96,11 @@ func (c *Conn) framesAt(i int, data []byte, early bool, localSequence uint64) (u
 				final = r.v()
 			}
 			if r.bad {
-				return 0, errFrameEncoding
+				return 0, typ, errFrameEncoding
 			}
-			s, err := c.streamForControl(id, typ == 5)
+			s, err := c.streamForFrame(id, final, typ == 5)
 			if err != nil {
-				return 0, err
+				return 0, typ, err
 			}
 			if s == nil {
 				break // Retired streams no longer keep their final size.
@@ -91,7 +108,7 @@ func (c *Conn) framesAt(i int, data []byte, early bool, localSequence uint64) (u
 			if typ == 5 {
 				c.resetSend(s, code)
 			} else if err := c.resetReceive(s, code, final); err != nil {
-				return 0, err
+				return 0, typ, err
 			}
 		case typ >= 8 && typ <= 15:
 			id := r.v()
@@ -104,34 +121,28 @@ func (c *Conn) framesAt(i int, data []byte, early bool, localSequence uint64) (u
 				n = r.v()
 			}
 			p := r.take(n)
-			s := c.streamFor(id)
 			end := offset + uint64(len(p))
-			if r.bad || id%4 != 0 || end > maxOffset {
-				return 0, ErrProtocol
+			if r.bad || end > maxOffset {
+				return 0, typ, errFrameEncoding
+			}
+			s, err := c.streamForFrame(id, end, false)
+			if err != nil {
+				return 0, typ, err
 			}
 			if s == nil {
-				if c.retired.contains(id / 4) {
-					break
-				}
-				if !c.server || id/4 >= c.maxBidiSent || end > c.streamWindow {
-					return 0, ErrProtocol
-				}
-				s = c.initStream(id)
-				if s == nil {
-					return 0, ErrProtocol
-				}
+				break // Retired stream.
 			}
 			fin := typ&1 != 0
 			if (s.finReceived || s.recvReset) && (end > s.final || fin && end != s.final) ||
 				fin && end < s.recvHigh {
-				return 0, errFinalSize
+				return 0, typ, errFinalSize
 			}
 			if s.recvReset {
 				break
 			}
 			delta := max(end, s.recvHigh) - s.recvHigh
 			if end > s.maxStreamDataSent || delta > c.maxDataSent-c.recvTotal {
-				return 0, ErrProtocol
+				return 0, typ, errFlowControl
 			}
 			c.recvTotal += delta
 			s.recvHigh += delta
@@ -140,7 +151,7 @@ func (c *Conn) framesAt(i int, data []byte, early bool, localSequence uint64) (u
 				s.final = end
 			}
 			if !s.recv.add(offset, end) {
-				return 0, ErrProtocol
+				return 0, typ, errInternal
 			}
 			if end > s.read {
 				start := max(offset, s.read)
@@ -154,29 +165,32 @@ func (c *Conn) framesAt(i int, data []byte, early bool, localSequence uint64) (u
 			if s := c.streamFor(id); s != nil {
 				s.peerLimit = max(s.peerLimit, n)
 			}
-		case typ == 0x12:
+		case typ == 0x12 || typ == 0x13:
 			n := r.v()
 			if n > maxStreamCount {
-				return 0, ErrProtocol
+				return 0, typ, errFrameEncoding
 			}
-			if !c.server && n > c.peerBidi {
+			if typ == 0x12 && !c.server && n > c.peerBidi {
 				c.peerBidi = n
 				c.advertiseBlocked = false
 			}
-		case typ == 0x16:
+		case typ == 0x16 || typ == 0x17:
 			n := r.v()
-			if n > c.localBidi {
-				return 0, ErrProtocol
+			if n > maxStreamCount {
+				return 0, typ, errFrameEncoding
 			}
-			if n < c.localBidi {
-				c.advertiseBidi = true
+			if typ == 0x16 {
+				if n > c.localBidi {
+					return 0, typ, ErrProtocol
+				}
+				if n < c.localBidi {
+					c.advertiseBidi = true
+				}
 			}
-		case typ == 0x13 || typ == 0x17:
-			r.v()
 		case typ == 0x14:
 			limit := r.v()
 			if r.bad {
-				return 0, ErrProtocol
+				return 0, typ, errFrameEncoding
 			}
 			if stats := c.senderStats; stats != nil {
 				stats.DataBlockedReceived++
@@ -187,7 +201,7 @@ func (c *Conn) framesAt(i int, data []byte, early bool, localSequence uint64) (u
 		case typ == 0x15:
 			id, limit := r.v(), r.v()
 			if r.bad {
-				return 0, ErrProtocol
+				return 0, typ, errFrameEncoding
 			}
 			if stats := c.senderStats; stats != nil {
 				stats.StreamDataBlockedReceived++
@@ -197,15 +211,15 @@ func (c *Conn) framesAt(i int, data []byte, early bool, localSequence uint64) (u
 			}
 		case typ == newConnectionIDFrame:
 			if err := c.receiveNewConnectionID(&r); err != nil {
-				return 0, err
+				return 0, typ, err
 			}
 		case typ == retireConnectionIDFrame:
 			sequence := r.v()
 			if r.bad {
-				return 0, errFrameEncoding
+				return 0, typ, errFrameEncoding
 			}
 			if err := c.retireClientCID(sequence, localSequence); err != nil {
-				return 0, err
+				return 0, typ, err
 			}
 		case typ == pathChallengeType:
 			c.receiveChallenge(r.take(8), firstChallenge)
@@ -214,26 +228,47 @@ func (c *Conn) framesAt(i int, data []byte, early bool, localSequence uint64) (u
 			c.receivePathResponse(r.take(8))
 		case typ == 7:
 			if c.server {
-				return 0, ErrProtocol
+				return 0, typ, ErrProtocol
 			}
 			r.take(r.v())
 		case typ == 0x1e:
 			if c.server {
-				return 0, ErrProtocol
+				return 0, typ, ErrProtocol
 			}
 			c.confirmed = true
 			c.peerValidated = true
 			c.discard(1)
 		default:
-			return 0, ErrProtocol
+			return 0, typ, errFrameEncoding
 		}
 		eliciting = max(eliciting, typ)
 	}
 	if r.bad {
-		return 0, ErrProtocol
+		return 0, typ, errFrameEncoding
 	}
 	if duplicateHandshakeCrypto {
 		c.probeHandshakeOnDuplicate()
 	}
-	return eliciting, nil
+	return eliciting, 0, nil
+}
+
+// crypto/tls can report internal_error for a post-handshake KeyUpdate.
+// Check the reassembled TLS messages for the alert required by RFC 9001 §6.
+func postHandshakeTLSError(err error, data []byte) error {
+	var alert tls.AlertError
+	if !errors.As(err, &alert) || alert != 80 { // internal_error
+		return err
+	}
+	const keyUpdate = 24
+	for len(data) >= 4 {
+		length := 4 + (int(data[1])<<16 | int(data[2])<<8 | int(data[3]))
+		if len(data) < length {
+			break
+		}
+		if data[0] == keyUpdate && length == 5 && data[4] <= 1 {
+			return tls.AlertError(10) // unexpected_message
+		}
+		data = data[length:]
+	}
+	return err
 }

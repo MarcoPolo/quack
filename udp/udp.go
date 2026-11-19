@@ -295,7 +295,7 @@ func run(ctx context.Context, sock net.PacketConn, peer netip.AddrPort, c *quic.
 			obs.Established()
 			established = true
 		}
-		if !completed {
+		if !completed && (c.State() != quic.Closing || c.Err() == nil) {
 			completed, err = app()
 			if err != nil {
 				return err
@@ -385,7 +385,8 @@ func run(ctx context.Context, sock net.PacketConn, peer netip.AddrPort, c *quic.
 		if obs != nil {
 			obs.End(Receive)
 		}
-		if err != nil {
+		// Send a queued CONNECTION_CLOSE before returning a local receive error.
+		if err != nil && c.State() != quic.Closing {
 			return err
 		}
 	}

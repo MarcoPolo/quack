@@ -1,5 +1,10 @@
 package quic
 
+import (
+	"crypto/tls"
+	"errors"
+)
+
 // State describes the lifetime of the connection's wire state.
 type State uint8
 
@@ -15,6 +20,7 @@ const maxCloseReason = 256
 type transportError uint64
 
 const (
+	errInternal           transportError = 0x1
 	errFlowControl        transportError = 0x3
 	errStreamLimit        transportError = 0x4
 	errStreamState        transportError = 0x5
@@ -22,10 +28,17 @@ const (
 	errFrameEncoding      transportError = 0x7
 	errTransportParameter transportError = 0x8
 	errConnectionIDLimit  transportError = 0x9
+	errProtocolViolation  transportError = 0xa
+	errCryptoBuffer       transportError = 0xd
+	errKeyUpdate          transportError = 0xe
+	errVersionNegotiation transportError = 0x11
+	cryptoErrorBase                      = 0x100
 )
 
 func (e transportError) Error() string {
 	switch e {
+	case errInternal:
+		return "quic: internal error"
 	case errFlowControl:
 		return "quic: flow control error"
 	case errStreamLimit:
@@ -40,17 +53,39 @@ func (e transportError) Error() string {
 		return "quic: transport parameter error"
 	case errConnectionIDLimit:
 		return "quic: connection ID limit error"
+	case errCryptoBuffer:
+		return "quic: crypto buffer exceeded"
+	case errKeyUpdate:
+		return "quic: key update error"
+	case errVersionNegotiation:
+		return "quic: invalid version information"
 	}
 	return ErrProtocol.Error()
 }
 
 func (e transportError) Unwrap() error { return ErrProtocol }
 
+func transportCode(err error) uint64 {
+	var transport transportError
+	var alert tls.AlertError
+	switch {
+	case errors.As(err, &transport):
+		return uint64(transport)
+	case errors.As(err, &alert):
+		return cryptoErrorBase + uint64(alert)
+	case errors.Is(err, ErrProtocol):
+		return uint64(errProtocolViolation)
+	default:
+		return uint64(errInternal)
+	}
+}
+
 type closeState struct {
 	state        State
 	until, again Time
 	pending      uint8
 	code         uint64
+	frame        uint64
 	app          bool
 	reason       string
 }
@@ -75,17 +110,17 @@ func (c *Conn) State() State { return c.close.state }
 // Receive and timers until State returns Closed.
 func (c *Conn) CloseWithError(now Time, code uint64, reason string) {
 	c.setTime(now)
-	c.startClose(min(code, 1<<62-1), true, reason[:min(len(reason), maxCloseReason)])
+	c.startClose(min(code, maxOffset), 0, true, reason[:min(len(reason), maxCloseReason)])
 }
 
-func (c *Conn) startClose(code uint64, app bool, reason string) {
+func (c *Conn) startClose(code, frame uint64, app bool, reason string) {
 	if c.close.state != Active {
 		return
 	}
 	c.deferred = nil
 	c.close = closeState{
 		state: Closing, until: c.now + 3*c.ptoPeriod(2),
-		code: code, app: app, reason: reason,
+		code: code, frame: frame, app: app, reason: reason,
 	}
 	c.queueClose()
 }
@@ -133,7 +168,7 @@ func (c *Conn) appendClose(i int, b []byte) []byte {
 			code = 0xc // APPLICATION_ERROR is safe to disclose before 1-RTT.
 		}
 		b = varint(append(b, 0x1c), code)
-		b = append(b, 0) // triggering frame type unknown
+		b = varint(b, q.frame)
 	}
 	reason := q.reason
 	if q.app && i != 2 {

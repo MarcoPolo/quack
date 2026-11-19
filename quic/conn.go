@@ -453,16 +453,16 @@ func (c *Conn) peerParameters(p []byte) error {
 	r := reader{b: p}
 	var seen uint64
 	peerCIDLimit := uint64(defaultActiveConnectionIDLimit)
-	for len(r.b) > 0 && !r.bad {
+	for len(r.b) > 0 {
 		id := r.v()
 		data := r.take(r.v())
+		if r.bad {
+			return errTransportParameter
+		}
 		if id < 64 {
 			bit := uint64(1) << id
 			if seen&bit != 0 {
-				if id == activeConnectionIDLimitParam {
-					return errTransportParameter
-				}
-				return ErrProtocol
+				return errTransportParameter
 			}
 			seen |= bit
 		}
@@ -475,29 +475,26 @@ func (c *Conn) peerParameters(p []byte) error {
 			}
 		case 0:
 			if c.server || !bytes.Equal(data, c.original[:c.originalLen]) {
-				return ErrProtocol
+				return errTransportParameter
+			}
+		case 2, 13: // stateless_reset_token, preferred_address
+			if c.server {
+				return errTransportParameter
 			}
 		case 16:
 			if c.server || c.retryLen == 0 || !bytes.Equal(data, c.retryID[:c.retryLen]) {
-				return ErrProtocol
+				return errTransportParameter
 			}
 		case 15:
 			initial := &c.peerCIDs.initial
 			if !bytes.Equal(data, initial.id[:initial.length]) {
-				return ErrProtocol
-			}
-		case activeConnectionIDLimitParam:
-			v := reader{b: data}
-			n := v.v()
-			if v.bad || len(v.b) != 0 || n < 2 {
 				return errTransportParameter
 			}
-			peerCIDLimit = n
-		case 1, 3, 4, 5, 6, 8, 10, 11:
+		case 1, 3, 4, 5, 6, 8, 9, 10, 11, activeConnectionIDLimitParam:
 			v := reader{b: data}
 			n := v.v()
 			if v.bad || len(v.b) != 0 {
-				return ErrProtocol
+				return errTransportParameter
 			}
 			switch id {
 			case 1:
@@ -506,7 +503,7 @@ func (c *Conn) peerParameters(p []byte) error {
 				}
 			case 3:
 				if n < minInitialSize {
-					return ErrProtocol
+					return errTransportParameter
 				}
 				c.peerPayload = int(min(n, MaxDatagramSize))
 			case 4:
@@ -519,29 +516,36 @@ func (c *Conn) peerParameters(p []byte) error {
 				if !c.server {
 					c.peerStream = n
 				}
-			case 8:
+			case 8, 9:
 				if n > maxStreamCount {
-					return ErrProtocol
+					return errTransportParameter
 				}
-				c.peerBidi = n
+				if id == 8 {
+					c.peerBidi = n
+				}
 			case 10:
 				if n > 20 {
-					return ErrProtocol
+					return errTransportParameter
 				}
 				c.ackExponent = uint(n)
 			case 11:
 				if n >= 1<<14 {
-					return ErrProtocol
+					return errTransportParameter
 				}
 				c.maxAckDelay = Time(n) * 1e6
+			case activeConnectionIDLimitParam:
+				if n < defaultActiveConnectionIDLimit {
+					return errTransportParameter
+				}
+				peerCIDLimit = n
 			}
 		}
 	}
 	if (c.versions.current == Version2 || c.versions.current != c.versions.original) && seen&(1<<versionInformation) == 0 {
 		return errVersionNegotiation
 	}
-	if r.bad || seen&(1<<15) == 0 || (!c.server && (seen&1 == 0 || (seen&(1<<16) != 0) != (c.retryLen != 0))) {
-		return ErrProtocol
+	if seen&(1<<15) == 0 || (!c.server && (seen&1 == 0 || (seen&(1<<16) != 0) != (c.retryLen != 0))) {
+		return errTransportParameter
 	}
 	c.peerCIDs.limit = peerCIDLimit
 	if !c.server {
@@ -602,7 +606,7 @@ func (c *Conn) tlsEvents() error {
 		case tls.QUICWriteData:
 			i := levelIndex(e.Level)
 			if i < 0 {
-				return ErrProtocol
+				return errInternal
 			}
 			s := &c.spaces[i]
 			// With accepted ECH, TLS alone can read the inner ClientHello.
@@ -614,7 +618,7 @@ func (c *Conn) tlsEvents() error {
 				}
 			}
 			if len(e.Data) > len(s.cryptoOut)-int(s.cryptoWrite) {
-				return ErrProtocol
+				return errInternal
 			}
 			s.writeCrypto(e.Data)
 		case tls.QUICTransportParameters:
@@ -634,7 +638,7 @@ func (c *Conn) tlsEvents() error {
 		case tls.QUICHandshakeDone:
 			state := c.tls.ConnectionState()
 			if state.NegotiatedProtocol == "" {
-				return ErrProtocol
+				return tls.AlertError(120) // no_application_protocol
 			}
 			if !c.server && !c.earlyRejected && c.early.aead != nil && !c.remoteLimits().permits(c.earlyLimits) {
 				return ErrProtocol
@@ -665,7 +669,7 @@ func (c *Conn) tlsEvents() error {
 			return e.Err
 		case tls.QUICTransportParametersRequired:
 			if !c.server || !c.versions.enabled {
-				return ErrProtocol
+				return errInternal
 			}
 			c.tls.SetTransportParameters(c.parameters())
 		}

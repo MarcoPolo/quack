@@ -25,19 +25,13 @@ func (c *Conn) receiveFrom(now Time, batch []Datagram, source netip.AddrPort) er
 			c.receivedBytes += len(d.Data)
 		}
 		for b := d.Data; len(b) > 0; {
-			n, err := c.receivePacket(b, d.ECN, now)
+			n, frame, err := c.receivePacket(b, d.ECN, now)
 			if b[0]&0x80 != 0 && c.deferred != nil && err == nil {
-				err = c.replayDeferred()
+				frame, err = c.replayDeferred()
 			}
 			if err != nil {
 				c.err = err
-				code := uint64(0xa)
-				if transport, ok := err.(transportError); ok {
-					code = uint64(transport)
-				} else if err == errVersionNegotiation {
-					code = 0x11
-				}
-				c.startClose(code, false, "")
+				c.startClose(transportCode(err), frame, false, "")
 				return err
 			}
 			if c.close.state >= Draining {
@@ -51,7 +45,7 @@ func (c *Conn) receiveFrom(now Time, batch []Datagram, source netip.AddrPort) er
 	}
 	return nil
 }
-func (c *Conn) receivePacket(b []byte, ecn ECN, receivedAt Time) (int, error) {
+func (c *Conn) receivePacket(b []byte, ecn ECN, receivedAt Time) (int, uint64, error) {
 	i, off, end := 2, 1+c.localLen, len(b)
 	var src []byte
 	var localSequence uint64
@@ -62,7 +56,7 @@ func (c *Conn) receivePacket(b []byte, ecn ECN, receivedAt Time) (int, error) {
 		var ok bool
 		off, dst, src, ok = longHeader(b)
 		if !ok {
-			return 0, nil
+			return 0, 0, nil
 		}
 		version = binary.BigEndian.Uint32(b[1:5])
 		switch packetKind(b[0], version) {
@@ -74,14 +68,14 @@ func (c *Conn) receivePacket(b []byte, ecn ECN, receivedAt Time) (int, error) {
 			i = 1
 		case 3:
 			if version == c.versions.original && version == c.versions.current {
-				return 0, c.receiveRetry(b, dst, src, off)
+				return 0, 0, c.receiveRetry(b, dst, src, off)
 			}
-			return 0, nil
+			return 0, 0, nil
 		default:
-			return 0, nil
+			return 0, 0, nil
 		}
 		if !equalCID(dst, c.local[:c.localLen]) && !(c.server && (i == 0 || early) && equalCID(dst, c.initialDestination())) {
-			return 0, nil
+			return 0, 0, nil
 		}
 		r := reader{b: b[off:]}
 		if i == 0 {
@@ -89,23 +83,23 @@ func (c *Conn) receivePacket(b []byte, ecn ECN, receivedAt Time) (int, error) {
 		}
 		n := r.v()
 		if r.bad || n > uint64(len(r.b)) {
-			return 0, nil
+			return 0, 0, nil
 		}
 		off = len(b) - len(r.b)
 		end = off + int(n)
 	} else {
 		if len(b) < off {
-			return 0, nil
+			return 0, 0, nil
 		}
 		if c.server || c.localLen != 8 {
 			if !equalCID(b[1:off], c.local[:c.localLen]) {
-				return 0, nil
+				return 0, 0, nil
 			}
 		} else {
 			var ok bool
 			localSequence, ok = c.matchClientCID([8]byte(b[1:off]))
 			if !ok {
-				return 0, nil
+				return 0, 0, nil
 			}
 		}
 	}
@@ -115,18 +109,18 @@ func (c *Conn) receivePacket(b []byte, ecn ECN, receivedAt Time) (int, error) {
 		var err error
 		key, err = c.alternateInitialKey(version)
 		if err != nil || key == nil {
-			return end, err
+			return end, 0, err
 		}
 	} else if !early && version != c.versions.current {
 		// A v2 Handshake can precede the v2 Initial that selects its version.
 		if i == 1 && !c.server && !c.gotRemote && c.versions.enabled && key.aead == nil && end >= off+20 {
 			c.deferPacket(i, b[:end], ecn)
 		}
-		return end, nil
+		return end, 0, nil
 	}
 	if early {
 		if !c.server || version != c.versions.original {
-			return end, nil
+			return end, 0, nil
 		}
 		key = &c.early
 	}
@@ -136,7 +130,7 @@ func (c *Conn) receivePacket(b []byte, ecn ECN, receivedAt Time) (int, error) {
 		if key.aead == nil && i != 0 && !early && end >= off+20 {
 			c.deferPacket(i, b[:end], ecn)
 		}
-		return end, nil
+		return end, 0, nil
 	}
 	p := c.scratch[:end]
 	copy(p, b[:end])
@@ -158,7 +152,7 @@ func (c *Conn) receivePacket(b []byte, ecn ECN, receivedAt Time) (int, error) {
 	}
 	pn := decodePN(expected, truncated, uint(n*8))
 	if c.close.state == Active && pn < expected && (pn < s.oldestPN || s.recv.contains(pn)) {
-		return end, nil
+		return end, 0, nil
 	}
 	h := p[:off+n]
 	update := false
@@ -171,16 +165,16 @@ func (c *Conn) receivePacket(b []byte, ecn ECN, receivedAt Time) (int, error) {
 		}
 	}
 	if key.aead == nil {
-		return end, nil
+		return end, 0, nil
 	}
 	data, err := key.aead.Open(p[off+n:off+n], key.packetNonce(pn), p[off+n:], h)
 	if err != nil {
-		return end, nil
+		return end, 0, nil
 	}
 	reserved := (i == 2 && !early && p[0]&0x18 != 0) || ((i != 2 || early) && p[0]&0x0c != 0)
 	if c.close.state == Closing {
 		if c.path.source != c.path.peer {
-			return end, nil
+			return end, 0, nil
 		}
 		// Authenticate first, then respond at a limited rate. Peers in closing
 		// state can retransmit the exact same packet.
@@ -188,38 +182,38 @@ func (c *Conn) receivePacket(b []byte, ecn ECN, receivedAt Time) (int, error) {
 		if !early && !reserved {
 			c.findPeerClose(i, data)
 		}
-		return end, nil
+		return end, 0, nil
 	}
 	if reserved {
-		return end, ErrProtocol
+		return end, 0, ErrProtocol
 	}
 	if update {
 		if !c.confirmed || pn < expected {
-			return end, ErrProtocol
+			return end, 0, errKeyUpdate
 		}
 		s.rxOld, s.rx = s.rx, s.rxNext
 		s.oldKeyUntil = c.now + 3*c.ptoPeriod(2)
 		s.rxPhase = !s.rxPhase
 		s.phaseStart = pn
 		if err := s.rx.next(&s.rxNext); err != nil {
-			return end, err
+			return end, 0, err
 		}
 		if s.txPhase != s.rxPhase {
 			if err := s.advanceWriteKeys(); err != nil {
-				return end, err
+				return end, 0, err
 			}
 		}
 	}
 	if c.path.source != c.path.peer && (i != 2 || early || !c.confirmed) {
-		return end, nil
+		return end, 0, nil
 	}
 	initial := &c.peerCIDs.initial
 	if i != 2 && c.gotRemote && !equalCID(src, initial.id[:initial.length]) {
-		return end, nil
+		return end, 0, nil
 	}
 	if !c.server && i == 0 && version != c.versions.current {
 		if err := c.setInitialKeys(version); err != nil {
-			return end, err
+			return end, 0, err
 		}
 		c.versions.current = version
 		c.versions.alternateRX = packetKey{}
@@ -245,7 +239,7 @@ func (c *Conn) receivePacket(b []byte, ecn ECN, receivedAt Time) (int, error) {
 	} else if !s.recv.add(pn, pn+1) {
 		old := s.recv.a[0]
 		if pn < old.start {
-			return end, nil
+			return end, 0, nil
 		}
 		s.oldestPN = old.end
 		s.recv.n--
@@ -257,7 +251,7 @@ func (c *Conn) receivePacket(b []byte, ecn ECN, receivedAt Time) (int, error) {
 	}
 	c.path.nonProbing = false
 	confirmed := c.confirmed
-	eliciting, err := c.framesAt(i, data, early, localSequence)
+	eliciting, frame, err := c.framesAt(i, data, early, localSequence)
 	if err == nil && c.close.state == Active && c.path.source != c.path.peer &&
 		c.path.nonProbing && pn >= expected {
 		c.changePeer()
@@ -275,7 +269,7 @@ func (c *Conn) receivePacket(b []byte, ecn ECN, receivedAt Time) (int, error) {
 			s.scheduleACK(receivedAt, i != 2 || !confirmed || pn != expected || ecn == CE)
 		}
 	}
-	return end, err
+	return end, frame, err
 }
 func equalCID(a, b []byte) bool {
 	if len(a) != len(b) {

@@ -66,7 +66,7 @@ func (c *Conn) acknowledgeReset(slot uint8, pn uint64) {
 	c.retireStream(s)
 }
 
-func (c *Conn) streamForControl(id uint64, stop bool) (*stream, error) {
+func (c *Conn) streamForFrame(id, end uint64, stop bool) (*stream, error) {
 	local := (id&1 != 0) == c.server
 	if id&2 != 0 {
 		// This connection grants no unidirectional stream credit.
@@ -87,9 +87,12 @@ func (c *Conn) streamForControl(id uint64, stop bool) (*stream, error) {
 	if id/4 >= c.maxBidiSent {
 		return nil, errStreamLimit
 	}
+	if end > c.streamWindow {
+		return nil, errFlowControl
+	}
 	s := c.initStream(id)
 	if s == nil {
-		return nil, ErrProtocol
+		return nil, errInternal
 	}
 	return s, nil
 }

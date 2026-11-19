@@ -197,7 +197,9 @@ func (e *Endpoint) accept(now Time, d AddressedDatagram, key initialRoute) {
 		return
 	}
 	c.path.peer, c.path.random = d.Addr, e.config.Random
-	if err := c.receiveFrom(now, []Datagram{d.Datagram}, d.Addr); err != nil || c.spaces[0].recv.n == 0 {
+	err = c.receiveFrom(now, []Datagram{d.Datagram}, d.Addr)
+	// An authenticated first Initial can fail the handshake and queue a close.
+	if c.State() != Closing && (err != nil || c.spaces[0].recv.n == 0) {
 		c.Close()
 		return
 	}

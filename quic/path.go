@@ -167,7 +167,7 @@ func (c *Conn) sendPath(out *Datagram) bool {
 	frame[0] = pathChallengeType
 	if _, err := io.ReadFull(p.random, frame[1:]); err != nil {
 		c.err = err
-		c.startClose(1, false, "")
+		c.startClose(uint64(errInternal), 0, false, "")
 		return false
 	}
 	n := c.sendPacket(2, out.Data[:0:budget], false, frame[:], false, 0)
