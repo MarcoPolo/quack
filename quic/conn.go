@@ -452,6 +452,7 @@ func (c *Conn) parameters() []byte {
 func (c *Conn) peerParameters(p []byte) error {
 	r := reader{b: p}
 	var seen uint64
+	var resetToken []byte
 	peerCIDLimit := uint64(defaultActiveConnectionIDLimit)
 	for len(r.b) > 0 {
 		id := r.v()
@@ -477,7 +478,12 @@ func (c *Conn) peerParameters(p []byte) error {
 			if c.server || !bytes.Equal(data, c.original[:c.originalLen]) {
 				return errTransportParameter
 			}
-		case 2, 13: // stateless_reset_token, preferred_address
+		case 2: // stateless_reset_token
+			if c.server || len(data) != resetTokenLen {
+				return errTransportParameter
+			}
+			resetToken = data
+		case 13: // preferred_address
 			if c.server {
 				return errTransportParameter
 			}
@@ -548,6 +554,12 @@ func (c *Conn) peerParameters(p []byte) error {
 		return errTransportParameter
 	}
 	c.peerCIDs.limit = peerCIDLimit
+	if resetToken != nil {
+		token := [resetTokenLen]byte(resetToken)
+		p := &c.peerCIDs
+		p.initial.token, p.initial.hasToken = token, true
+		p.active[0].token, p.active[0].hasToken = token, true
+	}
 	if !c.server {
 		return c.supplyClientCIDs(0)
 	}

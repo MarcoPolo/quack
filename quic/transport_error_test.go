@@ -123,6 +123,12 @@ func TestHandshakeTransportErrors(t *testing.T) {
 		{name: "server original destination CID missing", receivingClient: true, serverParams: func(c *Conn) []byte {
 			return append([]byte{15, byte(c.localLen)}, c.LocalID()...)
 		}, code: 8},
+		{name: "short server stateless_reset_token", receivingClient: true, serverParams: func(c *Conn) []byte {
+			return append(append(c.parameters(), 2, 15), make([]byte, 15)...)
+		}, code: 8},
+		{name: "long server stateless_reset_token", receivingClient: true, serverParams: func(c *Conn) []byte {
+			return append(append(c.parameters(), 2, 17), make([]byte, 17)...)
+		}, code: 8},
 		{name: "client initial source CID missing", extension: transportExtension, edit: func(_ *Conn, _ []byte) []byte { return []byte{} }, code: 8},
 		{name: "malformed parameter", extension: transportExtension, edit: func(_ *Conn, p []byte) []byte { return append(p, 0x40) }, code: 8},
 		{name: "duplicate parameter", extension: transportExtension, edit: func(_ *Conn, p []byte) []byte { return append(p, tp(3, 1200)...) }, code: 8},

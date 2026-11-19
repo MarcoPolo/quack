@@ -66,7 +66,7 @@ func (c *Conn) replayDeferred() (uint64, error) {
 		// Receive already credited the datagram at arrival. Restore its
 		// metadata for ECN and any path validation triggered by this packet.
 		c.path.source, c.path.received = p.source, p.datagramSize
-		if _, frame, err := c.receivePacket(q.data[p.slot][:p.length], p.ecn, p.receivedAt); err != nil {
+		if _, _, frame, err := c.receivePacket(q.data[p.slot][:p.length], p.ecn, p.receivedAt); err != nil {
 			return frame, err
 		}
 		i = 0

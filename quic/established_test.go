@@ -27,6 +27,11 @@ type corePair struct {
 
 func newCorePair(t *testing.T, endpoint bool, clientMax, serverMax int) *corePair {
 	t.Helper()
+	return newCorePairWithServerParameters(t, endpoint, clientMax, serverMax, nil)
+}
+
+func newCorePairWithServerParameters(t *testing.T, endpoint bool, clientMax, serverMax int, serverParams func(*Conn) []byte) *corePair {
+	t.Helper()
 	clientTLS, serverTLS, err := testutil.TLS()
 	if err != nil {
 		t.Fatal(err)
@@ -67,6 +72,9 @@ func newCorePair(t *testing.T, endpoint bool, clientMax, serverMax int) *corePai
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { p.server.Close() })
+		if serverParams != nil {
+			p.server.tls.SetTransportParameters(serverParams(p.server))
+		}
 		p.receiveServer(n)
 	}
 	if p.server == nil {

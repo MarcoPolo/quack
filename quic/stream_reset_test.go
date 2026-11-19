@@ -15,6 +15,10 @@ func streamControlFrame(typ byte, fields ...uint64) []byte {
 }
 
 func receiveStreamControl(now Time, from, to *Conn, frame []byte) error {
+	return to.Receive(now, []Datagram{streamControlPacket(now, from, frame)})
+}
+
+func streamControlPacket(now Time, from *Conn, frame []byte) Datagram {
 	s := &from.spaces[2]
 	pn := s.next
 	s.next++
@@ -28,7 +32,7 @@ func receiveStreamControl(now Time, from, to *Conn, frame []byte) error {
 	for i := range 4 {
 		b[off+i] ^= mask[i+1]
 	}
-	return to.Receive(now, []Datagram{{Data: b}})
+	return Datagram{Data: b}
 }
 
 func openResetTestStream(t *testing.T, c *Conn) uint64 {

@@ -161,6 +161,7 @@ func (e *Endpoint) Receive(now Time, in []AddressedDatagram) {
 		case c != nil:
 			batch[n] = d.Datagram
 			n++
+		case e.detectStatelessReset(now, d):
 		case initial:
 			e.accept(now, d, key)
 		default:
@@ -168,6 +169,19 @@ func (e *Endpoint) Receive(now Time, in []AddressedDatagram) {
 		}
 	}
 	flush()
+}
+
+func (e *Endpoint) detectStatelessReset(now Time, d AddressedDatagram) bool {
+	if len(d.Data) < minStatelessResetSize {
+		return false
+	}
+	matched := false
+	for _, slot := range e.slots {
+		if slot.conn != nil && slot.conn.detectStatelessReset(now, d.Data, d.Addr) {
+			matched = true
+		}
+	}
+	return matched
 }
 
 func (e *Endpoint) accept(now Time, d AddressedDatagram, key initialRoute) {

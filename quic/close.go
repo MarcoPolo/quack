@@ -17,6 +17,9 @@ const (
 
 const maxCloseReason = 256
 
+// ErrStatelessReset is reported by Conn.Err when the peer resets the connection.
+var ErrStatelessReset = errors.New("quic: stateless reset")
+
 type transportError uint64
 
 const (
@@ -149,13 +152,18 @@ func (c *Conn) receiveClose(i int, typ uint64, r *reader) {
 		r.bad = true
 		return
 	}
+	c.enterDraining(&PeerClose{Code: code, Application: typ == 0x1d, Reason: string(reason)})
+}
+
+func (c *Conn) enterDraining(err error) {
 	if c.close.state == Active {
 		c.close.until = c.now + 3*c.ptoPeriod(2)
 	}
 	c.close.state = Draining
 	c.close.pending = 0
 	c.deferred = nil
-	c.err = &PeerClose{Code: code, Application: typ == 0x1d, Reason: string(reason)}
+	c.probes = [3]uint8{}
+	c.err = err
 }
 
 func (c *Conn) appendClose(i int, b []byte) []byte {

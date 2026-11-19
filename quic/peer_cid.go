@@ -1,6 +1,11 @@
 package quic
 
-import "math/bits"
+import (
+	"crypto/subtle"
+	"math/bits"
+	"net/netip"
+	"slices"
+)
 
 const (
 	activeConnectionIDLimit        = 2
@@ -8,14 +13,18 @@ const (
 	activeConnectionIDLimitParam   = 0x0e
 	newConnectionIDFrame           = 0x18
 	retireConnectionIDFrame        = 0x19
+	resetTokenLen                  = 16
+	minStatelessResetSize          = 5 + resetTokenLen
 )
 
 type peerCID struct {
 	sequence uint64
 	id       [20]byte
-	token    [16]byte
+	token    [resetTokenLen]byte
 	length   uint8
 	hasToken bool
+	sentTo   [2]netip.AddrPort // The CID's two most recent destinations.
+	sentN    uint8
 }
 
 func (id peerCID) sameID(other peerCID) bool {
@@ -57,20 +66,77 @@ func (c *Conn) peerActiveConnectionIDLimit() uint64 {
 	return max(defaultActiveConnectionIDLimit, c.peerCIDs.limit)
 }
 
+func (id *peerCID) recordSend(addr netip.AddrPort) {
+	if id.sentN != 0 && id.sentTo[0] == addr {
+		return
+	}
+	id.sentTo[1], id.sentTo[0] = id.sentTo[0], addr
+	id.sentN = min(id.sentN+1, uint8(len(id.sentTo)))
+}
+
+func (p *peerCIDState) recordSends(out []Datagram, peer netip.AddrPort) {
+	for i := range p.active {
+		cid := &p.active[i]
+		if cid.sequence != p.current {
+			continue
+		}
+		for i := range out {
+			addr := out[i].pathAddr
+			if !addr.IsValid() {
+				addr = peer
+			}
+			cid.recordSend(addr)
+		}
+		return
+	}
+}
+
+func (id *peerCID) matchReset(suffix []byte, source netip.AddrPort) int {
+	if !id.hasToken || !slices.Contains(id.sentTo[:id.sentN], source) {
+		return 0
+	}
+	return subtle.ConstantTimeCompare(suffix, id.token[:])
+}
+
+func (c *Conn) detectStatelessReset(now Time, data []byte, source netip.AddrPort) bool {
+	if len(data) < minStatelessResetSize || c.close.state >= Draining {
+		return false
+	}
+	p := &c.peerCIDs
+	suffix := data[len(data)-resetTokenLen:]
+	match := 0
+	for i := range p.active {
+		match |= p.active[i].matchReset(suffix, source)
+	}
+	for i := range p.retirements {
+		r := &p.retirements[i]
+		// Keep the token eligible until the first RETIRE_CONNECTION_ID is sent.
+		if r.pending && r.first == 0 {
+			match |= r.cid.matchReset(suffix, source)
+		}
+	}
+	if match == 0 {
+		return false
+	}
+	c.setTime(now)
+	c.enterDraining(ErrStatelessReset)
+	return true
+}
+
 func (c *Conn) receiveNewConnectionID(r *reader) error {
 	sequence, retirePriorTo := r.v(), r.v()
 	length := r.take(1)
 	if r.bad || length[0] == 0 || length[0] > 20 || retirePriorTo > sequence {
 		return errFrameEncoding
 	}
-	id, token := r.take(uint64(length[0])), r.take(16)
+	id, token := r.take(uint64(length[0])), r.take(resetTokenLen)
 	if r.bad {
 		return errFrameEncoding
 	}
 	if c.remoteLen == 0 {
 		return ErrProtocol
 	}
-	cid := peerCID{sequence: sequence, length: length[0], token: [16]byte(token), hasToken: true}
+	cid := peerCID{sequence: sequence, length: length[0], token: [resetTokenLen]byte(token), hasToken: true}
 	copy(cid.id[:], id)
 	return c.addPeerCID(cid, retirePriorTo)
 }
@@ -99,7 +165,7 @@ func (c *Conn) addPeerCID(cid peerCID, retirePriorTo uint64) error {
 			if entry.conflicts(cid) {
 				return ErrProtocol
 			}
-			*entry = cid
+			entry.token, entry.hasToken = cid.token, cid.hasToken
 			known = true
 		} else if entry.sameID(cid) {
 			return ErrProtocol
