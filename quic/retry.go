@@ -37,6 +37,7 @@ func (c *Conn) receiveRetry(b, dst, src []byte, off int) error {
 	if subtle.ConstantTimeCompare(tag, retryTag(c.original[:c.originalLen], body)) != 1 {
 		return nil
 	}
+	c.versions.restartConfig = nil
 	c.retryLen = copy(c.retryID[:], src)
 	c.versions.alternateRX = packetKey{}
 	if err := c.setInitialKeys(c.versions.original); err != nil {

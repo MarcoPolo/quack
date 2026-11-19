@@ -286,7 +286,12 @@ func NewClient(cfg Config) (*Conn, error) {
 		}
 		version = Version2
 	}
-	return newConn(cfg, nil, nil, false, 0, nil, version)
+	c, err := newConn(cfg, nil, nil, false, 0, nil, version)
+	if err == nil && cfg.EnableVersion2 {
+		restartConfig := cfg
+		c.versions.restartConfig = &restartConfig
+	}
+	return c, err
 }
 
 // NewServer reads the connection IDs from the first Initial. The caller
@@ -321,7 +326,15 @@ func newConn(cfg Config, dst, src []byte, server bool, slot int, original []byte
 		cfg.PathUDPPayloadLimit != 0 && cfg.PathUDPPayloadLimit < minInitialSize {
 		return nil, ErrProtocol
 	}
-	c := &Conn{udpPayload: cfg.MaxUDPPayloadSize, peerPayload: MaxDatagramSize,
+	c := new(Conn)
+	if err := c.initConn(cfg, dst, src, server, slot, original, version); err != nil {
+		return nil, err
+	}
+	return c, nil
+}
+
+func (c *Conn) initConn(cfg Config, dst, src []byte, server bool, slot int, original []byte, version uint32) error {
+	*c = Conn{udpPayload: cfg.MaxUDPPayloadSize, peerPayload: MaxDatagramSize, now: c.now,
 		mtu:     pathMTU{size: minInitialSize, route: pathPayloadLimit(cfg.PathUDPPayloadLimit), target: minInitialSize},
 		scratch: make([]byte, cfg.MaxUDPPayloadSize), server: server, localLen: 8,
 		cubicState:  cubicState{cwnd: initialCwnd(minInitialSize), ssthresh: 1 << 30, recoveryStart: -1, cubicEpoch: -1},
@@ -359,12 +372,12 @@ func newConn(cfg Config, dst, src []byte, server bool, slot int, original []byte
 		prefix = 2
 	}
 	if _, err := io.ReadFull(cfg.Random, c.local[prefix:c.localLen]); err != nil {
-		return nil, err
+		return err
 	}
 	if !server {
 		c.originalLen = 8
 		if _, err := io.ReadFull(cfg.Random, c.original[:c.originalLen]); err != nil {
-			return nil, err
+			return err
 		}
 		c.path.random = cfg.Random
 		c.clientCIDs.entries[0] = clientCID{id: [8]byte(c.local[:c.localLen]), valid: true}
@@ -386,7 +399,7 @@ func newConn(cfg Config, dst, src []byte, server bool, slot int, original []byte
 		c.remoteLen = copy(c.remote[:], src)
 	}
 	if err := c.setInitialKeys(version); err != nil {
-		return nil, err
+		return err
 	}
 	t := cfg.TLS.Clone()
 	t.Rand = cfg.Random
@@ -412,13 +425,13 @@ func newConn(cfg Config, dst, src []byte, server bool, slot int, original []byte
 	}
 	if err := c.tls.Start(context.Background()); err != nil {
 		c.tls.Close()
-		return nil, err
+		return err
 	}
 	if err := c.tlsEvents(); err != nil {
 		c.tls.Close()
-		return nil, err
+		return err
 	}
-	return c, nil
+	return nil
 }
 
 func (c *Conn) parameters() []byte {
@@ -916,6 +929,7 @@ func longHeaderIDs(b []byte) (int, []byte, []byte, bool) {
 // Close releases the TLS handshake driver, including on an abandoned handshake.
 func (c *Conn) Close() error {
 	c.close.state = Closed
+	c.versions.restartConfig = nil
 	c.deferred = nil
 	if c.tls != nil {
 		return c.tls.Close()

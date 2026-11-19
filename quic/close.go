@@ -61,7 +61,7 @@ func (e transportError) Error() string {
 	case errKeyUpdate:
 		return "quic: key update error"
 	case errVersionNegotiation:
-		return "quic: invalid version information"
+		return "quic: version negotiation failed"
 	}
 	return ErrProtocol.Error()
 }

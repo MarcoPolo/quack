@@ -16,6 +16,8 @@ const (
 
 type versionState struct {
 	original, current      uint32
+	previous               uint32 // Version attempted before a Version Negotiation packet.
+	restartConfig          *Config
 	enabled                bool
 	peerParametersReceived bool
 	alternateRX            packetKey
@@ -32,6 +34,68 @@ func (c *Conn) RetryValidated() bool { return c.server && c.retryLen != 0 }
 
 func supportsVersion(v uint32, v2 bool) bool {
 	return v == Version1 || v2 && v == Version2
+}
+
+func isVersionNegotiation(b []byte) bool {
+	return len(b) >= 5 && b[0]&0x80 != 0 && binary.BigEndian.Uint32(b[1:5]) == 0
+}
+
+func (c *Conn) receiveVersionNegotiation(b []byte) error {
+	v := &c.versions
+	// RFC 9000 §6.2 and RFC 9368 §4. A valid server Initial sets gotRemote.
+	if c.server || c.close.state != Active || c.ready || c.gotRemote || c.retryLen != 0 ||
+		v.previous != 0 || c.spaces[0].next == 0 {
+		return nil
+	}
+	off, dst, src, ok := longHeaderIDs(b)
+	if !ok || !equalCID(dst, c.LocalID()) || !equalCID(src, c.original[:c.originalLen]) {
+		return nil
+	}
+	versions := b[off:]
+	if len(versions) == 0 || len(versions)%4 != 0 {
+		return nil
+	}
+	var alternate uint32
+	for ; len(versions) != 0; versions = versions[4:] {
+		version := binary.BigEndian.Uint32(versions)
+		if version == v.current {
+			return nil
+		}
+		if supportsVersion(version, v.enabled) {
+			alternate = version
+		}
+	}
+	if alternate == 0 {
+		return errVersionNegotiation
+	}
+	return c.restartVersion(alternate)
+}
+
+func (c *Conn) restartVersion(version uint32) error {
+	previous, peer, nextBidi := c.Version(), c.path.peer, c.nextBidi
+	cfg := *c.versions.restartConfig
+	cfg.MaxUDPPayloadSize = c.udpPayload
+	cfg.PathUDPPayloadLimit = c.mtu.route
+	// Keep queued application writes and replay them after the new handshake.
+	cfg.AllowEarlyData = false
+	streams := c.streams
+	var inline [MaxConcurrentStreams]stream
+	if len(streams) <= len(inline) {
+		copy(inline[:], streams)
+		streams = inline[:len(streams)]
+	}
+	c.tls.Close()
+	if err := c.initConn(cfg, nil, nil, false, 0, nil, version); err != nil {
+		return err
+	}
+	c.versions.previous = previous
+	c.path.peer, c.nextBidi = peer, nextBidi
+	copy(c.streams, streams)
+	for i := range c.streams {
+		c.streams[i].sent, c.streams[i].finSent = 0, false
+	}
+	c.setTime(c.now)
+	return nil
 }
 
 func packetKind(first byte, version uint32) byte {
@@ -87,10 +151,15 @@ func (c *Conn) peerVersionInformation(data []byte) error {
 	if len(data) < 4 || len(data)%4 != 0 || binary.BigEndian.Uint32(data) != chosen {
 		return errVersionNegotiation
 	}
+	// Reject a restart if TLS shows that the server still supports the
+	// version we originally tried (RFC 9368 §4).
+	if v.previous != 0 && (chosen == v.previous || len(data) == 4) {
+		return errVersionNegotiation
+	}
 	hasOriginal, hasV2 := false, false
 	for data = data[4:]; len(data) != 0; data = data[4:] {
 		version := binary.BigEndian.Uint32(data)
-		if version == 0 {
+		if version == 0 || version == v.previous {
 			return errVersionNegotiation
 		}
 		hasOriginal = hasOriginal || version == v.original

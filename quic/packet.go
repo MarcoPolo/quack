@@ -17,6 +17,19 @@ func (c *Conn) receiveFrom(now Time, batch []Datagram, source netip.AddrPort) er
 	}
 	c.setTime(now)
 	for _, d := range batch {
+		if isVersionNegotiation(d.Data) {
+			if c.detectStatelessReset(now, d.Data, source) {
+				return nil
+			}
+			if len(d.Data) <= c.udpPayload && source == c.path.peer {
+				if err := c.receiveVersionNegotiation(d.Data); err != nil {
+					c.err = err
+					c.Close()
+					return err
+				}
+			}
+			continue
+		}
 		if c.udpPayload != 0 && len(d.Data) > c.udpPayload || c.server && len(d.Data) < minInitialSize && len(d.Data) >= 5 && d.Data[0]&0x80 != 0 && packetKind(d.Data[0], binary.BigEndian.Uint32(d.Data[1:5])) == 0 {
 			if c.detectStatelessReset(now, d.Data, source) {
 				return nil
@@ -227,6 +240,7 @@ func (c *Conn) receivePacket(b []byte, ecn ECN, receivedAt Time) (int, bool, uin
 	}
 	if !c.gotRemote && i == 0 {
 		c.setInitialPeerCID(src)
+		c.versions.restartConfig = nil
 	}
 	if c.server && i == 1 {
 		c.validated = true
