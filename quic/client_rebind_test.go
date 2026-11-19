@@ -2,9 +2,47 @@ package quic
 
 import (
 	"bytes"
+	"encoding/binary"
 	"net/netip"
 	"testing"
 )
+
+func TestClientAnswersBatchedPathChallenges(t *testing.T) {
+	p := newCorePair(t, true, DatagramSize, DatagramSize)
+	p.prepare()
+	tokens := []uint64{0x93069a643b88c8a9, 0xf4f229e09a6982d8}
+	for i, token := range tokens {
+		d := &p.packets[i]
+		var frame [pathFrameLen]byte
+		frame[0] = pathChallengeType
+		binary.BigEndian.PutUint64(frame[1:], token)
+		n := p.server.sendPacket(2, d.Data[:0:p.server.pathPacketOverhead()], false, frame[:], true, 0)
+		if n == 0 {
+			t.Fatal("could not send challenge")
+		}
+		d.Data = d.Data[:n]
+	}
+	if err := p.client.Receive(p.now, p.packets[:len(tokens)]); err != nil {
+		t.Fatal(err)
+	}
+	p.prepare()
+	if n := p.client.Send(p.now, p.packets[:len(tokens)]); n != len(tokens) {
+		t.Fatalf("client sent %d datagrams for %d queued challenges", n, len(tokens))
+	}
+	for i, token := range tokens {
+		d := p.packets[i]
+		if len(d.Data) != minInitialSize {
+			t.Fatalf("response %d: got datagram size %d, want %d", i, len(d.Data), minInitialSize)
+		}
+		p.server.path.probing = true
+		p.server.path.sentChallenges = 1
+		p.server.path.challenges[0] = pathChallenge{token: token, padded: true}
+		p.endpoint.Receive(p.now, []AddressedDatagram{{Datagram: d, Addr: p.peer}})
+		if p.server.path.probing {
+			t.Fatalf("response %d did not echo challenge %016x", i, token)
+		}
+	}
+}
 
 func TestClientAnswersRebindingChallengeOnSpareCID(t *testing.T) {
 	for _, rebound := range []string{"127.0.0.1:23457", "127.0.0.2:23457"} {

@@ -378,7 +378,7 @@ func TestEndpointRebinding(t *testing.T) {
 				t.Fatal("RTT reset did not match the IP address change")
 			}
 			p.sendServer()
-			if !p.client.path.respond || p.server.sentBytes > 3*p.server.receivedBytes {
+			if len(p.client.path.responses) == 0 || p.server.sentBytes > 3*p.server.receivedBytes {
 				t.Fatal("server did not issue a challenge within the amplification limit")
 			}
 			p.sendClient()

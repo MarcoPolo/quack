@@ -11,6 +11,18 @@ type pathChallenge struct {
 	padded bool
 }
 
+const (
+	pathChallengeType = 0x1a
+	pathResponseType  = 0x1b
+	pathFrameLen      = 9
+)
+
+type pathResponse struct {
+	addr   netip.AddrPort
+	token  uint64
+	budget int // Amplification credit from the datagram, stored on its first response.
+}
+
 type pathState struct {
 	peer, previous, source netip.AddrPort
 	random                 io.Reader
@@ -20,10 +32,8 @@ type pathState struct {
 	sentChallenges         int
 	challengeAt, expires   Time
 	probing                bool
-	response               uint64
-	responseAddr           netip.AddrPort
-	responseBudget         int
-	respond                bool
+	responses              []pathResponse
+	inlineResponses        [8]pathResponse
 	recoveryPN             uint64
 }
 
@@ -98,15 +108,21 @@ func (c *Conn) handlePathTimeout() {
 	}
 }
 
-func (c *Conn) pathPacketOverhead() int { return 1 + c.remoteLen + 4 + 9 + 16 }
+func (c *Conn) pathPacketOverhead() int { return 1 + c.remoteLen + 4 + pathFrameLen + 16 }
 
-func (c *Conn) receiveChallenge(data []byte) {
+func (c *Conn) receiveChallenge(data []byte, first bool) {
 	if len(data) != 8 {
 		return
 	}
 	p := &c.path
-	p.response, p.responseAddr = binary.BigEndian.Uint64(data), p.source
-	p.responseBudget, p.respond = 3*p.received, true
+	if len(p.responses) == 0 {
+		p.responses = p.inlineResponses[:0]
+	}
+	response := pathResponse{addr: p.source, token: binary.BigEndian.Uint64(data)}
+	if first {
+		response.budget = 3 * p.received
+	}
+	p.responses = append(p.responses, response)
 }
 
 func (c *Conn) receivePathResponse(data []byte) {
@@ -134,48 +150,82 @@ func (c *Conn) receivePathResponse(data []byte) {
 
 func (c *Conn) sendPath(out *Datagram) bool {
 	p := &c.path
-	if !p.probing && !p.respond || c.close.state != Active || !c.ready || c.spaces[2].active == len(c.spaces[2].sent) {
+	if !p.probing && len(p.responses) == 0 || c.close.state != Active || !c.ready || c.spaces[2].active == len(c.spaces[2].sent) {
 		return false
 	}
-	kind, token, addr := byte(0), uint64(0), p.peer
-	budget := cap(out.Data)
+	if len(p.responses) != 0 && c.sendPathResponses(out) {
+		return true
+	}
+	budget := min(cap(out.Data), minInitialSize)
 	if c.server && !c.validated {
 		budget = min(budget, 3*c.receivedBytes-c.sentBytes)
 	}
-	if p.probing && c.now >= p.challengeAt && budget >= c.pathPacketOverhead() {
-		var random [8]byte
-		if _, err := io.ReadFull(p.random, random[:]); err != nil {
-			c.err = err
-			c.startClose(1, false, "")
-			return false
-		}
-		kind, token = 0x1a, binary.BigEndian.Uint64(random[:])
-	} else if p.respond {
-		kind, token, addr = 0x1b, p.response, p.responseAddr
-		if c.server && addr != p.peer {
-			budget = min(cap(out.Data), p.responseBudget)
-		}
-	}
-	if kind == 0 || budget < c.pathPacketOverhead() {
+	if !p.probing || c.now < p.challengeAt || budget < c.pathPacketOverhead() {
 		return false
 	}
-	// ACK is a non-probing frame. Keep validation on other paths probing-only.
-	n := c.sendPacket(2, out.Data[:0:min(budget, minInitialSize)], false, kind, token, addr != p.peer, 0)
+	var frame [pathFrameLen]byte
+	frame[0] = pathChallengeType
+	if _, err := io.ReadFull(p.random, frame[1:]); err != nil {
+		c.err = err
+		c.startClose(1, false, "")
+		return false
+	}
+	n := c.sendPacket(2, out.Data[:0:budget], false, frame[:], false, 0)
 	if n == 0 {
 		return false
 	}
-	if kind == 0x1a {
-		p.challenges[p.sentChallenges] = pathChallenge{token, n >= minInitialSize}
-		p.sentChallenges++
-		p.challengeAt = Never
-		if p.sentChallenges < len(p.challenges) {
-			p.challengeAt = c.now + c.pathProbePeriod()
-		}
-	} else {
-		p.respond = false
+	p.challenges[p.sentChallenges] = pathChallenge{binary.BigEndian.Uint64(frame[1:]), n >= minInitialSize}
+	p.sentChallenges++
+	p.challengeAt = Never
+	if p.sentChallenges < len(p.challenges) {
+		p.challengeAt = c.now + c.pathProbePeriod()
 	}
-	out.Data, out.pathAddr = out.Data[:n], addr
-	if addr == p.peer {
+	out.Data, out.pathAddr = out.Data[:n], p.peer
+	c.sentBytes += n
+	return true
+}
+
+func (c *Conn) sendPathResponses(out *Datagram) bool {
+	p := &c.path
+	first := p.responses[0]
+	offPath := first.addr != p.peer
+	budget := min(cap(out.Data), minInitialSize)
+	if c.server {
+		if offPath {
+			budget = min(budget, first.budget)
+		} else if !c.validated {
+			budget = min(budget, 3*c.receivedBytes-c.sentBytes)
+		}
+	}
+	space := budget - c.pathPacketOverhead() + pathFrameLen
+	if space < pathFrameLen {
+		return false
+	}
+	var frames [minInitialSize]byte
+	data := frames[:0]
+	count := 0
+	// Challenges in one datagram share its amplification credit.
+	for _, response := range p.responses {
+		if count != 0 && response.budget != 0 || len(data)+pathFrameLen > space {
+			break
+		}
+		data = binary.BigEndian.AppendUint64(append(data, pathResponseType), response.token)
+		count++
+	}
+	// ACK is a non-probing frame. Keep responses on other paths probing-only.
+	n := c.sendPacket(2, out.Data[:0:budget], false, data, offPath, 0)
+	if n == 0 {
+		return false
+	}
+	clear(p.responses[:count])
+	p.responses = p.responses[count:]
+	if len(p.responses) == 0 {
+		p.responses = nil
+	} else if p.responses[0].budget == 0 {
+		p.responses[0].budget = max(0, first.budget-n)
+	}
+	out.Data, out.pathAddr = out.Data[:n], first.addr
+	if !offPath {
 		c.sentBytes += n
 	}
 	return true

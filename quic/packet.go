@@ -335,7 +335,7 @@ func (c *Conn) sendBatch(out []Datagram, limit int) int {
 		}
 		if size := c.mtu.target; c.pmtuReady() && (!c.server || c.validated) && cap(out[j].Data) >= size &&
 			c.inFlight+size <= c.cwnd && c.spaces[2].active < len(c.spaces[2].sent)-2 {
-			if n := c.sendPacket(2, out[j].Data[:0:size], true, 0, 0, false, 0); n != 0 {
+			if n := c.sendPacket(2, out[j].Data[:0:size], true, nil, false, 0); n != 0 {
 				out[j].Data = out[j].Data[:n]
 				out[j].probeOwner, out[j].probeNumber = c, c.mtu.probe
 				c.sentBytes += n
@@ -350,7 +350,7 @@ func (c *Conn) sendBatch(out []Datagram, limit int) int {
 		}
 		written := false
 		for i := firstSpace; i < len(c.spaces); i++ {
-			if n := c.sendPacket(i, out[j].Data[:0:limit], false, 0, 0, false, 0); n > 0 {
+			if n := c.sendPacket(i, out[j].Data[:0:limit], false, nil, false, 0); n > 0 {
 				out[j].Data = out[j].Data[:n]
 				c.sentBytes += n
 				written = true
@@ -373,7 +373,7 @@ func (c *Conn) sendBatch(out []Datagram, limit int) int {
 const minProbeFrameSpace = 20
 
 // minSize is nonzero for a Handshake probe coalesced after a server Initial.
-func (c *Conn) sendPacket(i int, b []byte, mtuProbe bool, pathKind byte, pathToken uint64, probingOnly bool, minSize int) int {
+func (c *Conn) sendPacket(i int, b []byte, mtuProbe bool, pathFrames []byte, probingOnly bool, minSize int) int {
 	s := &c.spaces[i]
 	key := &s.tx
 	early := i == 2 && key.aead == nil && c.EarlyReady()
@@ -426,11 +426,11 @@ func (c *Conn) sendPacket(i int, b []byte, mtuProbe bool, pathKind byte, pathTok
 		if i == 2 {
 			delay = uint64(max(0, c.now-s.largestReceivedAt)) / 8000
 		}
-		reserve := 9
+		reserve := max(pathFrameLen, len(pathFrames))
 		if minSize != 0 {
 			reserve = minProbeFrameSpace
 		}
-		if (pathKind != 0 || minSize != 0) && cap(b)-len(b)-16-reserve < maxAckSize {
+		if (len(pathFrames) != 0 || minSize != 0) && cap(b)-len(b)-16-reserve < maxAckSize {
 			// Address validation and coalescing can have less space for ACKs.
 			var scratch [maxAckSize]byte
 			ack := appendAck(scratch[:0], &s.recv, delay, s.receivedECN)
@@ -450,7 +450,7 @@ func (c *Conn) sendPacket(i int, b []byte, mtuProbe bool, pathKind byte, pathTok
 	var body segment
 	probing := !closing && c.probes[i] != 0
 	canSend := i != 2 || probing || c.pacingLimit < 0 || c.inFlight+cap(b) <= c.pacingLimit
-	if pathKind != 0 {
+	if len(pathFrames) != 0 {
 		body.kind = 1
 	} else if mtuProbe {
 		if !canSend && c.inFlight+c.MaxUDPPayloadSize() > c.pacingLimit {
@@ -483,14 +483,14 @@ func (c *Conn) sendPacket(i int, b []byte, mtuProbe bool, pathKind byte, pathTok
 	*s.previous(pn) = packetHistory{time: c.now, ackThrough: ackThrough, rttKnown: c.srtt != 0, eliciting: body.kind != 0}
 	// A probe can be lost because its path or size is still unvalidated.
 	// Keep the regular ACK scheduled so the probe cannot suppress it.
-	if ackThrough != 0 && !mtuProbe && pathKind == 0 {
+	if ackThrough != 0 && !mtuProbe && len(pathFrames) == 0 {
 		s.ack, s.ackCount = false, 0
 	}
 	if closing {
 		b = c.appendClose(i, b)
 		c.close.pending &^= 1 << i
-	} else if pathKind != 0 {
-		b = binary.BigEndian.AppendUint64(append(b, pathKind), pathToken)
+	} else if len(pathFrames) != 0 {
+		b = append(b, pathFrames...)
 		if cap(b) >= minInitialSize {
 			clear(b[len(b) : minInitialSize-16])
 			b = b[:minInitialSize-16]
@@ -510,7 +510,7 @@ func (c *Conn) sendPacket(i int, b []byte, mtuProbe bool, pathKind byte, pathTok
 		handshake := &c.spaces[1]
 		const headerAndTag = 13 + 16 // Excludes the connection IDs.
 		if cap(b)-end >= headerAndTag+c.remoteLen+c.localLen+minProbeFrameSpace && handshake.active < len(handshake.sent) {
-			coalesced = c.sendPacket(1, b[end:end], false, 0, 0, false, max(1, minInitialSize-end))
+			coalesced = c.sendPacket(1, b[end:end], false, nil, false, max(1, minInitialSize-end))
 		}
 	}
 	padTo := minSize

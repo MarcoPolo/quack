@@ -310,10 +310,13 @@ func TestPathResponseRepeatsACKOnActivePath(t *testing.T) {
 	p.client.keyUpdatePing = true
 	p.sendClient()
 	s := &p.server.spaces[2]
-	for _, addr := range []netip.AddrPort{p.peer, netip.MustParseAddrPort("127.0.0.1:12346")} {
+	paths := []netip.AddrPort{p.peer, netip.MustParseAddrPort("127.0.0.1:12346")}
+	for _, addr := range paths {
 		p.server.path.source, p.server.path.received = addr, minInitialSize
 		var token [8]byte
-		p.server.receiveChallenge(token[:])
+		p.server.receiveChallenge(token[:], true)
+	}
+	for _, addr := range paths {
 		p.prepare()
 		pn := s.next
 		if !p.server.sendPath(&p.packets[0]) || p.packets[0].pathAddr != addr || len(p.packets[0].Data) != minInitialSize {

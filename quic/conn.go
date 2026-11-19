@@ -852,6 +852,9 @@ func (c *Conn) Pending() bool {
 		return c.close.state == Closing && c.close.pending != 0
 	}
 
+	if len(c.path.responses) != 0 {
+		return true
+	}
 	if c.inFlight != 0 || c.pmtuReady() || c.keyUpdatePing || c.handshakeDone || c.spaces[2].tx.aead != nil && c.clientCIDs.pending != 0 || c.advertiseData || c.advertiseBidi || c.advertiseBlocked {
 		return true
 	}

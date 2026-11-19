@@ -9,6 +9,7 @@ func (c *Conn) frames(i int, data []byte) (bool, error) {
 func (c *Conn) framesAt(i int, data []byte, early bool, localSequence uint64) (bool, error) {
 	r := reader{b: data}
 	eliciting := false
+	firstChallenge := true
 	for len(r.b) > 0 && !r.bad {
 		if r.b[0] == 0 {
 			// Initials and PMTU probes can carry long runs of PADDING.
@@ -170,8 +171,9 @@ func (c *Conn) framesAt(i int, data []byte, early bool, localSequence uint64) (b
 			if err := c.retireClientCID(sequence, localSequence); err != nil {
 				return false, err
 			}
-		case typ == 0x1a:
-			c.receiveChallenge(r.take(8))
+		case typ == pathChallengeType:
+			c.receiveChallenge(r.take(8), firstChallenge)
+			firstChallenge = false
 		case typ == 0x1b:
 			c.receivePathResponse(r.take(8))
 		case typ == 7:
