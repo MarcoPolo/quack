@@ -14,6 +14,9 @@ func (c *Conn) frames(i int, data []byte) (bool, error) {
 // framesAt returns the highest ack-eliciting frame type and, on error, the
 // triggering frame type. A zero result means there is no such frame.
 func (c *Conn) framesAt(i int, data []byte, early bool, localSequence uint64) (uint64, uint64, error) {
+	if len(data) == 0 {
+		return 0, 0, ErrProtocol
+	}
 	r := reader{b: data}
 	var eliciting, typ uint64
 	firstChallenge := true

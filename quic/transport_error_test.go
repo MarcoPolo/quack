@@ -36,6 +36,7 @@ func TestFrameTransportErrors(t *testing.T) {
 		{name: "stream grows final size", prefix: []byte{0x0b, 0, 0}, frame: streamAt(0), frameType: 0x0e, code: 6},
 		{name: "stream offset overflow", frame: streamAt(maxOffset), frameType: 0x0e, code: 7},
 		{name: "truncated stream", frame: []byte{0x0a, 0, 1}, frameType: 0x0a, code: 7},
+		{name: "empty packet", code: 0x0a},
 		{name: "unknown frame", frame: varint(nil, 0x40), frameType: 0x40, code: 7},
 		{name: "truncated frame type", frame: []byte{0x40}, code: 7},
 		{name: "negative first ACK range", frame: []byte{2, 0, 0, 0, 1}, frameType: 2, code: 7},
