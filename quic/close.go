@@ -34,6 +34,7 @@ const (
 	errProtocolViolation  transportError = 0xa
 	errCryptoBuffer       transportError = 0xd
 	errKeyUpdate          transportError = 0xe
+	errAEADLimit          transportError = 0xf
 	errVersionNegotiation transportError = 0x11
 	cryptoErrorBase                      = 0x100
 )
@@ -60,6 +61,8 @@ func (e transportError) Error() string {
 		return "quic: crypto buffer exceeded"
 	case errKeyUpdate:
 		return "quic: key update error"
+	case errAEADLimit:
+		return "quic: AEAD limit reached"
 	case errVersionNegotiation:
 		return "quic: version negotiation failed"
 	}
@@ -135,7 +138,7 @@ func (c *Conn) queueClose() {
 	}
 	for i := range c.spaces {
 		s := &c.spaces[i]
-		if !s.discarded && s.tx.aead != nil && (!c.confirmed || i == 2) {
+		if !s.discarded && s.tx.aead != nil && s.tx.sealed < s.tx.sealLimit && (!c.confirmed || i == 2) {
 			q.pending |= 1 << i
 		}
 	}

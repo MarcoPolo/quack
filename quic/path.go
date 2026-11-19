@@ -160,7 +160,7 @@ func (c *Conn) sendPath(out *Datagram) bool {
 	if c.server && !c.validated {
 		budget = min(budget, 3*c.receivedBytes-c.sentBytes)
 	}
-	if !p.probing || c.now < p.challengeAt || budget < c.pathPacketOverhead() {
+	if c.close.state != Active || !p.probing || c.now < p.challengeAt || budget < c.pathPacketOverhead() {
 		return false
 	}
 	var frame [pathFrameLen]byte

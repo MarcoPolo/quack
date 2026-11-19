@@ -4,7 +4,8 @@ package quic
 // Each subsequent update requires an acknowledgment in the current phase.
 func (c *Conn) UpdateKeys() (bool, error) {
 	s := &c.spaces[2]
-	if c.close.state != Active || !c.confirmed || s.largestAck <= s.txPhaseStart || s.txPhase != s.rxPhase {
+	if c.close.state != Active || !c.confirmed || s.largestAck <= s.txPhaseStart || s.txPhase != s.rxPhase ||
+		s.tx.aead == nil || s.txNext.aead == nil || s.txNext.sealed >= s.txNext.updateAt {
 		return false, nil
 	}
 	if err := s.advanceWriteKeys(); err != nil {

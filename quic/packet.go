@@ -12,7 +12,7 @@ func (c *Conn) Receive(now Time, batch []Datagram) error {
 }
 
 func (c *Conn) receiveFrom(now Time, batch []Datagram, source netip.AddrPort) error {
-	if c.close.state >= Draining {
+	if c.close.state >= Draining || c.integrityLimit != 0 && c.authFailures >= c.integrityLimit {
 		return nil
 	}
 	c.setTime(now)
@@ -185,7 +185,8 @@ func (c *Conn) receivePacket(b []byte, ecn ECN, receivedAt Time) (int, bool, uin
 	}
 	data, err := key.aead.Open(p[off+n:off+n], key.packetNonce(pn), p[off+n:], h)
 	if err != nil {
-		return end, false, 0, nil
+		c.authFailures++
+		return end, false, 0, c.checkIntegrityLimit(key.suite)
 	}
 	// Authenticate duplicates before deciding whether to check for a reset.
 	if c.close.state == Active && pn < expected && (pn < s.oldestPN || s.recv.contains(pn)) {
@@ -377,12 +378,18 @@ func (c *Conn) sendBatch(out []Datagram, limit int) int {
 			return j
 		}
 		written := false
+		wasActive := c.close.state == Active
 		for i := firstSpace; i < len(c.spaces); i++ {
 			if n := c.sendPacket(i, out[j].Data[:0:limit], false, nil, false, 0); n > 0 {
 				out[j].Data = out[j].Data[:n]
 				c.sentBytes += n
 				written = true
 				break
+			}
+			if wasActive && c.close.state == Closing {
+				// A key limit can queue a close in a space already visited.
+				i = firstSpace - 1
+				wasActive = false
 			}
 		}
 		if !written {
@@ -411,6 +418,23 @@ func (c *Conn) sendPacket(i int, b []byte, mtuProbe bool, pathFrames []byte, pro
 	if s.discarded || key.aead == nil {
 		return 0
 	}
+	closing := c.close.state == Closing
+	if closing {
+		if c.close.pending&(1<<i) == 0 || key.sealed >= key.sealLimit || mtuProbe || len(pathFrames) != 0 {
+			return 0
+		}
+	} else if key.sealed >= key.updateAt {
+		updated := false
+		if i == 2 && !early {
+			updated, _ = c.UpdateKeys()
+		}
+		if !updated {
+			// Reserve the remaining key budget for CONNECTION_CLOSE.
+			c.err = errAEADLimit
+			c.startClose(uint64(errAEADLimit), 0, false, "")
+			return 0
+		}
+	}
 	if i != 2 || early {
 		kind, version := byte(0), c.versions.current
 		if i == 1 {
@@ -438,10 +462,6 @@ func (c *Conn) sendPacket(i int, b []byte, mtuProbe bool, pathFrames []byte, pro
 		b = append(b, c.remote[:c.remoteLen]...)
 	}
 	off := len(b)
-	closing := c.close.state == Closing
-	if closing && c.close.pending&(1<<i) == 0 {
-		return 0
-	}
 	ackDue := !early && (s.ack || s.ackCount != 0 && c.now >= s.ackAt)
 	pn := s.next
 	b = binary.BigEndian.AppendUint32(b, uint32(pn))
@@ -607,6 +627,7 @@ func (c *Conn) sendPacket(i int, b []byte, mtuProbe bool, pathFrames []byte, pro
 		binary.BigEndian.PutUint16(b[off-2:off], 0x4000|uint16(len(b)-off+16))
 	}
 	b = key.aead.Seal(b[:off+4], key.packetNonce(pn), b[off+4:], b[:off+4])
+	key.sealed++
 	mask := key.headerMask(b[off+4 : off+20])
 	bits := byte(0xf)
 	if i == 2 && !early {

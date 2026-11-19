@@ -73,6 +73,7 @@ func (c *Conn) receiveVersionNegotiation(b []byte) error {
 
 func (c *Conn) restartVersion(version uint32) error {
 	previous, peer, nextBidi := c.Version(), c.path.peer, c.nextBidi
+	authFailures, integrityLimit := c.authFailures, c.integrityLimit
 	cfg := *c.versions.restartConfig
 	cfg.MaxUDPPayloadSize = c.udpPayload
 	cfg.PathUDPPayloadLimit = c.mtu.route
@@ -90,6 +91,7 @@ func (c *Conn) restartVersion(version uint32) error {
 	}
 	c.versions.previous = previous
 	c.path.peer, c.nextBidi = peer, nextBidi
+	c.authFailures, c.integrityLimit = authFailures, integrityLimit
 	copy(c.streams, streams)
 	for i := range c.streams {
 		c.streams[i].sent, c.streams[i].finSent = 0, false

@@ -224,6 +224,7 @@ type Conn struct {
 	clientCIDs                                               clientCIDs
 	peerCIDs                                                 peerCIDState
 	keyUpdatePing                                            bool
+	authFailures, integrityLimit                             uint64
 	sessions, allowEarly, earlyRejected                      bool
 	early                                                    packetKey
 	earlyLimits                                              sessionLimits
@@ -600,6 +601,11 @@ func (c *Conn) tlsEvents() error {
 		case tls.QUICNoEvent:
 			return nil
 		case tls.QUICSetReadSecret, tls.QUICSetWriteSecret:
+			if e.Kind == tls.QUICSetReadSecret && (e.Level != tls.QUICEncryptionLevelEarly || c.allowEarly) {
+				if err := c.checkIntegrityLimit(e.Suite); err != nil {
+					return err
+				}
+			}
 			if e.Level == tls.QUICEncryptionLevelEarly {
 				if c.allowEarly {
 					if err := c.early.initVersion(e.Suite, e.Data, c.versions.original); err != nil {

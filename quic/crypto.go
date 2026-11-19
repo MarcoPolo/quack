@@ -22,10 +22,34 @@ type packetKey struct {
 	hp      cipher.Block
 	chacha  [32]byte
 	iv      [12]byte
+
+	sealed, sealLimit, updateAt uint64
 	// Interface calls require addressable scratch. Keeping it with the key
 	// also keeps it off the per-packet allocation path.
 	nonce [12]byte
 	mask  [16]byte
+}
+
+// RFC 9001 §5.3 and §6.6. Use a conservative confidentiality limit for ChaCha20.
+const aeadUpdateMargin = 1 << 16
+
+func aeadLimits(suite uint16) (confidentiality, integrity uint64) {
+	if suite == tls.TLS_CHACHA20_POLY1305_SHA256 {
+		return 1 << 36, 1 << 36
+	}
+	return 1 << 23, 1 << 52
+}
+
+func (c *Conn) checkIntegrityLimit(suite uint16) error {
+	_, limit := aeadLimits(suite)
+	// Keep the tightest limit across all read keys used by the connection.
+	if c.integrityLimit == 0 || limit < c.integrityLimit {
+		c.integrityLimit = limit
+	}
+	if c.authFailures >= c.integrityLimit {
+		return errAEADLimit
+	}
+	return nil
 }
 
 func expand(h func() hash.Hash, secret []byte, label string, n int) []byte {
@@ -46,6 +70,9 @@ func (k *packetKey) init(suite uint16, secret []byte) error {
 
 func (k *packetKey) initVersion(suite uint16, secret []byte, version uint32) error {
 	k.suite, k.version = suite, version
+	k.sealed = 0
+	k.sealLimit, _ = aeadLimits(suite)
+	k.updateAt = k.sealLimit - aeadUpdateMargin
 	copy(k.secret[:], secret)
 	h := sha256.New
 	n := 16
