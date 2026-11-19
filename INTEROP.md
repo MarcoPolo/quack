@@ -28,6 +28,12 @@ The reruns verified the 0-RTT 1-RTT payload fixes (`8ebd408` and `a0fd2d5`), the
 
 Logs are under `/workspace/quic-logs/qir` in `head-932b6ba-srv.txt`, `head-932b6ba-cli.txt`, `rerun-baebf37-srv.txt`, and `rerun-baebf37-cli.txt`. See [BENCHMARKS.md](BENCHMARKS.md#official-runner-goodput) for the runner measurements.
 
+### Quinn client handshake corruption (C1)
+
+With 30% corruption in each direction, Quinn 0.11.4 lost its first 1-RTT request in packet 0 and all four standalone server ACK_ECN packets on `359c518` and `135f2b9`. Six server packets arrived carrying PMTU probes or HANDSHAKE_DONE alone. Quinn's PTO probes repeated NEW_CONNECTION_ID, leaving the request unrecovered until the idle timeout.
+
+Commit `7b35c46` repeats unconfirmed ACK ranges on outgoing packets in the same packet number space and retires those ranges when the peer acknowledges a carrier. PMTU probes reduce padding to fit the ACK at the exact probe size and preserve the regular ACK schedule. The sans-I/O and simulated socket tests drop standalone ACKs and verify request recovery through the surviving packets. [RFC 9000 §13.2.4](https://www.rfc-editor.org/rfc/rfc9000.html#section-13.2.4)
+
 ## Run locally
 
 Use Linux with Go, Bash, Python 3, OpenSSL, iproute2 (`ss`), GNU coreutils and ripgrep. The runner expects the following binaries under `INTEROP_PEERS`, which defaults to `/workspace/interop-peers`.
