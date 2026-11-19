@@ -575,6 +575,8 @@ func (c *Conn) sendPacket(i int, b []byte, mtuProbe bool, pathFrames []byte, pro
 				s.cryptoProbeFrom, handshake.cryptoProbeFrom = 0, 0
 			}
 		}
+	} else if i == 1 && !c.server && probing && body.kind != 0 {
+		coalesced = c.coalesceApplicationProbe(b)
 	}
 	padTo := minSize
 	if i == 0 && coalesced == 0 && (!c.server || body.kind != 0 || closing) {
@@ -648,6 +650,22 @@ func (c *Conn) sendPacket(i int, b []byte, mtuProbe bool, pathFrames []byte, pro
 		c.session.EarlyData = true
 	}
 	return len(b) + coalesced
+}
+
+func (c *Conn) coalesceApplicationProbe(b []byte) int {
+	s := &c.spaces[2]
+	end := len(b) + 16
+	const headerAndTag = 1 + 4 + 16 // Excludes the destination connection ID.
+	if s.tx.aead == nil || !c.hasRecoveryPackets(2) || s.active == len(s.sent) ||
+		cap(b)-end < headerAndTag+c.remoteLen+maxAckSize+minProbeFrameSpace {
+		return 0
+	}
+	// RFC 9002 §6.2.4. Probe both spaces within the same datagram so
+	// that losing Finished does not postpone request recovery.
+	c.probes[2] = 1
+	n := c.sendPacket(2, b[end:end], false, nil, false, 0)
+	c.probes[2] = 0
+	return n
 }
 
 const (

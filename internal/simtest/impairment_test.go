@@ -420,12 +420,27 @@ func TestResponseRecoveryAtFirstPTO(t *testing.T) {
 }
 
 func TestEarlyRequestWithClientFinishedLoss(t *testing.T) {
+	for _, duplicate := range []bool{false, true} {
+		name := "PTO"
+		if duplicate {
+			name = "duplicate server CRYPTO"
+		}
+		t.Run(name, func(t *testing.T) {
+			testEarlyRequestWithClientFinishedLoss(t, duplicate)
+		})
+	}
+}
+
+func testEarlyRequestWithClientFinishedLoss(t *testing.T, duplicate bool) {
 	synctest.Test(t, func(t *testing.T) {
 		clientTLS, serverTLS, data := workload(t, 1)
 		data = data[:128]
 		n := newNetwork(10 * time.Millisecond)
 		server := packetConn{endpoint(n, serverAddr, fastLink, fastLink)}
-		const dropFinished = 3
+		dropFinished := 3
+		if duplicate {
+			dropFinished = 1
+		}
 		finished, application := 0, 0
 		sock := &droppingConn{
 			PacketConn: packetConn{endpoint(n, clientAddr(9000), fastLink, fastLink)},
@@ -486,14 +501,29 @@ func TestEarlyRequestWithClientFinishedLoss(t *testing.T) {
 		if finished != 1 || application != 2 {
 			t.Fatalf("first flight sent %d Finished and %d application datagrams", finished, application)
 		}
-		for range 2 {
-			deadline := client.NextTimeout()
-			if deadline >= quic.Time(3*time.Second) {
-				t.Fatal("missing Handshake PTO")
+		sentAt := now()
+		pto := client.NextTimeout() - sentAt
+		if pto <= 0 || pto >= quic.Time(250*time.Millisecond) {
+			t.Fatalf("unexpected Handshake PTO %v", time.Duration(pto))
+		}
+		if duplicate {
+			// The server received none of our Handshake packets. Its PTO
+			// retransmits CRYPTO without an ACK for Finished. Drive receive
+			// and send without firing the client's timer in this case.
+			for finished == 1 {
+				receive()
+				send()
 			}
-			time.Sleep(time.Duration(deadline - now()))
-			client.HandleTimeout(now())
-			send()
+		} else {
+			for range 2 {
+				deadline := client.NextTimeout()
+				if deadline >= quic.Time(3*time.Second) {
+					t.Fatal("missing Handshake PTO")
+				}
+				time.Sleep(time.Duration(deadline - now()))
+				client.HandleTimeout(now())
+				send()
+			}
 		}
 		if finished <= dropFinished || sock.dropped != dropFinished || application != 2 {
 			t.Fatalf("sent %d Finished (%d dropped) and %d application datagrams", finished, sock.dropped, application)
@@ -513,5 +543,70 @@ func TestEarlyRequestWithClientFinishedLoss(t *testing.T) {
 		if !bytes.Equal(got[:read], data) {
 			t.Fatalf("received %d response bytes, want %d matching bytes", read, len(data))
 		}
+		if duplicate && now()-sentAt > 2*pto {
+			t.Fatalf("Finished recovery and response took %v, want at most two PTO periods (%v)", time.Duration(now()-sentAt), time.Duration(2*pto))
+		}
+		if duplicate {
+			t.Logf("duplicate CRYPTO recovered Finished and the response in %v (PTO %v)", time.Duration(now()-sentAt), time.Duration(pto))
+		}
+	})
+}
+
+func TestFetchProbesRequestWithUnacknowledgedFinished(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clientTLS, serverTLS, data := workload(t, 1)
+		data = data[:128]
+		n := newNetwork(10 * time.Millisecond)
+		var finishedLost atomic.Bool
+		server := &droppingConn{
+			PacketConn: packetConn{endpoint(n, serverAddr, fastLink, fastLink)},
+			drop: func(b []byte, _ net.Addr) bool {
+				// Drive the client's PTO without help from duplicate CRYPTO.
+				return finishedLost.Load() && b[0]&0xf0 == 0xe0
+			},
+		}
+		var firstFinished, retry time.Time
+		shortBeforeRetry := 0
+		responseStarted := false
+		sock := &droppingConn{
+			PacketConn: packetConn{endpoint(n, clientAddr(9000), fastLink, fastLink)},
+			drop: func(b []byte, _ net.Addr) bool {
+				switch {
+				case b[0]&0xf0 == 0xe0: // QUIC v1 Handshake.
+					if firstFinished.IsZero() {
+						firstFinished = time.Now()
+						finishedLost.Store(true)
+						return true
+					}
+					if retry.IsZero() {
+						retry = time.Now()
+					}
+				case b[0]&0x80 == 0 && !firstFinished.IsZero() && !responseStarted:
+					if retry.IsZero() {
+						shortBeforeRetry++
+					}
+					// Lose standalone 1-RTT until the request arrives
+					// alongside a Handshake probe.
+					return true
+				}
+				return false
+			},
+		}
+		startNetwork(t, n)
+		startMServer(t, server, serverTLS, data, nil)
+		defer sock.Close()
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		defer cancel()
+		r := fetchM(ctx, sock, clientTLS, func(int) { responseStarted = true }, nil)
+		if shortBeforeRetry != 2 {
+			t.Fatalf("sent %d 1-RTT packets before retrying Finished, want CID and request", shortBeforeRetry)
+		}
+		r.check(t, data)
+		// The request should arrive with the Handshake probes, so there
+		// is no need to wait for another PTO after confirmation.
+		if elapsed := r.end.Sub(retry); elapsed >= 30*time.Millisecond {
+			t.Fatalf("response arrived %v after the first Finished retry, want less than 30ms", elapsed)
+		}
+		t.Logf("first Finished retry after %v, response complete %v later", retry.Sub(firstFinished), r.end.Sub(retry))
 	})
 }

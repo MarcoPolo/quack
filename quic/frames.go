@@ -12,6 +12,7 @@ func (c *Conn) framesAt(i int, data []byte, early bool, localSequence uint64) (u
 	r := reader{b: data}
 	var eliciting uint64
 	firstChallenge := true
+	duplicateHandshakeCrypto := false
 	for len(r.b) > 0 && !r.bad {
 		if r.b[0] == 0 {
 			// Initials and PMTU probes can carry long runs of PADDING.
@@ -52,6 +53,9 @@ func (c *Conn) framesAt(i int, data []byte, early bool, localSequence uint64) (u
 			end := offset + uint64(len(p))
 			if r.bad || end > cryptoLimit || !s.cryptoRanges.add(offset, end) {
 				return 0, ErrProtocol
+			}
+			if i == 1 && len(p) != 0 && end <= s.cryptoRead {
+				duplicateHandshakeCrypto = true
 			}
 			if end > s.cryptoRead {
 				start := max(offset, s.cryptoRead)
@@ -227,6 +231,9 @@ func (c *Conn) framesAt(i int, data []byte, early bool, localSequence uint64) (u
 	}
 	if r.bad {
 		return 0, ErrProtocol
+	}
+	if duplicateHandshakeCrypto {
+		c.probeHandshakeOnDuplicate()
 	}
 	return eliciting, nil
 }

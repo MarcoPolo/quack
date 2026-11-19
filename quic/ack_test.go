@@ -453,9 +453,10 @@ func TestHandshakeProbeAcknowledgesACKOnlyPacket(t *testing.T) {
 	p.now += 5e6
 	p.sendServer()
 	p.now += 5e6
-	p.drop = func(fromClient bool, d Datagram) bool {
+	dropHandshake := func(fromClient bool, d Datagram) bool {
 		return fromClient && d.Data[0]&0x80 != 0 && packetKind(d.Data[0], Version1) == 2
 	}
+	p.drop = dropHandshake
 	p.sendClient() // Drop the first client Finished.
 	p.drop = nil
 	in, out := &p.client.spaces[1], &p.server.spaces[1]
@@ -467,8 +468,8 @@ func TestHandshakeProbeAcknowledgesACKOnlyPacket(t *testing.T) {
 	probe := func() {
 		t.Helper()
 		p.prepare()
-		if p.server.Send(p.now, p.packets[:1]) != 1 || packetKind(p.packets[0].Data[0], Version1) != 2 {
-			t.Fatal("missing server Handshake probe")
+		if n := p.server.Send(p.now, p.packets[:1]); n != 1 || packetKind(p.packets[0].Data[0], Version1) != 2 {
+			t.Fatalf("missing server Handshake probe: datagrams=%d probes=%v credit=%d", n, p.server.probes, 3*p.server.receivedBytes-p.server.sentBytes)
 		}
 		if err := p.client.Receive(p.now, p.packets[:1]); err != nil {
 			t.Fatal(err)
@@ -476,14 +477,24 @@ func TestHandshakeProbeAcknowledgesACKOnlyPacket(t *testing.T) {
 	}
 	probe()
 	p.now += 5e6
-	p.sendClient()
-	if out.largestEliciting != 0 || !out.recv.contains(1) || out.ack {
-		t.Fatal("expected client Handshake packet 1 to carry only an ACK")
+	p.drop = dropHandshake
+	p.sendClient() // Also lose the one early probe triggered by duplicate CRYPTO.
+	p.drop = nil
+	if in.next != 2 || in.previous(1).crypto.length == 0 || p.client.ptoCount != 0 {
+		t.Fatal("expected an early Finished retransmission with no PTO backoff")
 	}
 	p.now += 5e6
 	probe()
-	if out.previous(out.next-1).ackThrough != 2 || !in.hasPendingCrypto() {
-		t.Fatal("server probe failed to acknowledge packet 1 and expose the lost Finished")
+	// Let the server arm another probe while its CRYPTO is in flight.
+	p.now = p.server.NextTimeout()
+	p.server.HandleTimeout(p.now)
+	p.sendClient()
+	if in.next != 3 || in.previous(2).eliciting || out.largestEliciting != 0 || !out.recv.contains(2) || out.ack {
+		t.Fatal("expected client Handshake packet 2 to carry only an ACK")
+	}
+	probe()
+	if out.previous(out.next-1).ackThrough != 3 || !in.hasPendingCrypto() {
+		t.Fatal("server probe failed to acknowledge packet 2 and expose the lost Finished")
 	}
 	p.sendClient()
 	p.sendServer()

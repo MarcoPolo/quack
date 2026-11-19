@@ -55,6 +55,15 @@ func (c *Conn) discard(i int) {
 		c.inFlight -= s.sent[j].size
 	}
 	s.active = 0
+	if i == 0 && !c.server && c.ptoCount != 0 && c.srtt > initialRTT && 0 < c.latestRTT && c.latestRTT <= initialRTT {
+		// Peers can hold Initial ACKs until they reassemble ClientHello.
+		// After Initial PTOs, a fresh short RTT can coexist with a very
+		// large smoothed RTT and variance from ACKs of earlier flights.
+		// Seed recovery for the new keys with the latest measurement.
+		c.srtt, c.rttvar = c.latestRTT, c.latestRTT/2
+	}
+	// RFC 9002 §6.2.2 and Appendix A.11. deadline recomputes the
+	// timer from the remaining packet spaces after the discard.
 	c.ptoCount = 0
 	c.probes[i] = 0
 	c.antiDeadlockStart = c.now
@@ -520,6 +529,37 @@ func (c *Conn) awaitingPeerValidation() bool {
 	return !c.server && !c.peerValidated && !c.confirmed
 }
 
+func (c *Conn) probeHandshakeOnDuplicate() {
+	if c.server || !c.ready || c.confirmed || !c.spaces[0].discarded || c.earlyHandshakeProbe || c.probes[1] != 0 {
+		return
+	}
+	s := &c.spaces[1]
+	if s.hasPendingCrypto() || s.cryptoUnacked.next(0, s.cryptoWrite, true) == s.cryptoWrite {
+		return
+	}
+	// A new packet retransmitting the server's flight suggests our
+	// Finished was lost. Send one early probe per connection (§6.2.3).
+	c.earlyHandshakeProbe = true
+	c.probes[1] = 1
+	c.resetProbeCursor(1)
+	c.resetProbeCursor(2)
+}
+
+func (c *Conn) resetProbeCursor(i int) {
+	s := &c.spaces[i]
+	s.probeCursor, s.cryptoProbeFrom = 0, 0
+	if i == 2 && !c.confirmed {
+		// A single early Handshake probe may unblock the peer. Use its
+		// 1-RTT space for a request before retransmitting control frames.
+		for _, p := range s.sent[:s.active] {
+			if p.body.kind == 8 && c.pendingSegment(p.body).kind != 0 {
+				s.probeCursor = p.pn
+				break
+			}
+		}
+	}
+}
+
 func (c *Conn) deadline() (Time, int, bool) {
 	if c.close.state == Closing || c.close.state == Draining {
 		return c.close.until, -1, false
@@ -546,6 +586,8 @@ func (c *Conn) deadline() (Time, int, bool) {
 				lossSpace = i
 			}
 		}
+		// RFC 9002 §6.2.1 arms the timer for Application Data once
+		// confirmed. Before then it can ride along with Handshake probes.
 		if ptoBlocked || !c.hasRecoveryPackets(i) || (i == 2 && !c.confirmed) {
 			continue
 		}
@@ -643,9 +685,11 @@ func (c *Conn) HandleTimeout(now Time) {
 	}
 	for i, count := range probes {
 		if count != 0 {
-			c.spaces[i].probeCursor = 0
-			c.spaces[i].cryptoProbeFrom = 0
+			c.resetProbeCursor(i)
 		}
+	}
+	if i == 1 && !c.server {
+		c.resetProbeCursor(2)
 	}
 	c.probes = probes
 }

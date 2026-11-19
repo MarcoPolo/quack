@@ -172,13 +172,13 @@ func FetchManyWithOptions(ctx context.Context, sock net.PacketConn, peer netip.A
 		}
 	}
 	err = run(ctx, sock, peer, c, func() (bool, error) {
-		if !c.Confirmed() && !c.EarlyReady() {
+		if !c.Ready() && !c.EarlyReady() {
 			return false, nil
 		}
-		if c.Confirmed() && options.RequireResumption && !c.SessionInfo().Resumed {
+		if c.Ready() && options.RequireResumption && !c.SessionInfo().Resumed {
 			return false, errors.New("QUIC session did not resume")
 		}
-		if c.Confirmed() && options.RequireEarlyData && !c.SessionInfo().EarlyData {
+		if c.Ready() && options.RequireEarlyData && !c.SessionInfo().EarlyData {
 			return false, errors.New("QUIC 0-RTT data was not sent and accepted")
 		}
 		if updateKeys && requested > 0 {

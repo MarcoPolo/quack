@@ -43,6 +43,32 @@ func ackRecoveryECN(t *testing.T, c *Conn, space int, ce uint64, pns ...uint64) 
 	}
 }
 
+func TestHandshakePTOAfterDelayedInitialACKs(t *testing.T) {
+	c := &Conn{started: true, idleAt: Never, ptoCount: 4}
+	// A server that held ACKs until receiving the whole ClientHello
+	// acknowledges two older transmissions before acknowledging pn8.
+	for pn, sent := range []Time{0, 0, 1000, 1000, 3000, 3000, 7000, 7000, 15000} {
+		recordRecoveryPacket(c, 0, uint64(pn), sent*recoveryMS)
+	}
+	c.now = 15025 * recoveryMS
+	ackRecovery(t, c, 0, 0)
+	c.now += recoveryMS
+	ackRecovery(t, c, 0, 0, 3, 5)
+	c.now = 15042 * recoveryMS
+	ackRecovery(t, c, 0, 0, 3, 5, 8)
+	// Sending Finished discards Initial keys and rearms the timer in
+	// Handshake space, without adding max_ack_delay.
+	c.maxAckDelay = 25 * recoveryMS
+	recordRecoveryPacket(c, 1, 0, c.now)
+	c.spaces[1].lastEliciting = c.now
+	c.discard(0)
+	at, space, loss := c.deadline()
+	if want := c.now + 3*42*recoveryMS; c.ptoCount != 0 || at != want || space != 1 || loss {
+		t.Fatalf("Finished PTO after %v ms, want %v ms (space=%d loss=%t backoff=%d)",
+			(at-c.now)/recoveryMS, (want-c.now)/recoveryMS, space, loss, c.ptoCount)
+	}
+}
+
 func TestServerPTOSuspendsWithoutAmplificationCredit(t *testing.T) {
 	client, server := featureConfigs(t)
 	client.TLS.CurvePreferences = []tls.CurveID{tls.X25519}

@@ -57,6 +57,12 @@ func TestEarlyRequestSurvivesDroppedClientFinished(t *testing.T) {
 						if finished <= dropFinished {
 							continue
 						}
+						// Exercise replay of only the original buffered
+						// packets by losing any coalesced 1-RTT probe.
+						off, _, _, _ := longHeader(d.Data)
+						r := reader{b: d.Data[off:]}
+						length := r.v()
+						d.Data = d.Data[:len(d.Data)-len(r.b)+int(length)]
 					}
 					if addr == p.peer {
 						wantCredit += len(d.Data)

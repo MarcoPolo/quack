@@ -245,6 +245,7 @@ type Conn struct {
 	sentSinceReceive                                         bool
 	tls                                                      *tls.QUICConn
 	server, ready, confirmed, handshakeDone, validated       bool
+	earlyHandshakeProbe                                      bool
 	local, remote, original                                  [20]byte
 	localLen, remoteLen, originalLen                         int
 	gotRemote                                                bool
