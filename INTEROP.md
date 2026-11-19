@@ -50,7 +50,7 @@ Test abbreviations: M multiplexing, Z zerortt, R resumption, S retry, A amplific
 | mvfst | A **peer** (runner: server exceeded 3× amplification limit); BA **peer** (mvfst's first packet on new path lacks PATH_CHALLENGE) | Pass H,DC,LR,B,A,L2,C2,BP,BA. M PASS with nofile raised (was env: EMFILE at ~1016 streams); Z **peer** (mvfst writes no keylog, so the runner counts 0 handshakes); L1/C1 **peer** (mvfst uses one connection for all 50 requests, "Got: 1") |
 | quiche | BP/BA fail **peer-side** (quic-go, quinn and quicly clients also fail BP+BA vs quiche, control 2026-11-19); the client credit stall (BUG#2B) is fixed in 82267b6 | PASS (M passes with nofile raised; with nofile=1024 the quiche client panics with EMFILE) |
 | haproxy (server only) | PASS except BP/BA **peer**; CM unsupp | n/a |
-| nginx (server only) | PASS incl. BP+BA (2/2 runs on stage2 9e7639f; quic-go, quinn and quicly clients all fail BP+BA here); V2/CM unsupp | n/a |
+| nginx (server only) | Transfer on BP+BA completes (client exit 0). The runner sometimes flags the first server packet on a new path if it has STREAM but no PATH_CHALLENGE (stage2 2/2 pass, stage4 0/1 pass on that check). Reference clients fail BP+BA here. V2/CM unsupp | n/a |
 | go-x-net | PASS except BP/BA **peer** (C20,S,R,Z,L1,C1,V2,CM unsupp) | PASS (same unsupp set) |
 | neqo | PASS except CM **unimpl** | PASS all (CM unsupp) |
 | s2n-quic | PASS except CM **unimpl** (Z,V2 unsupp) | PASS all (C20,Z,U,V2,CM unsupp) |
@@ -59,7 +59,7 @@ Test abbreviations: M multiplexing, Z zerortt, R resumption, S retry, A amplific
 
 M / nofile: on our VMs every container got `ulimit -n` = 1024 (docker default). Clients and servers that keep one fd per file fail at about 1016 streams: the ngtcp2 server returns 404 from stream 4060, the mvfst client can't create output files, and the quiche client panics with EMFILE. This is an environment issue. Reruns with daemon `default-ulimits nofile=1048576`: see "M reruns".
 
-### Fix status (2026-11-19, 11:00 PST)
+### Fix status (2026-11-19, 14:17 PST, origin/main was 937415f; stage4 7e795f7 pending push)
 
 | Bug | Commit | Status |
 |---|---|---|
@@ -70,12 +70,20 @@ M / nofile: on our VMs every container got `ulimit -n` = 1024 (docker default). 
 | BUG#2 periodic PING from an ACK-only sender | 8444572 | a correct RFC 9000 §13.2.4 change, but **not** the cause of the BP/BA failures (below) |
 | BUG#3 burst after Retry | be08c01 (tests only) | not reproducible on the current base |
 | BUG#5 1-RTT PTO probes are PING-only | 310fc6b | fixed (probes carry the oldest unacked STREAM data; recovery probes before PMTU) |
-| BUG#2A client CID supply (nginx BP/BA) | f10a340 (+f8a5c36) | fixed: nginx BP+BA pass 2/2 |
+| BUG#2A client CID supply (nginx BP/BA) | f10a340 (+f8a5c36) | CID supply fixed; nginx transfer completes; runner PATH_CHALLENGE check is flaky (peer first packet) |
 | BUG#2B receive credit stall on a gap | 82267b6 | fixed in client; quiche BP/BA still fail = peer (reference clients fail too) |
+| A. max_ack_delay advertised 0 vs 25 ms | 080e60b | fixed, in stage4 |
+| C. server PTO while amplification-blocked | 3f6db61 | fixed, in stage4 |
+| B. STOP_SENDING / RESET_STREAM per stream | e21cc03 | fixed, in stage4 |
+| D. peer NEW_CONNECTION_ID / RETIRE + TP 0x0e | 66bcbcd | fixed, in stage4 (unified with client CID issuance) |
+| E. specific transport + TLS close codes | 7e795f7 | fixed, in stage4 |
+| kwik Pattern B (Finished PTO ~46 s) | e6d6fe8 | fixed: reseed RTT on Initial discard, early Finished retry; L1+C1+A pass 5/5 on st4 |
 
 Short regression with image 8444572 (relands + BUG#1 + BUG#2): the m-quic client against quic-go, quinn and quicly servers passes everything (V2/Z unsupported). The m-quic server against m-quic, quic-go, quinn and quicly clients shows no new failures. The quinn client L1 failure is a known flake that also failed 2/3 at 3f2d754, and quinn V2 is a known artifact.
 
-kwik server vs m-quic client: C1 now fails intermittently (3/3 runs on 8444572). It **also fails on main da63d58** (1 of 2 runs), so the relands/BUG#1/BUG#2 did not introduce it. The pattern: the client's handshake probes go out as datagram pairs ([CRYPTO 0+1150], [CRYPTO 1150+372+PAD]), and the second datagram of each pair is consistently lost. A bisect across da63d58, 1143e01, 0988f23 and 8444572 is running.
+kwik server vs m-quic client: a bisect (da63d58, 1143e01, 0988f23, 8444572) found the L1/C1 failures pre-existing on main (about 3/4 runs). Two patterns: (A) the same half of a 2-datagram PQ ClientHello is lost every round and kwik never ACKs a partial ClientHello; (B) delayed Initial ACKs inflated the Handshake PTO to ~46 s, so a lost client Finished was retried too late. e6d6fe8 reseeds the RTT when Initial keys are discarded and retries Finished early on duplicate server Handshake CRYPTO. st4 image 7e795f7: kwik L1+C1+A passed 5/5 (VM1×2, VM2×3). Pattern A can still appear when the same half is lost every round.
+
+Short regression of stage4 (7e795f7): m-quic client vs quic-go, quinn, quicly servers — all pass (V2 unsupported by those servers). m-quic server vs m-quic, quic-go, quinn, quicly clients — all pass except quinn V2 (known) and one quicly L1 fail (1 KB file downloaded as 0 bytes; same class as stage2; A/B vs 8444572 running).
 
 ### Open m-quic bugs (need Codex), in priority order
 
@@ -88,11 +96,11 @@ kwik server vs m-quic client: C1 now fails intermittently (3/3 runs on 8444572).
    - Regression test: simnet, client role. Drop every server Initial after the server has ACKed the full ClientHello. Assert that the client keeps sending Initial probes with exponential backoff and completes once a ServerHello gets through.
 2. **BUG#2: m-quic client rebind-port and rebind-addr follow-up.**
    - 8444572 adds periodic PINGs during ACK-only stretches (RFC 9000 §13.2.4). f8a5c36 removes the client's `disable_active_migration` transport parameter (RFC 9000 §9, §18.2). All four peers below still failed on f8a5c36 with a NAT rebind every five seconds.
-   - **Ground truth (control run, 2026-11-19 ~12:50 PST, no other runner active):** quic-go, quinn and quicly clients fail BP and BA against haproxy, nginx, quiche and go-x-net (24/24 cells; the runner then labels the columns "unsupported"). With stage2 (9e7639f) the m-quic client passes BP+BA vs nginx 2/2; haproxy, quiche, go-x-net remain peer-side failures.
+   - **Ground truth (control run, 2026-11-19 ~12:50 PST, no other runner active):** quic-go, quinn and quicly clients fail BP and BA against haproxy, nginx, quiche and go-x-net (24/24 cells; the runner then labels the columns "unsupported"). With stage2 (9e7639f) the m-quic client passed the runner BP+BA cells vs nginx 2/2. On stage4 the download still completed (client exit 0) but the runner flagged nginx's first packet on a new path for lacking PATH_CHALLENGE (a server-scheduling flake). haproxy, quiche and go-x-net remain peer-side failures.
    - **HAProxy (peer limitation).** The server sets its own `disable_active_migration` parameter. Its migration handler drops packets from the rebound address based on that local setting. [Transport parameter initialization](https://github.com/haproxy/haproxy/blob/master/src/quic_tp.c), [migration handler](https://github.com/haproxy/haproxy/blob/master/src/quic_conn.c).
    - **go-x-net (peer limitation).** The server advertises `disable_active_migration` and documents that it does not support address migration. [Package documentation](https://github.com/golang/net/blob/master/quic/doc.go), [transport parameters](https://github.com/golang/net/blob/master/quic/conn.go).
    - **nginx (BUG#2A, client CID supply).** With a limit of two, nginx consumes the lone spare CID on the first rebind and keeps the old path as backup. It has no unused client CID for the second rebind. The client now supplies up to four CIDs within the peer's limit and replenishes the pool when the last spare is used. It requests retirement of older CIDs and keeps routing them until the peer sends RETIRE_CONNECTION_ID. [nginx path selection](https://github.com/nginx/nginx/blob/master/src/event/quic/ngx_event_quic_migration.c), [RFC 9000 §§5.1.1–5.1.2](https://www.rfc-editor.org/rfc/rfc9000.html#section-5.1.1), [§9.5](https://www.rfc-editor.org/rfc/rfc9000.html#section-9.5).
-   - With the updated client, nginx passes BP and completes the BA download byte-for-byte. The BA runner still reports failure because the first server packet on one rebound path carries STREAM without PATH_CHALLENGE.
+   - With the updated client, nginx completes the BP and BA downloads (client exit 0). The runner may still report failure when nginx's first packet on a rebound path is STREAM without PATH_CHALLENGE.
    - **quiche (BUG#2B, receive window and loss recovery).** On f8a5c36, the first gap starts at stream offset 281,366. Neither server packet carrying those bytes (286 or 361) reaches the client-side capture. The contiguous bytes consumed stay below half the 1 MiB stream window, and the client sends no MAX_STREAM_DATA or MAX_DATA. The client now returns credit for bytes already consumed when the peer reports blocking at the current limit, alongside the normal half-window updates. A 10 MiB regression exercises both updates and completes after the gap is filled. [RFC 9000 §4.2](https://www.rfc-editor.org/rfc/rfc9000.html#section-4.2).
    - In a fresh quiche BP runner test, the server received both credit updates and advanced to the new stream limit of 1,190,575 bytes. The download still timed out with a gap at offset 141,999. After rebinding, quiche repeatedly probed with two later offsets instead of recovering the earliest gap. This is consistent with quiche tracking loss on the old path separately from ACKs for packets sent on the new path. [quiche loss recovery](https://github.com/cloudflare/quiche/blob/master/quiche/src/recovery/congestion/recovery.rs).
 3. **BUG#3: after a Retry, the client sends a burst that re-sends ClientHello CRYPTO ranges already ACKed, and lsquic closes the connection (RFC 9000 §17.2.5.2; RFC 9002 §6.3).**
@@ -111,7 +119,7 @@ kwik server vs m-quic client: C1 now fails intermittently (3/3 runs on 8444572).
 5. **BUG#5 (candidate): 1-RTT PTO probes carry only PING+PADDING and don't retransmit unacknowledged STREAM data (RFC 9002 §6.2.4: probes should carry new or previously sent data when available).**
    - Repro: quic-go client vs m-quic server, `handshakeloss`, A/B with 1143e01 (VM1 r3, conn 4). The handshake completed at 8.95 s, then the server's 1-RTT response (a 1069 B STREAM frame) was lost.
    - The server's 1-RTT PTO probe at 12.93 s was PING+PADDING only. The data was not retransmitted until 23.30 s, after the quic-go client had already given up ("no recent network activity").
-   - Fix (needs Codex): when a PTO fires in the application space, put the oldest unacknowledged STREAM data in the probe and fall back to PING only when there's nothing to send. The aborted Codex run45 left an untracked quic/pto_stream_test.go in the box worktree /tmp/f5.
+   - **Fixed in 310fc6b** (on stage4): PTO probes carry the oldest eligible unacked STREAM data; recovery probes have priority over PMTU. Fail-before/pass-after tests in quic/pto_stream_test.go and internal/simtest/impairment_test.go.
 6. **Feature, not a bug: client migration to the server's preferred_address (RFC 9000 §9.6) is unimplemented.** CM fails vs ngtcp2, picoquic, lsquic, neqo, s2n-quic and rama. Estimated at 2–4 days.
 
 ### M reruns (daemon default-ulimits nofile=1048576, both VMs)
