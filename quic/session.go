@@ -87,6 +87,7 @@ func (c *Conn) rewindEarly() {
 	for _, p := range s.sent[:s.active] {
 		c.inFlight -= p.size
 	}
+	s.earlyStreams = nil
 	s.active, s.retries = 0, 0
 	s.historyFloor = s.next
 	s.reordering = reorderingThresholds{}

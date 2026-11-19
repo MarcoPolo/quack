@@ -108,14 +108,15 @@ func (c *Conn) acknowledge(i int, r *reader, ecn bool) error {
 			if p.body.kind != pmtuPing {
 				c.grow(p)
 			}
-			if p.body.kind == 8 {
-				b := p.body
-				stream := &c.streams[b.stream]
-				if !stream.acked.add(b.offset, b.offset+uint64(b.length)) {
-					return ErrProtocol
+			if p.body.kind == 8 && !c.acknowledgeStream(p.body) {
+				return ErrProtocol
+			}
+			if s.earlyStreams != nil {
+				for _, b := range s.takeEarlyStreams(p.pn) {
+					if b.kind == 8 && !c.acknowledgeStream(b) {
+						return ErrProtocol
+					}
 				}
-				stream.finAcked = stream.finAcked || b.fin
-				c.retireStream(stream)
 			}
 			if c.server && i == 0 && p.body.kind == 6 {
 				b := p.body
@@ -180,6 +181,16 @@ func (c *Conn) acknowledge(i int, r *reader, ecn bool) error {
 		c.undoCongestion()
 	}
 	return nil
+}
+
+func (c *Conn) acknowledgeStream(p segment) bool {
+	s := &c.streams[p.stream]
+	if !s.acked.add(p.offset, p.offset+uint64(p.length)) {
+		return false
+	}
+	s.finAcked = s.finAcked || p.fin
+	c.retireStream(s)
+	return true
 }
 func (c *Conn) updateRTT(i int, sample Time, delay uint64) {
 	c.latestRTT = sample
@@ -361,17 +372,13 @@ func (c *Conn) detectLoss(i int) {
 			c.undo.event = 0
 		}
 		c.inFlight -= p.size
-		if p.body.kind != 1 {
-			if s.retries == len(s.retry) {
-				c.err = ErrProtocol
-				c.startClose(0x1, false, "retransmission queue full")
-				return
-			}
-			s.retry[s.retries] = p.body
-			s.retries++
-			if stats := c.senderStats; stats != nil {
-				stats.PeakRetransmissionQueue = max(stats.PeakRetransmissionQueue, s.retries)
-			}
+		if !s.queuePacketRetries(p) {
+			c.err = ErrProtocol
+			c.startClose(0x1, false, "retransmission queue full")
+			return
+		}
+		if stats := c.senderStats; stats != nil {
+			stats.PeakRetransmissionQueue = max(stats.PeakRetransmissionQueue, s.retries)
 		}
 		p.size = 0
 	}
@@ -382,6 +389,41 @@ func (c *Conn) detectLoss(i int) {
 	if anyLost {
 		c.persistentCongestion(s)
 	}
+}
+
+func (s *space) queuePacketRetries(p *sentPacket) bool {
+	if !s.queueRetry(p.body) {
+		return false
+	}
+	if s.earlyStreams != nil {
+		for _, b := range s.takeEarlyStreams(p.pn) {
+			if !s.queueRetry(b) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func (s *space) takeEarlyStreams(pn uint64) earlyStreamSegments {
+	extra := s.earlyStreams[pn]
+	delete(s.earlyStreams, pn)
+	if len(s.earlyStreams) == 0 {
+		s.earlyStreams = nil
+	}
+	return extra
+}
+
+func (s *space) queueRetry(b segment) bool {
+	if b.kind <= 1 {
+		return true
+	}
+	if s.retries == len(s.retry) {
+		return false
+	}
+	s.retry[s.retries] = b
+	s.retries++
+	return true
 }
 
 // Track loss across ACKs. RFC 9002 permits evaluating one packet

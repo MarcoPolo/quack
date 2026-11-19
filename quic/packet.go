@@ -501,6 +501,29 @@ func (c *Conn) sendPacket(i int, b []byte, mtuProbe bool, pathFrames []byte, pro
 		b = b[:cap(b)-16]
 	} else {
 		b = c.appendSegment(i, b, body)
+		if early && body.kind == 8 && !probing {
+			// Pack short early requests into the same datagram so more
+			// fit within the initial congestion window and path queue.
+			var extra earlyStreamSegments
+			for j := range extra {
+				budget := cap(b) - len(b) - 16
+				if budget < 20 {
+					break
+				}
+				p := c.nextStreamSegment(uint64(budget))
+				if p.kind == 0 {
+					break
+				}
+				extra[j] = p
+				b = c.appendSegment(i, b, p)
+			}
+			if extra[0].kind != 0 {
+				if s.earlyStreams == nil {
+					s.earlyStreams = make(map[uint64]earlyStreamSegments)
+				}
+				s.earlyStreams[pn] = extra
+			}
+		}
 	}
 	coalesced := 0
 	if i == 0 && c.server && probing && body.kind != 0 && c.probes[1] != 0 {
@@ -709,23 +732,7 @@ func (c *Conn) nextSegment(i int, probing bool, budget uint64) segment {
 				return segment{kind: 0x11, stream: uint8(j), offset: t.localLimit}
 			}
 		}
-		for k := range c.streams {
-			j := (c.streamCursor + k) % len(c.streams)
-			t := &c.streams[j]
-			if !t.opened || t.finSent || (!c.server && t.id/4 >= c.peerBidi) {
-				continue
-			}
-			limit := min(t.write, max(c.peerStream, t.peerLimit))
-			n := min(budget-19, limit-t.sent, c.peerData-c.dataSent)
-			fin := t.finish && t.sent+n == t.write
-			if n == 0 && !fin {
-				continue
-			}
-			p := segment{kind: 8, stream: uint8(j), offset: t.sent, length: uint16(n), fin: fin}
-			t.sent += n
-			c.dataSent += n
-			t.finSent = fin
-			c.streamCursor = (j + 1) % len(c.streams)
+		if p := c.nextStreamSegment(budget); p.kind != 0 {
 			return p
 		}
 	}
@@ -751,9 +758,44 @@ func (c *Conn) nextSegment(i int, probing bool, budget uint64) segment {
 			// Probe other outstanding offsets even when no ACK arrives to
 			// trigger loss detection for the rest of a fragmented flight.
 			s.probeCursor = next.pn + 1
-			return fitSegment(c.trimStreamSegment(next.body), budget)
+			p := c.trimStreamSegment(next.body)
+			if p.kind == 1 && s.earlyStreams != nil {
+				for _, extra := range s.earlyStreams[next.pn] {
+					if extra.kind == 0 {
+						continue
+					}
+					if pending := c.trimStreamSegment(extra); pending.kind == 8 {
+						p = pending
+						break
+					}
+				}
+			}
+			return fitSegment(p, budget)
 		}
 		return segment{kind: 1}
+	}
+	return segment{}
+}
+
+func (c *Conn) nextStreamSegment(budget uint64) segment {
+	for k := range c.streams {
+		j := (c.streamCursor + k) % len(c.streams)
+		t := &c.streams[j]
+		if !t.opened || t.finSent || (!c.server && t.id/4 >= c.peerBidi) {
+			continue
+		}
+		limit := min(t.write, max(c.peerStream, t.peerLimit))
+		n := min(budget-19, limit-t.sent, c.peerData-c.dataSent)
+		fin := t.finish && t.sent+n == t.write
+		if n == 0 && !fin {
+			continue
+		}
+		p := segment{kind: 8, stream: uint8(j), offset: t.sent, length: uint16(n), fin: fin}
+		t.sent += n
+		c.dataSent += n
+		t.finSent = fin
+		c.streamCursor = (j + 1) % len(c.streams)
+		return p
 	}
 	return segment{}
 }

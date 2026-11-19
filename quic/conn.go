@@ -134,6 +134,8 @@ type sentPacket struct {
 	size int
 	body segment
 }
+
+type earlyStreamSegments [3]segment
 type lossStatus uint8
 
 const (
@@ -177,6 +179,8 @@ type space struct {
 	next, largestAck                                    uint64 // largest acknowledged plus one
 	reordering                                          reorderingThresholds
 	sent                                                [sentPacketLimit]sentPacket
+	// Allocate only when a 0-RTT packet carries additional STREAM frames.
+	earlyStreams map[uint64]earlyStreamSegments
 	// A new flight can be lost while earlier retransmissions are still
 	// queued, particularly when fitting a retry into a packet splits it.
 	retry                               [2 * sentPacketLimit]segment
@@ -729,6 +733,14 @@ func (c *Conn) retireStream(s *stream) {
 		if c.refersTo(&p.body, s) {
 			p.body = segment{kind: 1}
 		}
+	}
+	for pn, extra := range space.earlyStreams {
+		for j := range extra {
+			if c.refersTo(&extra[j], s) {
+				extra[j] = segment{}
+			}
+		}
+		space.earlyStreams[pn] = extra
 	}
 	n := 0
 	for _, p := range space.retry[:space.retries] {

@@ -116,25 +116,35 @@ func TestEarlyDataAcceptanceAndReplay(t *testing.T) {
 			if !p.client.EarlyReady() || p.client.Ready() {
 				t.Fatal("resumed client could not queue a request before 1-RTT")
 			}
-			id, err := p.client.OpenStream()
-			if err != nil {
-				t.Fatal(err)
-			}
-			request := []byte("GET /early\r\n")
-			if _, err := p.client.Write(id, request, true); err != nil {
-				t.Fatal(err)
+			requests := []string{"GET /early\r\n", "GET /another\r\n"}
+			for i, request := range requests {
+				id, err := p.client.OpenStream()
+				if err != nil || id != uint64(i)*4 {
+					t.Fatalf("opened stream %d: %v", id, err)
+				}
+				if _, err := p.client.Write(id, []byte(request), true); err != nil {
+					t.Fatal(err)
+				}
 			}
 			p.sendClient()
+			if s := &p.client.spaces[2]; s.active != 1 || len(s.earlyStreams) != 1 {
+				t.Fatal("expected both requests in one early packet")
+			}
 			for p.server = range p.endpoint.Connections() {
 			}
 			if p.server == nil || p.server.Ready() || p.server.SessionInfo().EarlyData == reject {
 				t.Fatal("unexpected server early packet acceptance")
 			}
 			finishFeatureHandshake(p)
-			var out [32]byte
-			n, fin := p.server.Read(id, out[:])
-			if !fin || !bytes.Equal(request, out[:n]) {
-				t.Fatalf("server got %q, FIN=%t", out[:n], fin)
+			if len(p.client.spaces[2].earlyStreams) != 0 {
+				t.Fatal("retired early packet still tracked")
+			}
+			for i, request := range requests {
+				var out [32]byte
+				n, fin := p.server.Read(uint64(i)*4, out[:])
+				if !fin || string(out[:n]) != request {
+					t.Fatalf("server got %q, FIN=%t, want %q", out[:n], fin, request)
+				}
 			}
 			for _, c := range []*Conn{p.client, p.server} {
 				got := c.SessionInfo()
@@ -147,24 +157,21 @@ func TestEarlyDataAcceptanceAndReplay(t *testing.T) {
 }
 
 func TestEarlyDataReplayFitsOneRTTBudget(t *testing.T) {
-	if got := earlyDataReplayPayload(t, 0, 3); got > 5000 {
+	if got := earlyDataReplayPayload(t, 0, true, func(packet int) bool { return packet == 2 }); got > 5000 {
 		t.Fatalf("client sent %d bytes of 1-RTT payload across both connections, want at most 5000", got)
 	}
 }
 
 func TestShortEarlyRequestsWithDelayedPeerFeedback(t *testing.T) {
 	for _, scenario := range []struct {
-		name     string
-		replayed int
+		name      string
+		dropEarly func(int) bool
 	}{
-		{"quic-go", 3},
-		{"quinn", 6},
+		{"one packet lost", func(packet int) bool { return packet == 2 }},
+		{"two packets lost", func(packet int) bool { return packet == 2 || packet == 4 }},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
-			// Budget for three lost early requests and, for Quinn, three
-			// additional requests that could not be sent before 1-RTT.
-			// Dropping six early packets exercises the same replay volume.
-			got := earlyDataReplayPayload(t, minInitialSize, scenario.replayed)
+			got := earlyDataReplayPayload(t, minInitialSize, true, scenario.dropEarly)
 			if got > 3500 {
 				t.Fatalf("client sent %d bytes of 1-RTT payload across both connections, want at most 3500", got)
 			}
@@ -172,7 +179,15 @@ func TestShortEarlyRequestsWithDelayedPeerFeedback(t *testing.T) {
 	}
 }
 
-func earlyDataReplayPayload(t *testing.T, pathLimit, replayed int) int {
+func TestEarlyRequestsBeforeServerHandshakeFlight(t *testing.T) {
+	// The first flight has two Initials and a 25-packet bottleneck queue.
+	// Deliver the entire server flight together, including its ACKs.
+	if got := earlyDataReplayPayload(t, minInitialSize, false, func(packet int) bool { return packet > 25 }); got > 5000 {
+		t.Fatalf("client sent %d bytes of 1-RTT payload across both connections, want at most 5000", got)
+	}
+}
+
+func earlyDataReplayPayload(t *testing.T, pathLimit int, separateInitialACK bool, dropEarly func(int) bool) int {
 	t.Helper()
 	client, server := featureConfigs(t)
 	client.EnableSessions, client.AllowEarlyData = true, true
@@ -184,7 +199,7 @@ func earlyDataReplayPayload(t *testing.T, pathLimit, replayed int) int {
 	client.MaxStreamBytes, server.MaxStreamBytes = 4096, 4096
 
 	oneRTTBytes := 0
-	earlyPackets := 0
+	earlyPackets, dropped := 0, 0
 	observe := func(p *corePair, loseEarly bool) {
 		p.drop = func(fromClient bool, d Datagram) bool {
 			if !fromClient {
@@ -196,7 +211,10 @@ func earlyDataReplayPayload(t *testing.T, pathLimit, replayed int) int {
 				oneRTTBytes += len(d.Data) - 1 - p.client.remoteLen - 4
 			} else if loseEarly && packetKind(d.Data[0], Version1) == 1 {
 				earlyPackets++
-				return earlyPackets >= 26 && earlyPackets < 26+replayed
+				if dropEarly(earlyPackets) {
+					dropped++
+					return true
+				}
 			}
 			return false
 		}
@@ -217,16 +235,25 @@ func earlyDataReplayPayload(t *testing.T, pathLimit, replayed int) int {
 			}
 		}
 		if p.client.EarlyReady() {
-			// Deliver the server's first Initial ACK before its Handshake
-			// flight, leaving time to send more early data with the new credit.
 			p.sendClient()
-			p.prepare()
 			p.now += 25e6
-			if p.endpoint.Send(p.now, p.addressed[:1]) != 1 {
-				t.Fatal("missing server Initial")
-			}
-			if err := p.client.Receive(p.now, []Datagram{p.addressed[0].Datagram}); err != nil {
-				t.Fatal(err)
+			if separateInitialACK {
+				// Deliver the server's first Initial ACK before its Handshake
+				// flight, leaving time to send more early data with the new credit.
+				p.prepare()
+				if p.endpoint.Send(p.now, p.addressed[:1]) != 1 {
+					t.Fatal("missing server Initial")
+				}
+				if err := p.client.Receive(p.now, []Datagram{p.addressed[0].Datagram}); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				sent := p.client.dataSent / uint64(len(request))
+				t.Logf("first flight sent %d requests in %d early packets", sent, earlyPackets)
+				if sent < 32 || earlyPackets > 25 {
+					t.Fatal("expected at least 32 early requests within the queue capacity")
+				}
+				p.sendServer()
 			}
 		}
 		finishFeatureHandshake(p)
@@ -255,8 +282,11 @@ func earlyDataReplayPayload(t *testing.T, pathLimit, replayed int) int {
 	}
 	observe(resumed, true)
 	transfer(resumed, 39)
-	if earlyPackets != 39 || !resumed.server.SessionInfo().EarlyData {
+	if earlyPackets == 0 || !resumed.server.SessionInfo().EarlyData {
 		t.Fatalf("sent %d early packets, server accepted=%t", earlyPackets, resumed.server.SessionInfo().EarlyData)
+	}
+	if separateInitialACK && dropped == 0 {
+		t.Fatal("no early data loss exercised")
 	}
 	t.Logf("client sent %d bytes of 1-RTT payload across both connections", oneRTTBytes)
 	return oneRTTBytes
