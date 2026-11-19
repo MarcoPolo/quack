@@ -9,8 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
-	"net/netip"
+	"os/exec"
 	"testing"
 	"time"
 
@@ -21,92 +20,142 @@ func TestLoopback(t *testing.T) {
 	if testing.Short() {
 		t.Skip("uses real loopback UDP sockets")
 	}
-	for _, server := range []string{mQuic, quicGo} {
-		for _, client := range []string{mQuic, quicGo} {
+	_, quiclyErr := exec.LookPath(quiclyBinary())
+	for _, server := range []string{mQuic, quicGo, quicly} {
+		for _, client := range []string{mQuic, quicGo, quicly} {
 			t.Run(client+"_to_"+server, func(t *testing.T) {
+				if (server == quicly || client == quicly) && quiclyErr != nil {
+					t.Skipf("quicly CLI unavailable (%v). Set QUICLY_BIN to enable", quiclyErr)
+				}
 				smokePair(t, client, server)
 			})
 		}
 	}
 }
 
+// Each call to json.Encoder.Encode writes one complete record.
+type sampleWriter chan []byte
+
+func (w sampleWriter) Write(p []byte) (int, error) {
+	select {
+	case w <- bytes.Clone(p):
+		return len(p), nil
+	default:
+		return 0, errors.New("too many server samples")
+	}
+}
+
+func receiveSample(t *testing.T, ctx context.Context, samples sampleWriter, dest any) {
+	t.Helper()
+	select {
+	case record, ok := <-samples:
+		if !ok {
+			t.Fatal("server exited before reporting a sample")
+		}
+		if err := json.Unmarshal(record, dest); err != nil {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for server sample")
+	}
+}
+
 func smokePair(t *testing.T, client, server string) {
 	t.Helper()
-	const size, runs = 1 << 20, 2
+	const runs = 2
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-	defer cancel()
-	tlsConfig, err := serverTLS("", "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	sock, err := listenUDP(netip.MustParseAddrPort("127.0.0.1:0"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer sock.Close()
 	serverDone := make(chan error, 1)
-	serverSamples := make(chan connectionSample, runs)
+	serverSamples := make(sampleWriter, 2*runs+2)
 	go func() {
-		serverDone <- serve(ctx, server, sock, tlsConfig, func(sample any) error {
-			select {
-			case serverSamples <- sample.(connectionSample):
-				return nil
-			default:
-				return errors.New("too many server samples")
-			}
-		})
+		serverDone <- run(ctx, []string{"server", "-impl", server, "-addr", "127.0.0.1:0"}, serverSamples)
+		close(serverSamples)
 	}()
 	defer func() {
 		cancel()
-		if err := <-serverDone; !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+		if err := <-serverDone; err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
 			t.Error(err)
 		}
 	}()
 
-	var out bytes.Buffer
-	addr := sock.LocalAddr().(*net.UDPAddr).AddrPort()
-	args := []string{"client", "-impl", client, "-server", addr.String(), "-size", fmt.Sprint(size), "-n", fmt.Sprint(runs)}
-	if err := run(ctx, args, &out); err != nil {
-		t.Fatal(err)
+	var ready readySample
+	receiveSample(t, ctx, serverSamples, &ready)
+	if ready.Type != "ready" || ready.Impl != server || ready.Addr == "" || (server == quicly && len(ready.Argv) == 0) {
+		t.Fatalf("invalid ready sample: %+v", ready)
 	}
-	dec := json.NewDecoder(&out)
-	for i := 1; i <= runs; i++ {
-		var sample clientSample
-		if err := dec.Decode(&sample); err != nil {
+	for _, workload := range []struct {
+		mode string
+		size uint64
+	}{{"transfer", 1 << 20}, {"handshake", 1}} {
+		var out bytes.Buffer
+		args := []string{"client", "-impl", client, "-server", ready.Addr, "-size", fmt.Sprint(workload.size),
+			"-n", fmt.Sprint(runs), "-mode", workload.mode}
+		if err := run(ctx, args, &out); err != nil {
 			t.Fatal(err)
 		}
-		if sample.Type != "run" || sample.Impl != client || sample.Run != i || sample.Bytes != size ||
-			sample.WallNS < sample.HandshakeNS || sample.HandshakeNS <= 0 || sample.GoodputGbps <= 0 {
-			t.Fatalf("invalid client sample: %+v", sample)
-		}
-		checkSocketSample(t, sample.connectionSample)
-
-		select {
-		case sample := <-serverSamples:
-			if sample.Type != "connection" || sample.Impl != server || sample.Bytes != size {
-				t.Fatalf("invalid server sample: %+v", sample)
+		dec := json.NewDecoder(&out)
+		for i := 1; i <= runs; i++ {
+			var sample clientSample
+			if err := dec.Decode(&sample); err != nil {
+				t.Fatal(err)
 			}
-			checkSocketSample(t, sample)
-		case <-ctx.Done():
-			t.Fatal("timed out waiting for server sample")
+			if sample.Type != "run" || sample.Impl != client || sample.Run != i || sample.Bytes != workload.size ||
+				sample.WallNS <= 0 || sample.GoodputGbps <= 0 {
+				t.Fatalf("invalid client sample: %+v", sample)
+			}
+			if client == quicly && workload.mode == "transfer" {
+				if sample.HandshakeNS != nil {
+					t.Fatalf("unexpected quicly transfer handshake: %+v", sample)
+				}
+			} else if sample.HandshakeNS == nil || *sample.HandshakeNS < 0 || *sample.HandshakeNS > sample.WallNS {
+				t.Fatalf("invalid client handshake: %+v", sample)
+			}
+			if client == quicly {
+				if len(sample.Argv) == 0 || sample.UserNS+sample.SysNS <= 0 {
+					t.Fatalf("invalid quicly client metrics: %+v", sample)
+				}
+			} else {
+				checkSocketSample(t, sample.connectionSample)
+			}
+
+			var served connectionSample
+			receiveSample(t, ctx, serverSamples, &served)
+			if served.Type != "connection" || served.Impl != server {
+				t.Fatalf("invalid server sample: %+v", served)
+			}
+			if server != quicly {
+				if served.Bytes != workload.size {
+					t.Fatalf("server sent %d bytes, want %d", served.Bytes, workload.size)
+				}
+				checkSocketSample(t, served)
+			}
+		}
+		var summary clientSummary
+		if err := dec.Decode(&summary); err != nil {
+			t.Fatal(err)
+		}
+		if summary.Type != "summary" || summary.Impl != client || summary.Runs != runs ||
+			summary.Bytes != workload.size || summary.Goodput.Median <= 0 ||
+			(workload.mode == "handshake" && (summary.Handshake == nil || summary.Handshake.ConnsSec <= 0)) {
+			t.Fatalf("invalid summary: %+v", summary)
+		}
+		if err := dec.Decode(new(json.RawMessage)); !errors.Is(err, io.EOF) {
+			t.Fatalf("expected EOF after the summary, got %v", err)
 		}
 	}
-	var summary clientSummary
-	if err := dec.Decode(&summary); err != nil {
-		t.Fatal(err)
-	}
-	if summary.Type != "summary" || summary.Impl != client || summary.Runs != runs || summary.Bytes != size ||
-		summary.Goodput.Median <= 0 {
-		t.Fatalf("invalid summary: %+v", summary)
-	}
-	if err := dec.Decode(new(json.RawMessage)); !errors.Is(err, io.EOF) {
-		t.Fatalf("expected EOF after the summary, got %v", err)
+	if server == quicly {
+		cancel()
+		var summary quiclyServerSummary
+		receiveSample(t, t.Context(), serverSamples, &summary)
+		if summary.Type != "server_summary" || summary.Impl != server || summary.Connections != 2*runs ||
+			summary.UserNS+summary.SysNS <= 0 {
+			t.Fatalf("invalid quicly server summary: %+v", summary)
+		}
 	}
 }
 
 func checkSocketSample(t *testing.T, sample connectionSample) {
 	t.Helper()
-	if sample.UserNS < 0 || sample.SysNS < 0 || sample.IPv4MTUDiscover == nil ||
+	if sample.UserNS < 0 || sample.SysNS < 0 || sample.SocketSample == nil || sample.IPv4MTUDiscover == nil ||
 		*sample.IPv4MTUDiscover != unix.IP_PMTUDISC_PROBE ||
 		sample.UDPPayloadCeiling < 1200 || sample.ReceiveBuffer <= 0 || sample.SendBuffer <= 0 {
 		t.Fatalf("invalid socket or CPU sample: %+v", sample)
@@ -118,7 +167,7 @@ func checkSocketSample(t *testing.T, sample connectionSample) {
 		if sample.Sender == nil || sample.Sender.PeakCwnd <= 0 || sample.Sender.PeakBytesInFlight <= 0 {
 			t.Fatalf("missing m-quic sender stats: %+v", sample.Sender)
 		}
-		if sample.Type == "connection" && sample.GSO && sample.Sender.GSOBatches == 0 {
+		if sample.Type == "connection" && sample.Bytes >= 1<<20 && sample.GSO && sample.Sender.GSOBatches == 0 {
 			t.Fatal("missing server GSO batches")
 		}
 	}

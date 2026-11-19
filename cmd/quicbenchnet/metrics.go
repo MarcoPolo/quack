@@ -7,6 +7,7 @@ import (
 	"math"
 	"net"
 	"slices"
+	"syscall"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -26,11 +27,15 @@ func processCPU() (cpuTime, error) {
 	return cpuTime{UserNS: usage.Utime.Nano(), SysNS: usage.Stime.Nano()}, err
 }
 
+func childCPU(usage *syscall.Rusage) cpuTime {
+	return cpuTime{UserNS: usage.Utime.Nano(), SysNS: usage.Stime.Nano()}
+}
+
 func (end cpuTime) since(start cpuTime) cpuTime {
 	return cpuTime{UserNS: end.UserNS - start.UserNS, SysNS: end.SysNS - start.SysNS}
 }
 
-type socketSample struct {
+type SocketSample struct {
 	GSO               bool `json:"gso"`
 	GRO               bool `json:"gro"`
 	ECN               bool `json:"ecn"` // socket receives IP ECN bits
@@ -41,8 +46,8 @@ type socketSample struct {
 	SendBuffer        int  `json:"so_sndbuf_bytes"`
 }
 
-func socketMetrics(sock *net.UDPConn, gso, gro bool, ceiling int) (socketSample, error) {
-	sample := socketSample{GSO: gso, GRO: gro, UDPPayloadCeiling: ceiling}
+func socketMetrics(sock *net.UDPConn, gso, gro bool, ceiling int) (SocketSample, error) {
+	sample := SocketSample{GSO: gso, GRO: gro, UDPPayloadCeiling: ceiling}
 	raw, err := sock.SyscallConn()
 	if err != nil {
 		return sample, err
@@ -72,9 +77,10 @@ func socketMetrics(sock *net.UDPConn, gso, gro bool, ceiling int) (socketSample,
 }
 
 type readySample struct {
-	Type string `json:"type"`
-	Impl string `json:"impl"`
-	Addr string `json:"addr"`
+	Type string   `json:"type"`
+	Impl string   `json:"impl"`
+	Addr string   `json:"addr"`
+	Argv []string `json:"argv,omitempty"`
 }
 
 type connectionSample struct {
@@ -84,7 +90,7 @@ type connectionSample struct {
 	PLPMTU int           `json:"plpmtu_bytes,omitempty"`
 	Sender *senderSample `json:"sender,omitempty"`
 	cpuTime
-	socketSample
+	*SocketSample
 }
 
 type senderSample struct {
@@ -95,18 +101,20 @@ type senderSample struct {
 
 type clientSample struct {
 	connectionSample
-	Run         int     `json:"run"`
-	Mode        string  `json:"mode"`
-	WallNS      int64   `json:"wall_ns"`
-	HandshakeNS int64   `json:"handshake_ns"`
-	GoodputGbps float64 `json:"goodput_gbit_s"`
+	Run         int      `json:"run"`
+	Mode        string   `json:"mode"`
+	WallNS      int64    `json:"wall_ns"`
+	HandshakeNS *int64   `json:"handshake_ns,omitempty"`
+	GoodputGbps float64  `json:"goodput_gbit_s"`
+	Argv        []string `json:"argv,omitempty"`
 }
 
 type distribution struct {
-	Median float64 `json:"median"`
-	Min    float64 `json:"min"`
-	Max    float64 `json:"max"`
-	Stddev float64 `json:"stddev"`
+	Median   float64 `json:"median"`
+	Min      float64 `json:"min"`
+	Max      float64 `json:"max"`
+	Stddev   float64 `json:"stddev"`
+	Variance float64 `json:"variance"`
 }
 
 type clientSummary struct {
@@ -139,7 +147,10 @@ func summarize(samples []clientSample, elapsed time.Duration) clientSummary {
 	sys := make([]float64, len(samples))
 	var sum float64
 	for i, s := range samples {
-		goodput[i], handshake[i] = s.GoodputGbps, float64(s.HandshakeNS)
+		goodput[i] = s.GoodputGbps
+		if s.HandshakeNS != nil {
+			handshake[i] = float64(*s.HandshakeNS)
+		}
 		user[i], sys[i] = float64(s.UserNS), float64(s.SysNS)
 		sum += s.GoodputGbps
 	}
@@ -152,9 +163,10 @@ func summarize(samples []clientSample, elapsed time.Duration) clientSummary {
 	slices.Sort(user)
 	slices.Sort(sys)
 	n := len(samples)
+	variance := squares / float64(n)
 	summary := clientSummary{
 		Type: "summary", Impl: samples[0].Impl, Mode: samples[0].Mode, Bytes: samples[0].Bytes, Runs: n,
-		Goodput:         distribution{Median: median(goodput), Min: goodput[0], Max: goodput[n-1], Stddev: math.Sqrt(squares / float64(n))},
+		Goodput:         distribution{Median: median(goodput), Min: goodput[0], Max: goodput[n-1], Stddev: math.Sqrt(variance), Variance: variance},
 		MedianCPUUserNS: median(user), MedianCPUSysNS: median(sys),
 	}
 	if summary.Mode == "handshake" {

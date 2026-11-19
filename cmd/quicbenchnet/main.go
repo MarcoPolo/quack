@@ -5,7 +5,8 @@ package main
 
 import (
 	"context"
-	"crypto/ed25519"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
@@ -29,6 +30,7 @@ import (
 const (
 	mQuic   = "m-quic"
 	quicGo  = "quic-go"
+	quicly  = "quicly"
 	timeout = 120 * time.Second
 )
 
@@ -52,7 +54,8 @@ func serverTLS(certPath, keyPath string) (*tls.Config, error) {
 			return nil, err
 		}
 	} else {
-		pub, key, err := ed25519.GenerateKey(rand.Reader)
+		// The reference quicly CLI offers ECDSA and RSA signatures.
+		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 		if err != nil {
 			return nil, err
 		}
@@ -61,7 +64,7 @@ func serverTLS(certPath, keyPath string) (*tls.Config, error) {
 			SerialNumber: big.NewInt(1), NotBefore: now.Add(-time.Minute), NotAfter: now.Add(24 * time.Hour),
 			KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 		}
-		der, err := x509.CreateCertificate(rand.Reader, leaf, leaf, pub, key)
+		der, err := x509.CreateCertificate(rand.Reader, leaf, leaf, &key.PublicKey, key)
 		if err != nil {
 			return nil, err
 		}
@@ -75,7 +78,8 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 		return errors.New("usage: quicbenchnet server|client [flags]")
 	}
 	flags := flag.NewFlagSet(args[0], flag.ContinueOnError)
-	impl := flags.String("impl", mQuic, "m-quic or quic-go")
+	impl := flags.String("impl", mQuic, "m-quic, quicly, or quic-go")
+	quiclyBin := flags.String("quicly-bin", quiclyBinary(), "quicly CLI path (default from QUICLY_BIN or PATH)")
 	report := json.NewEncoder(out)
 
 	if args[0] == "server" {
@@ -89,11 +93,15 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 		if err != nil {
 			return err
 		}
+		addr = netip.AddrPortFrom(addr.Addr().Unmap(), addr.Port())
+		if *impl == quicly {
+			return serveQuicly(ctx, *quiclyBin, addr, *certPath, *keyPath, report.Encode)
+		}
 		tlsConfig, err := serverTLS(*certPath, *keyPath)
 		if err != nil {
 			return err
 		}
-		sock, err := listenUDP(netip.AddrPortFrom(addr.Addr().Unmap(), addr.Port()))
+		sock, err := listenUDP(addr)
 		if err != nil {
 			return err
 		}
@@ -132,7 +140,7 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 	if *runs < 1 {
 		return errors.New("-n must be positive")
 	}
-	return runClient(ctx, *impl, peer, *size, *runs, *mode, report.Encode)
+	return runClient(ctx, *impl, *quiclyBin, peer, *size, *runs, *mode, report.Encode)
 }
 
 func parseFlags(flags *flag.FlagSet, args []string, impl *string) error {
@@ -142,7 +150,7 @@ func parseFlags(flags *flag.FlagSet, args []string, impl *string) error {
 	if flags.NArg() != 0 {
 		return fmt.Errorf("unexpected arguments %q", flags.Args())
 	}
-	if *impl != mQuic && *impl != quicGo {
+	if *impl != mQuic && *impl != quicGo && *impl != quicly {
 		return fmt.Errorf("unknown implementation %q", *impl)
 	}
 	return nil

@@ -53,7 +53,8 @@ func serveMQuic(ctx context.Context, sock *net.UDPConn, tlsConfig *tls.Config, r
 			}
 		} else if start, seen := starts[e.ID]; seen {
 			delete(starts, e.ID)
-			if e.Streams > 0 && e.PeerClose != nil && e.PeerClose.Application && e.PeerClose.Code == 0 {
+			// quicly closes with transport NO_ERROR after its download.
+			if e.Streams > 0 && e.PeerClose != nil && e.PeerClose.Code == 0 {
 				sample := connectionSample{Impl: mQuic, Bytes: e.BytesServed, PLPMTU: e.PLPMTU,
 					Sender: &senderSample{e.Sender, e.Recovery, e.SocketSend}}
 				reportErr = reportServer(report, sock, start, sample, e.Socket.GSO, e.Socket.GRO, quic.DatagramSize)
@@ -135,7 +136,12 @@ func respondQuicGo(ctx context.Context, conn *qgo.Conn) (int64, error) {
 	if err := stream.Close(); err != nil {
 		return 0, err
 	}
-	return size, benchworker.WaitForPeerClose(ctx, conn)
+	err = benchworker.WaitForPeerClose(ctx, conn)
+	var close *qgo.TransportError
+	if errors.As(err, &close) && close.Remote && close.ErrorCode == qgo.NoError {
+		err = nil
+	}
+	return size, err
 }
 
 func reportServer(report func(any) error, sock *net.UDPConn, start cpuTime, sample connectionSample, gso, gro bool, ceiling int) error {
@@ -147,7 +153,7 @@ func reportServer(report func(any) error, sock *net.UDPConn, start cpuTime, samp
 	if err != nil {
 		return err
 	}
-	sample.Type, sample.cpuTime, sample.socketSample = "connection", end.since(start), socket
+	sample.Type, sample.cpuTime, sample.SocketSample = "connection", end.since(start), &socket
 	return report(sample)
 }
 
@@ -177,7 +183,8 @@ func (d *download) finish() error {
 	}
 	d.sample.Bytes = uint64(d.bytes)
 	d.sample.WallNS = wall.Nanoseconds()
-	d.sample.HandshakeNS = d.handshake.Sub(d.start).Nanoseconds()
+	handshake := d.handshake.Sub(d.start).Nanoseconds()
+	d.sample.HandshakeNS = &handshake
 	d.sample.GoodputGbps = float64(d.bytes) * 8 / float64(d.sample.WallNS)
 	d.sample.cpuTime = end.since(d.startCPU)
 	return nil
@@ -187,12 +194,22 @@ func (*download) Begin(udp.Call) {}
 func (*download) End(udp.Call)   {}
 func (d *download) Established() { d.handshake = time.Now() }
 
-func runClient(ctx context.Context, impl string, peer netip.AddrPort, size int64, runs int, mode string, report func(any) error) error {
+func runClient(ctx context.Context, impl, quiclyBin string, peer netip.AddrPort, size int64, runs int, mode string, report func(any) error) error {
+	fetchRun := func(ctx context.Context) (clientSample, error) {
+		return fetchQuicly(ctx, quiclyBin, peer, size, mode)
+	}
+	if impl != quicly {
+		tlsConfig := &tls.Config{NextProtos: []string{hq.ALPN}, InsecureSkipVerify: true}
+		fetchRun = func(ctx context.Context) (clientSample, error) {
+			return fetch(ctx, impl, peer, size, tlsConfig)
+		}
+	}
 	samples := make([]clientSample, 0, runs)
-	tlsConfig := &tls.Config{NextProtos: []string{hq.ALPN}, InsecureSkipVerify: true}
 	start := time.Now()
 	for i := 1; i <= runs; i++ {
-		sample, err := fetch(ctx, impl, peer, size, tlsConfig)
+		runCtx, cancel := context.WithTimeout(ctx, timeout)
+		sample, err := fetchRun(runCtx)
+		cancel()
 		if err != nil {
 			var close *quic.PeerClose
 			if errors.As(err, &close) {
@@ -210,8 +227,6 @@ func runClient(ctx context.Context, impl string, peer netip.AddrPort, size int64
 }
 
 func fetch(ctx context.Context, impl string, peer netip.AddrPort, size int64, tlsConfig *tls.Config) (clientSample, error) {
-	ctx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
 	local := netip.IPv6Unspecified()
 	if peer.Addr().Is4() {
 		local = netip.IPv4Unspecified()
@@ -244,7 +259,8 @@ func fetch(ctx context.Context, impl string, peer netip.AddrPort, size int64, tl
 	if err != nil {
 		return clientSample{}, err
 	}
-	d.sample.socketSample, err = socketMetrics(sock, gso, gro, ceiling)
+	socket, err := socketMetrics(sock, gso, gro, ceiling)
+	d.sample.SocketSample = &socket
 	return d.sample, err
 }
 
