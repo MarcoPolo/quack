@@ -135,7 +135,7 @@ func (e *Endpoint) destination(d AddressedDatagram) (*Conn, initialRoute, bool) 
 	if i, ok := e.initials[key]; ok {
 		return e.slots[i].conn, key, false
 	}
-	if kind != 0 || len(b) < minInitialSize {
+	if kind != 0 || b[0]&0x40 == 0 || len(b) < minInitialSize {
 		return nil, initialRoute{}, false
 	}
 	return nil, key, true

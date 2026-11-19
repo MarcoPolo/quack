@@ -86,7 +86,7 @@ func (c *Conn) receivePacket(b []byte, ecn ECN, receivedAt Time) (int, bool, uin
 		case 2:
 			i = 1
 		case 3:
-			if version == c.versions.original && version == c.versions.current {
+			if b[0]&0x40 != 0 && version == c.versions.original && version == c.versions.current {
 				return 0, false, 0, c.receiveRetry(b, dst, src, off)
 			}
 			return 0, false, 0, nil
@@ -106,8 +106,11 @@ func (c *Conn) receivePacket(b []byte, ecn ECN, receivedAt Time) (int, bool, uin
 		}
 		off = len(b) - len(r.b)
 		end = off + int(n)
+		if b[0]&0x40 == 0 {
+			return end, false, 0, nil
+		}
 	} else {
-		if len(b) < off {
+		if b[0]&0x40 == 0 || len(b) < off {
 			return 0, false, 0, nil
 		}
 		if c.server || c.localLen != 8 {
