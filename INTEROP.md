@@ -30,31 +30,36 @@ Logs are under `/workspace/quic-logs/qir` in `head-932b6ba-srv.txt`, `head-932b6
 
 ## Known failures
 
-### Quinn client handshake corruption (C1)
+### verify6 at `3f2d754`
 
-Two failures were observed with 30% corruption in each direction.
+The Go build, vet, tests, race tests, allocation tests, and 20 runs of `simtest` passed. `interop/run-local.sh` passed all supported cells with quic-go v0.65.0, Quinn 0.11.4, and quicly `e3aa7e94`.
 
-- **Lost ACK feedback.** Quinn 0.11.4 lost its first 1-RTT request in packet 0 and all four standalone server ACK_ECN packets on `359c518` and `135f2b9`. Six server packets arrived carrying PMTU probes or HANDSHAKE_DONE alone. Quinn's PTO probes repeated NEW_CONNECTION_ID until the idle timeout. Commit `7b35c46` piggybacks unconfirmed ACK ranges on outgoing packets in the same packet number space and retires those ranges when the peer acknowledges a carrier. The sans-I/O and simulated socket tests drop standalone ACKs and verify request recovery through surviving packets. [RFC 9000 §13.2.4](https://www.rfc-editor.org/rfc/rfc9000.html#section-13.2.4)
-- **1-RTT before client Finished.** The capture shows Quinn's request in 1-RTT packet 0 (STREAM 0 with FIN) and a separate NEW_CONNECTION_ID reaching the server at 7.39 s. Corruption delayed the client Finished until 32.29 s. The server discarded both early packets before it had the 1-RTT read key, then sent HANDSHAKE_DONE without acknowledging the request. Quinn's PTO probes repeated NEW_CONNECTION_ID until the idle timeout. Commit `152d7ea` buffers up to four Handshake or 1-RTT packets and replays them when their read keys are available. The server processes 1-RTT only after TLS completes. The sans-I/O and simulated socket tests drop three client Finished packets and verify a response without retransmitting the request. A client-side test verifies an early response and Handshake packets arriving before their keys. [RFC 9001 §5.7](https://www.rfc-editor.org/rfc/rfc9001.html#section-5.7)
+The quic-interop-runner matrix paired the m-quic server with m-quic, quic-go, Quinn, and quicly on VM2, and the m-quic client with quic-go, Quinn, and quicly on VM1. CM was unsupported (`?`) in every pairing. The runner reported four failed cells and passed every other supported cell.
 
-### Server handshake loss (L1) at `c7a89fd`
+- **PEER · Quinn client → m-quic, V2.** The runner reports a failure because the Quinn interop image lacks v2 support.
+- **PEER · Quinn client → m-quic, L1.** The coalesced client Finished and 1-RTT STREAM request were lost (`srv-3f2d754` / `slc-3f2d754-1`, port 35137). Quinn retransmitted Finished and confirmed the handshake. Its 1-RTT PTO probes (packets 5–10 at 8.1, 15.0, and 28.9 s) carried only `NEW_CONNECTION_ID`, leaving the request unrecovered as the PTO backed off exponentially. Quinn's packets 1–4 were ACK-only, so m-quic sent no standalone ACK to trigger packet-threshold loss detection for packet 0. A possible m-quic mitigation is to carry ACK ranges for received ACK-only 1-RTT packets on PING or PMTU probes, as `4dd452b` and `5052eda` do in Handshake and Initial. [RFC 9000 §13.2.1](https://www.rfc-editor.org/rfc/rfc9000.html#section-13.2.1)
+- **PEER · m-quic → Quinn server, C1.** Every Initial carrying ServerHello was corrupted (coalesced packet 1 and packets 4 and 6 in `cli-3f2d754/quinn_m-quic`, port 40893). After about 41.3 s, Quinn sent only Handshake PTO probes, which the client could not decrypt. Quinn stopped sending Initial ACKs and retransmitting ServerHello even though m-quic's Initial retransmissions carried ACK ranges (`5052eda`).
+- **PEER / RUNNER · m-quic → quic-go server, C1.** The runner reported `Expected 50 handshakes. Got: 51` (`cli-3f2d754/quic-go_m-quic`, port 49842). quic-go sent only ACK-only Initials under SCID `ad66d2ea`. About 7 s later, a retransmitted ClientHello with the same client DCID `2e9ef230ddbc5f63` created a second server connection under SCID `fea067b6`. The client completed on the second connection. The runner counts distinct server Initial SCIDs, so it counted both.
 
-Each peer completed 49 of 50 connections at approximately 30% loss in each direction. Both pairs passed one earlier run at `135f2b9`, which also probed one space per PTO and skipped piggybacking when it had received only ACK-only Handshake packets.
+The three L1/C1 reruns per peer pairing are recorded in `~/work/logs/verify6-3f2d754-vm2.txt` (server) and `~/work/logs/verify6-3f2d754-vm1.txt` (client).
 
-- **m-quic recovery · quicly client, port 47507.** Initial packets 0, 2 and 4 carried ServerHello and were all dropped. ACKs of Initial packets 1, 3 and 6 exposed those losses through the time threshold. After the third loss, outstanding Handshake copies filled the congestion window enough to block the queued Initial retransmission. Subsequent PTOs sent only Handshake CRYPTO, which the client could not decrypt without ServerHello. Commit `733b451` probes both spaces when both have outstanding or queued retransmission data. The deterministic test covers both an Initial in flight and a queued Initial blocked by the congestion window. [RFC 9002 §6.2.4](https://www.rfc-editor.org/rfc/rfc9002.html#section-6.2.4)
-- **Quinn PTO backoff and m-quic ACK feedback · Quinn client, port 34307.** The client Finished in Handshake packet 0 was dropped. The server deferred the received 1-RTT request and later received ACK-only Handshake packets 2 and 4. Its remaining Handshake transmissions carried CRYPTO without ACK ranges, so Quinn had no Handshake loss feedback. After four Initial PTOs and a first RTT sample of about 1.03 s, Quinn's estimated Handshake PTO was about 49.6 s after Finished, beyond its 30 s idle timeout. Commit `4dd452b` piggybacks received ACK-only ranges on outgoing Handshake packets. The deterministic test recovers Finished through client loss detection before a client PTO. [RFC 9000 §13.2.1](https://www.rfc-editor.org/rfc/rfc9000.html#section-13.2.1) · [RFC 9002 §6.2.1](https://www.rfc-editor.org/rfc/rfc9002.html#section-6.2.1)
+| Client → server | L1 pass / fail | C1 pass / fail |
+| --- | --- | --- |
+| quic-go → m-quic | 2 / 1 | 3 / 0 |
+| Quinn → m-quic | 1 / 2 | 3 / 0 |
+| quicly → m-quic | 3 / 0 | 3 / 0 |
+| m-quic → quic-go | 3 / 0 | 3 / 0 |
+| m-quic → Quinn | 3 / 0 | 1 / 2 |
+| m-quic → quicly | 3 / 0 | 3 / 0 |
 
-The saved captures and packet-by-packet analysis are on the benchmark VM under `~/work/qir/srv-c7a89fd/` and `~/work/logs/l1-analysis.md`. Both fixes passed local tests. Official runner results above are from the original images.
+The quic-go client L1 miss in VM2 run 3 was a loss timeout (`slc-3f2d754-3`, port 46127). The simulator dropped all three retransmissions of the last two missing ServerHello bytes. quic-go timed out on connection 44 and exited, and the runner reported `Expected 50 handshakes. Got: 44`.
 
-### quic-go client handshake loss and corruption at `8a9accf`
+### Handshake loss and corruption verification history
 
-The VM2 runner completed 7 of 50 handshakes in L1 and 18 of 50 in C1. In both captures the X25519MLKEM768 ServerHello spanned two Initial packets carrying 1,125 and 53 bytes of CRYPTO. On L1 port 56425 the client missed both packets, and each server PTO sent just one slice alongside a separate Handshake datagram. On C1 port 50370 the first PTO delivered the leading slice, and the later probe carrying the tail failed to reach the client as authenticated CRYPTO. Both clients timed out before obtaining the Handshake read keys.
-
-Commit `e696391` shares the two PTO datagrams across Initial and Handshake, packs missing Initial CRYPTO first, and coalesces Handshake CRYPTO where it fits. The deterministic X25519MLKEM768 test drops the first flight and confirms the handshake after one PTO round. The historical three-run comparison is in `~/work/logs/qgl1.txt`. The fix was verified with local tests. [RFC 9002 §6.2.4](https://www.rfc-editor.org/rfc/rfc9002.html#section-6.2.4)
-
-### m-quic client handshake corruption (C1) against quic-go at `8a9accf`
-
-On client port 38850, quic-go's ServerHello and its Initial retransmissions were lost. The server eventually probed only in Handshake and answered the client's Initial probes with standalone ACKs. The client's Initial PINGs omitted ACKs for those packets, leaving quic-go without the Initial packet numbers it needed to detect the loss. m-quic now includes received ACK-only ranges on outgoing Initial packets as it does in Handshake. The deterministic test verifies that an Initial PING probe acknowledges the server's standalone ACKs and exposes the missing ServerHello. [RFC 9000 §13.2.1](https://www.rfc-editor.org/rfc/rfc9000.html#section-13.2.1) · [RFC 9000 §13.2.4](https://www.rfc-editor.org/rfc/rfc9000.html#section-13.2.4)
+- Earlier Quinn client C1 runs exposed two m-quic recovery gaps. `7b35c46` repeats unconfirmed ACK ranges on outgoing packets so loss feedback can survive dropped standalone ACKs. `152d7ea` buffers up to four Handshake or 1-RTT packets until their read keys are available, covering 1-RTT requests that arrive before a delayed Finished. Earlier C1 runs also hit peer-side Quinn Initial/Finished PTO backoff beyond the idle timeout. [RFC 9000 §13.2.4](https://www.rfc-editor.org/rfc/rfc9000.html#section-13.2.4) · [RFC 9001 §5.7](https://www.rfc-editor.org/rfc/rfc9001.html#section-5.7)
+- The Quinn and quicly clients each completed 49 of 50 L1 connections at `c7a89fd` and passed L1 and C1 at `8a9accf`. `733b451` fixed the quicly stall by probing both Initial and Handshake when both have outstanding or queued data. `4dd452b` fixed the Quinn stall by carrying ACK-only ranges on Handshake probes, exposing a lost client Finished before Quinn's backed-off PTO. Captures and analysis are in `~/work/qir/srv-c7a89fd/` and `~/work/logs/l1-analysis.md`. [RFC 9002 §6.2.4](https://www.rfc-editor.org/rfc/rfc9002.html#section-6.2.4)
+- With quic-go as client at `8a9accf`, the runner completed 7 of 50 L1 and 18 of 50 C1 handshakes. `e696391` fixed the fragmented X25519MLKEM768 ServerHello regression by prioritizing missing Initial CRYPTO across both PTO datagrams and coalescing Handshake CRYPTO where it fits. The three-run comparison is in `~/work/logs/qgl1.txt`.
+- With quic-go as server at `8a9accf`, lost ServerHello retransmissions left quic-go probing in Handshake and sending standalone Initial ACKs. `5052eda` added ACK-only ranges to m-quic's Initial probes, giving quic-go the feedback needed to detect the losses.
 
 ## Run locally
 
