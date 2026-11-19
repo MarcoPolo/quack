@@ -67,8 +67,13 @@ type Config struct {
 	// EnableSessions enables TLS tickets. Configure a client session cache and
 	// provision stable server TLS ticket keys across accepted connections.
 	EnableSessions bool
-	// AllowEarlyData opts into replayable 0-RTT. Use only for replay-safe work.
+	// AllowEarlyData enables 0-RTT with single-use tickets on servers.
+	// Clients must send only replay-safe work.
 	AllowEarlyData bool
+	// EarlyDataReplayCache optionally shares server 0-RTT tickets across
+	// listeners. By default each Endpoint has its own cache, and standalone
+	// NewServer connections share a process-wide cache.
+	EarlyDataReplayCache *EarlyDataReplayCache
 	// StreamSlots defaults to MaxConcurrentStreams and can be raised to 64.
 	StreamSlots int
 	// MaxUDPPayloadSize defaults to DatagramSize.
@@ -226,6 +231,7 @@ type Conn struct {
 	keyUpdatePing                                            bool
 	authFailures, integrityLimit                             uint64
 	sessions, allowEarly, earlyRejected                      bool
+	earlyReplay                                              *EarlyDataReplayCache
 	early                                                    packetKey
 	earlyLimits                                              sessionLimits
 	earlyUntil                                               Time
@@ -345,6 +351,12 @@ func (c *Conn) initConn(cfg Config, dst, src []byte, server bool, slot int, orig
 		c.senderStats = &senderStats{SenderStats: SenderStats{PeakCwnd: c.cwnd}}
 	}
 	c.sessions, c.allowEarly = cfg.EnableSessions, cfg.EnableSessions && cfg.AllowEarlyData
+	if server && c.allowEarly {
+		c.earlyReplay = cfg.EarlyDataReplayCache
+		if c.earlyReplay == nil {
+			c.earlyReplay = &standaloneEarlyDataReplayCache
+		}
+	}
 	if slots := cfg.streamSlots(); slots <= len(c.inlineStreams) {
 		c.streams = c.inlineStreams[:slots]
 	} else {
@@ -595,6 +607,15 @@ func levelIndex(l tls.QUICEncryptionLevel) int {
 var levels = [...]tls.QUICEncryptionLevel{tls.QUICEncryptionLevelInitial, tls.QUICEncryptionLevelHandshake, tls.QUICEncryptionLevelApplication}
 
 func (c *Conn) tlsEvents() error {
+	var reserved earlyDataTicketID
+	defer func() {
+		// TLS emits the early read key in this event drain only after it
+		// validates the binder and accepts 0-RTT. A plain resumption or
+		// a failed handshake before that point leaves the ticket usable.
+		if reserved.serial != 0 {
+			c.earlyReplay.release(reserved)
+		}
+	}()
 	for {
 		e := c.tls.NextEvent()
 		switch e.Kind {
@@ -611,6 +632,7 @@ func (c *Conn) tlsEvents() error {
 					if err := c.early.initVersion(e.Suite, e.Data, c.versions.original); err != nil {
 						return err
 					}
+					reserved = earlyDataTicketID{}
 				}
 				continue
 			}
@@ -658,7 +680,7 @@ func (c *Conn) tlsEvents() error {
 			}
 			c.versions.peerParametersReceived = true
 		case tls.QUICResumeSession:
-			c.resumeSession(e.SessionState)
+			reserved = c.resumeSession(e.SessionState)
 		case tls.QUICStoreSession:
 			e.SessionState.Extra = append(e.SessionState.Extra, c.remoteLimits().encode())
 			if err := c.tls.StoreSession(e.SessionState); err != nil {

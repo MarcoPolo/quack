@@ -49,22 +49,27 @@ func (l sessionLimits) permits(old sessionLimits) bool {
 	return l.data >= old.data && l.stream >= old.stream && l.bidi >= old.bidi
 }
 
-func (c *Conn) resumeSession(s *tls.SessionState) {
+func (c *Conn) resumeSession(s *tls.SessionState) earlyDataTicketID {
 	if !c.allowEarly || !s.EarlyData {
 		s.EarlyData = false
-		return
+		return earlyDataTicketID{}
 	}
 	l, ok := storedLimits(s)
 	if !ok {
 		s.EarlyData = false
-		return
+		return earlyDataTicketID{}
 	}
 	if c.server {
-		s.EarlyData = c.localLimits().permits(l)
-		return
+		var id earlyDataTicketID
+		if c.localLimits().permits(l) {
+			id = c.earlyReplay.reserve(s)
+		}
+		s.EarlyData = id.serial != 0
+		return id
 	}
 	c.earlyLimits = l
 	c.peerData, c.peerStream, c.peerBidi = l.data, l.stream, l.bidi
+	return earlyDataTicketID{}
 }
 
 func (c *Conn) localLimits() sessionLimits {
@@ -106,6 +111,9 @@ func (c *Conn) ticketExtra() [][]byte {
 	extra := [][]byte{c.localLimits().encode()}
 	if c.Version() == Version2 {
 		extra = append(extra, bytes.Clone(v2Ticket))
+	}
+	if c.earlyReplay != nil {
+		extra = append(extra, c.earlyReplay.issue())
 	}
 	return extra
 }

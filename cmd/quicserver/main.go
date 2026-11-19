@@ -26,7 +26,7 @@ func main() {
 	once := flag.Bool("once", false, "exit after one connection")
 	retry := flag.Bool("retry", false, "validate the source address with QUIC Retry")
 	sessions := flag.Bool("sessions", false, "issue TLS session tickets")
-	early := flag.Bool("early-data", false, "accept replayable 0-RTT hq requests and responses")
+	early := flag.Bool("early-data", false, "accept 0-RTT hq requests with single-use tickets")
 	trace := flag.Bool("trace", false, "log interop connection state")
 	chacha := flag.Bool("chacha20", false, "offer only ChaCha20 for TLS 1.3")
 	v2 := flag.Bool("v2", false, "enable QUIC v2 and prefer it in compatible negotiation")

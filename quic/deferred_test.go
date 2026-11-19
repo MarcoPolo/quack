@@ -127,6 +127,7 @@ func TestClientReplaysEarlyResponseAndHandshake(t *testing.T) {
 	client, server := featureConfigs(t)
 	client.EnableSessions, client.AllowEarlyData = true, true
 	server.EnableSessions, server.AllowEarlyData = true, true
+	server.EarlyDataReplayCache = new(EarlyDataReplayCache)
 	client.TLS.ClientSessionCache = tls.NewLRUClientSessionCache(1)
 	server.TLS.SetSessionTicketKeys([][32]byte{{1}})
 	finishFeatureHandshake(newFeaturePair(t, client, server))

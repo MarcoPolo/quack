@@ -13,13 +13,18 @@ import (
 
 func newFeaturePair(t *testing.T, client, server Config) *corePair {
 	t.Helper()
-	p := &corePair{t: t, peer: netip.MustParseAddrPort("127.0.0.1:23456")}
-	var err error
-	p.endpoint, err = NewEndpoint(server, 1)
+	endpoint, err := NewEndpoint(server, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(p.endpoint.Close)
+	t.Cleanup(endpoint.Close)
+	return newFeaturePairOnEndpoint(t, client, endpoint)
+}
+
+func newFeaturePairOnEndpoint(t *testing.T, client Config, endpoint *Endpoint) *corePair {
+	t.Helper()
+	p := &corePair{t: t, endpoint: endpoint, peer: netip.MustParseAddrPort("127.0.0.1:23456")}
+	var err error
 	p.client, err = NewClient(client)
 	if err != nil {
 		t.Fatal(err)
@@ -101,6 +106,7 @@ func TestEarlyDataAcceptanceAndReplay(t *testing.T) {
 			client, server := featureConfigs(t)
 			client.EnableSessions, client.AllowEarlyData = true, true
 			server.EnableSessions, server.AllowEarlyData = true, true
+			server.EarlyDataReplayCache = new(EarlyDataReplayCache)
 			client.TLS.ClientSessionCache = tls.NewLRUClientSessionCache(1)
 			server.TLS.SetSessionTicketKeys([][32]byte{{0xfe}})
 			first := newFeaturePair(t, client, server)
@@ -156,6 +162,100 @@ func TestEarlyDataAcceptanceAndReplay(t *testing.T) {
 	}
 }
 
+func TestEarlyDataTicketReplay(t *testing.T) {
+	client, server := featureConfigs(t)
+	client.EnableSessions, client.AllowEarlyData = true, true
+	server.EnableSessions, server.AllowEarlyData = true, true
+	cache := tls.NewLRUClientSessionCache(1)
+	client.TLS.ClientSessionCache = cache
+	server.TLS.SetSessionTicketKeys([][32]byte{{0xfe}})
+	first := newFeaturePair(t, client, server)
+	finishFeatureHandshake(first)
+	savedTicket := func() *tls.ClientSessionState {
+		t.Helper()
+		ticket, ok := cache.Get("localhost")
+		if !ok {
+			t.Fatal("TLS ticket was not stored")
+		}
+		return ticket
+	}
+
+	resume := func(ticket *tls.ClientSessionState, offerEarly bool) *corePair {
+		t.Helper()
+		first.endpoint.Close()
+		identity, state, err := ticket.ResumptionState()
+		if err != nil {
+			t.Fatal(err)
+		}
+		encoded, err := state.Bytes()
+		if err != nil {
+			t.Fatal(err)
+		}
+		state, err = tls.ParseSessionState(encoded)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cloned, err := tls.NewResumptionState(identity, state)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cache.Put("localhost", cloned)
+		cfg := client
+		cfg.AllowEarlyData = offerEarly
+		return newFeaturePairOnEndpoint(t, cfg, first.endpoint)
+	}
+	checkSession := func(p *corePair, early bool) {
+		t.Helper()
+		for _, c := range []*Conn{p.client, p.server} {
+			if got := c.SessionInfo(); !got.Resumed || got.EarlyData != early {
+				t.Fatalf("server=%t: session %+v, want resumption with EarlyData=%t", c.server, got, early)
+			}
+		}
+	}
+	attemptEarly := func(ticket *tls.ClientSessionState, accept bool) *tls.ClientSessionState {
+		t.Helper()
+		p := resume(ticket, true)
+		if !p.client.EarlyReady() {
+			t.Fatal("client did not offer 0-RTT")
+		}
+		id, err := p.client.OpenStream()
+		if err != nil {
+			t.Fatal(err)
+		}
+		request := []byte("GET /early\r\n")
+		if _, err := p.client.Write(id, request, true); err != nil {
+			t.Fatal(err)
+		}
+		p.sendClient()
+		for p.server = range p.endpoint.Connections() {
+		}
+		if !p.client.SessionInfo().EarlyData || p.server == nil || p.server.Ready() {
+			t.Fatal("client did not send 0-RTT before the handshake completed")
+		}
+		if got := p.server.SessionInfo().EarlyData; got != accept || (p.server.early.aead != nil) != accept {
+			t.Fatalf("server authenticated 0-RTT=%t, want %t", got, accept)
+		}
+		finishFeatureHandshake(p)
+		checkSession(p, accept)
+		if p.client.earlyRejected != !accept {
+			t.Fatalf("client early data rejection=%t, want %t", p.client.earlyRejected, !accept)
+		}
+		var out [32]byte
+		if n, fin := p.server.Read(id, out[:]); !fin || !bytes.Equal(out[:n], request) {
+			t.Fatalf("server read %q, FIN=%t", out[:n], fin)
+		}
+		return savedTicket()
+	}
+
+	ticket := savedTicket()
+	oneRTT := resume(ticket, false)
+	finishFeatureHandshake(oneRTT)
+	checkSession(oneRTT, false)
+	fresh := attemptEarly(ticket, true)
+	attemptEarly(ticket, false)
+	attemptEarly(fresh, true)
+}
+
 func TestEarlyDataReplayFitsOneRTTBudget(t *testing.T) {
 	if got := earlyDataReplayPayload(t, 0, true, func(packet int) bool { return packet == 2 }); got > 5000 {
 		t.Fatalf("client sent %d bytes of 1-RTT payload across both connections, want at most 5000", got)
@@ -192,6 +292,7 @@ func earlyDataReplayPayload(t *testing.T, pathLimit int, separateInitialACK bool
 	client, server := featureConfigs(t)
 	client.EnableSessions, client.AllowEarlyData = true, true
 	server.EnableSessions, server.AllowEarlyData = true, true
+	server.EarlyDataReplayCache = new(EarlyDataReplayCache)
 	client.TLS.ClientSessionCache = tls.NewLRUClientSessionCache(1)
 	server.TLS.SetSessionTicketKeys([][32]byte{{0xfe}})
 	client.StreamSlots, server.StreamSlots = 40, 40

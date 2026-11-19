@@ -51,6 +51,9 @@ func NewEndpoint(cfg Config, maxConnections int) (*Endpoint, error) {
 		(cfg.MaxUDPPayloadSize != 0 && (cfg.MaxUDPPayloadSize < minInitialSize || cfg.MaxUDPPayloadSize > MaxDatagramSize)) {
 		return nil, ErrProtocol
 	}
+	if cfg.EnableSessions && cfg.AllowEarlyData && cfg.EarlyDataReplayCache == nil {
+		cfg.EarlyDataReplayCache = new(EarlyDataReplayCache)
+	}
 	e := &Endpoint{
 		config:   cfg,
 		slots:    make([]endpointConn, maxConnections),
