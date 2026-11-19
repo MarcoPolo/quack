@@ -9,7 +9,7 @@ The harness adapts two details in the pinned dependency.
 - `SimConn` returns a plain sentinel for deadline expiry. The wrapper translates it to `os.ErrDeadlineExceeded` so both transport drivers see a socket timeout.
 - The link driver uses MTU as the token bucket burst and queue quantum. Oversized writes are not rejected ahead of token reservation. A reservation for more than the burst is invalid and can leave the driver waiting on its pending packet. The MTU tests silently discard those writes before the queue. They subtract 28 bytes from IPv4 MTU for the IP and UDP headers. The mid-transfer case changes the effective path ceiling in both directions and retains the original rate limiter.
 
-The impairment wrappers generate independent seeded drops for client and server, a 12-datagram server loss burst, and a 7 ms delay on every 23rd server datagram for the reordering case. Rebinding switches the client socket after one-quarter of the response and observes the server move from probing to a fully validated path at the new tuple before FIN. Simnet supports adding the new endpoint after startup. Its standalone `SimpleFirewallRouter` is separate from the private latency router inside `Simnet`.
+The impairment wrappers generate independent seeded drops for client and server and a 12-datagram server loss burst. The reordering test adds a 7 ms delay on every 23rd server datagram. Rebinding switches the client socket after one-quarter of the response and observes the server move from probing to a fully validated path at the new tuple before FIN. Simnet supports adding the new endpoint after startup. Its standalone `SimpleFirewallRouter` is separate from the private latency router inside `Simnet`.
 
 The `udp` adapter still selects the native UDP socket path for `*net.UDPConn` and uses `ReadFrom` and `WriteTo` for the simulation. The generic adapter passes through existing `*net.UDPAddr` reads and caches immutable write addresses for active peers. A warmed alternating-peer test measures zero adapter allocations. Simnet itself copies payloads into new packets.
 
@@ -29,7 +29,7 @@ Every transfer checks response length and SHA-256. Goodput is application bytes 
 | Seeded loss, 1% | 10 Mbit/s, 30 ms | 1 MiB | 3 server and 4 client drops | 7.625 |
 | Seeded loss, 5% | 10 Mbit/s, 30 ms | 1 MiB | 38 server and 16 client drops | 2.169 |
 | Burst loss | 10 Mbit/s, 30 ms | 1 MiB | 12 consecutive server drops | 8.404 |
-| Reordering | 10 Mbit/s, 30 ms | 1 MiB | 54 datagrams overtake earlier ones | 1.878 |
+| Reordering | 10 Mbit/s, 30 ms | 1 MiB | 190 datagrams overtake earlier ones, 2 CUBIC undos | 8.393 |
 | Port rebind | 10 Mbit/s, 30 ms | 2 MiB | Validated 76.16 ms after switch | 8.646 |
 | IP rebind | 10 Mbit/s, 30 ms | 2 MiB | Validated 76.16 ms after switch | 8.615 |
 | 1,280 IP MTU | 10 Mbit/s, 30 ms | 10 MiB | Both sides discovered 1,248 bytes | 9.336 |
@@ -39,6 +39,36 @@ Every transfer checks response length and SHA-256. Goodput is application bytes 
 The 50 Mbit/s, 100 ms path has a 625 kB bandwidth-delay product. With only 10 MiB to send, the 300 ms to first response data and the slow-start ramp take a substantial share of the transfer. The threshold covers this finite transfer. A 1 MiB transfer at 100 Mbit/s and 100 ms is primarily a handshake and startup measurement.
 
 The MTU checks allow seven bytes of search granularity below the path payload ceiling. After the MTU shrink, the server has near-full-sized data in flight to trigger black-hole detection. The client's ACKs fit the reduced path and its outbound PLPMTU can remain at 1,452.
+
+## Reordering
+
+Each pairing downloads 1 MiB over the same 10 Mbit/s bottleneck and 30 ms base RTT. The reordered run adds 7 ms to every 23rd server datagram. The baseline uses constant latency. The comparison uses quic-go v0.65.0 and the same SimConn link for all pairings. Goodput is the median of ten runs in Mbit/s. The before revision, `8812f28`, includes the comparison tests and counters with the original recovery behavior. The after revision is `39eb37f`.
+
+| Server → client | Baseline before | Reordered before | Baseline after | Reordered after |
+| --- | ---: | ---: | ---: | ---: |
+| m-quic → m-quic | 8.404 | 1.878 | 8.404 | 8.393 |
+| quic-go → quic-go | 9.011 | 8.907 | 9.015 | 8.907 |
+| quic-go → m-quic | 8.723 | 8.619 | 8.727 | 8.619 |
+| m-quic → quic-go | 8.675 | 2.285 | 8.675 | 8.692 |
+
+The counters cover the m-quic sender. A spurious loss is a tracked lost packet that the peer later acknowledges. Congestion events count CUBIC loss reductions, including reductions later undone. The m-quic clients recorded zero for all three counters.
+
+| Server → client | Link | Spurious losses before → after | Congestion events before → after | Undos before → after |
+| --- | --- | ---: | ---: | ---: |
+| m-quic → m-quic | Baseline | 0 → 0 | 5 → 5 | 0 → 0 |
+| m-quic → m-quic | Reordered | 29 → 3 | 28 → 7 | 0 → 2 |
+| m-quic → quic-go | Baseline | 0 → 0 | 5 → 5 | 0 → 0 |
+| m-quic → quic-go | Reordered | 23 → 3 | 22 → 8 | 0 → 3 |
+
+With m-quic on both ends, the higher sending rate gives more datagrams an opportunity to overtake a delayed one. The count rises from 54 to 190 while goodput recovers to within 0.2% of baseline. The test requires at least 7 Mbit/s and a CUBIC undo for the reordered m-quic self-pair. quic-go pairings verify transfer completion and SHA-256.
+
+m-quic adapts its packet and time thresholds on late ACKs and restores the last CUBIC reduction when all losses in that event prove spurious. Persistent congestion, a PLPMTU change, an IP change, or an increase in reported CE invalidates the saved state. [RFC 9002 §§6.1–6.1.2](https://www.rfc-editor.org/rfc/rfc9002.html#section-6.1) · [RFC 9002 §7.6](https://www.rfc-editor.org/rfc/rfc9002.html#section-7.6) · [RFC 9438 §4.9](https://www.rfc-editor.org/rfc/rfc9438.html#section-4.9)
+
+| Loss-only scenario | Goodput before → after (Mbit/s) | Server / client drops | Server congestion events | Server undos |
+| --- | ---: | ---: | ---: | ---: |
+| Seeded loss, 1% | 7.625 → 7.625 | 3 / 4 | 5 | 0 |
+| Seeded loss, 5% | 2.169 → 2.169 | 38 / 16 | 24 | 0 |
+| Burst loss | 8.404 → 8.404 | 12 / 0 | 5 | 0 |
 
 ## Competition
 
@@ -82,3 +112,15 @@ Callgrind medians from `go run ./cmd/quicbench -counter=auto -n 15` are in instr
 | Loopback jumbo | 7.221 | 7.219 |
 
 A run concurrent with test jobs measured 7.448 for jumbo and observed final server PLPMTUs ranging from 1,200 to 9,000. In the final run both endpoints finished at 9,000 in all 15 jumbo samples.
+
+### Reordering verification
+
+`go test ./...`, `go test -race ./...`, `go vet ./...`, and `go test ./... -run Alloc -count=1 -v` passed. Established send/receive and loss/retransmit cycles still reported zero allocations. The full simtest suite passed ten repetitions. The local socket matrix at `39eb37f` passed all 73 supported cells, with four peer-unsupported and seven project-unsupported cells.
+
+The statically built `quicbench -counter=callgrind -n 15` reports median total download instructions per byte below.
+
+| Path | Before `359c518` | After `39eb37f` |
+| --- | ---: | ---: |
+| Memory | 8.367 | 8.367 |
+| Loopback | 10.120 | 9.910 |
+| Loopback jumbo | 7.488 | 7.485 |
