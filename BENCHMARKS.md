@@ -4,6 +4,37 @@ The harness reports the median and minimum for each role and phase. Download tot
 
 The official runner, 10 MiB loopback at `932b6ba`, and 1 MiB Callgrind summaries below report development box results.
 
+## Cross-host UDP benchmark
+
+Build a Linux binary for the benchmark VMs from the coordinator, then run the
+SSH matrix using the server VM's internal IP.
+
+```sh
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o quicbenchnet ./cmd/quicbenchnet
+bench/crossvm.sh box@server box@client 10.0.0.2
+```
+
+The script prints the directory containing the server and client JSON lines
+and summarizes throughput, CPU, and handshake latency. Run the tool directly
+with `quicbenchnet server -impl m-quic -addr 0.0.0.0:4433` and
+`quicbenchnet client -impl quic-go -server 10.0.0.2:4433 -size 1048576 -n 20`.
+Both implementations serve zero-filled HQ responses. The server can load
+`-cert` and `-key` or generate an in-memory certificate. Benchmark clients
+accept either certificate without peer verification.
+
+Client wall and process CPU measurements run from dial through response FIN.
+Server process CPU runs from acceptance to peer close. m-quic samples when
+the UDP driver first observes the accepted connection after Initial packet
+processing. quic-go samples in its transport's connection context callback.
+Handshake latency ends at m-quic's QUIC confirmation or quic-go's TLS completion.
+`-mode handshake` downloads one byte per connection and reports nearest-rank
+p90/p99 latency and completed connections per second for the whole run.
+Goodput standard deviation is computed over all runs. The JSON records expose
+the effective socket buffer sizes, whether the socket receives ECN bits, the
+kernel PMTUD mode, and the implementation's UDP payload ceiling. m-quic also
+reports the connection's observed PLPMTU. quic-go's PLPMTU is available through
+qlog tracing, which the benchmark leaves disabled.
+
 ## Official runner goodput
 
 Image `932b6ba`. G is goodput and C is goodput with competing TCP CUBIC traffic. Each value is the mean ± sample standard deviation of five runs, in kbps.
