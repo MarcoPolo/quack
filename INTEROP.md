@@ -48,10 +48,10 @@ Test abbreviations: M multiplexing, Z zerortt, R resumption, S retry, A amplific
 | kwik | A, C1 now PASS (60e5e2b); L1 **BUG#1** (failed 1/2 runs) | PASS all |
 | xquic | C1 now PASS (2/2); A **peer** (same runner false positive as picoquic) | L1 PASS with 908a61d (held back, so expected to FAIL on main); M **peer** (STREAMS_BLOCKED in Initial), R **peer** (xquic client offers no PSK) |
 | mvfst | A **peer** (runner: server exceeded 3× amplification limit); BA **peer** (mvfst's first packet on new path lacks PATH_CHALLENGE) | Pass H,DC,LR,B,A,L2,C2,BP,BA. M PASS with nofile raised (was env: EMFILE at ~1016 streams); Z **peer** (mvfst writes no keylog, so the runner counts 0 handshakes); L1/C1 **peer** (mvfst uses one connection for all 50 requests, "Got: 1") |
-| quiche | BP/BA **BUG#2** (2/2 runs) | PASS (M passes with nofile raised; with nofile=1024 the quiche client panics with EMFILE) |
-| haproxy (server only) | PASS except BP/BA **BUG#2**; CM unsupp | n/a |
-| nginx (server only) | PASS except BP/BA **BUG#2**; V2/CM unsupp | n/a |
-| go-x-net | PASS except BP/BA **BUG#2** (C20,S,R,Z,L1,C1,V2,CM unsupp) | PASS (same unsupp set) |
+| quiche | BP/BA **BUG#2B** (2/2 runs on the earlier image) | PASS (M passes with nofile raised; with nofile=1024 the quiche client panics with EMFILE) |
+| haproxy (server only) | PASS except BP/BA **peer**; CM unsupp | n/a |
+| nginx (server only) | PASS except BP/BA **BUG#2A** on f8a5c36; V2/CM unsupp | n/a |
+| go-x-net | PASS except BP/BA **peer** (C20,S,R,Z,L1,C1,V2,CM unsupp) | PASS (same unsupp set) |
 | neqo | PASS except CM **unimpl** | PASS all (CM unsupp) |
 | s2n-quic | PASS except CM **unimpl** (Z,V2 unsupp) | PASS all (C20,Z,U,V2,CM unsupp) |
 | rama | PASS except CM **unimpl** | PASS all (CM unsupp) |
@@ -84,15 +84,12 @@ kwik server vs m-quic client: C1 now fails intermittently (3/3 runs on 8444572).
    - Expected behaviour: until the handshake is confirmed or a Handshake packet is ACKed, the client must keep the PTO armed even with no ack-eliciting packets in flight. It should send an Initial probe (PING/CRYPTO) on each PTO.
    - It should also not retransmit CRYPTO ranges that were already ACKed (RFC 9002 §6.2.4 allows only unacknowledged data in probes).
    - Regression test: simnet, client role. Drop every server Initial after the server has ACKed the full ClientHello. Assert that the client keeps sending Initial probes with exponential backoff and completes once a ServerHello gets through.
-2. **BUG#2: a client that sends only ACKs never sends an ack-eliciting packet, so some servers never see the rebinding (RFC 9000 §13.2.4 ack-eliciting at least about once per RTT; §9.3).**
-   - Repro: m-quic client vs haproxy, nginx, quiche and go-x-net servers, `rebind-port` and `rebind-addr`. Failed in every run.
-   - During a download the client sends only ACK-only packets. After the NAT rebind (1.0 s; nginx's second rebind at 6.0 s), these servers see only ACK-only packets from the new port. They keep sending to the old port and never send PATH_CHALLENGE.
-   - The client then receives nothing. With nothing in flight it never transmits again, ending in an idle timeout. The quiche server keeps retransmitting to the stale port from 7.6 s to 27 s.
-   - neqo, s2n-quic, ngtcp2, picoquic and rama servers migrate on ACK-only packets, and those cells pass.
-   - Fix: when a run of ACK-only packets has been sent, bundle a PING about once per RTT, as quic-go and quiche do. Optionally also treat "awaiting response data, nothing received for PTO" as a reason to send a PING.
-   - Regression test: simnet. Rebind the client's port mid-transfer, using a server that only migrates on ack-eliciting packets. Assert that the transfer completes.
-   - **Root cause (found later): the m-quic client sent the `disable_active_migration` transport parameter (0x0c) in its ClientHello.** The haproxy server log says "Active migration was disabled, datagram dropped" for every packet from the rebound address. RFC 9000 §9 allows a server to drop such packets. go-x-net also never sends PATH_CHALLENGE, which is consistent with it honouring the parameter. With 8444572 (ACK+PING once per RTT) BP/BA still fail 8/8 against haproxy, nginx, quiche and go-x-net. quiche now migrates (8 "Connection migrated" in its log) but the transfer exceeds the 60 s limit.
-   - The client now omits `disable_active_migration` to allow NAT rebinding (RFC 9000 §9, §18.2). The server still advertises it and validates rebound client paths. A simnet regression verifies that transfers complete after port and address rebinding against a peer that drops packets from a new client address when the client advertises the parameter.
+2. **BUG#2: m-quic client rebind-port and rebind-addr follow-up.**
+   - 8444572 adds periodic PINGs during ACK-only stretches (RFC 9000 §13.2.4). f8a5c36 removes the client's `disable_active_migration` transport parameter (RFC 9000 §9, §18.2). All four peers below still failed on f8a5c36 with a NAT rebind every five seconds.
+   - **HAProxy (peer limitation).** The server sets its own `disable_active_migration` parameter. Its migration handler drops packets from the rebound address based on that local setting. [Transport parameter initialization](https://github.com/haproxy/haproxy/blob/master/src/quic_tp.c), [migration handler](https://github.com/haproxy/haproxy/blob/master/src/quic_conn.c).
+   - **go-x-net (peer limitation).** The server advertises `disable_active_migration` and documents that it does not support address migration. [Package documentation](https://github.com/golang/net/blob/master/quic/doc.go).
+   - **nginx (BUG#2A, client CID supply).** With a limit of two, nginx consumes the lone spare CID on the first rebind and keeps the old path as backup. It has no unused client CID for the second rebind. The client now supplies up to four CIDs within the peer's limit and replenishes the pool when the last spare is used. It requests retirement of older CIDs and keeps routing them until the peer sends RETIRE_CONNECTION_ID. [nginx path selection](https://github.com/nginx/nginx/blob/master/src/event/quic/ngx_event_quic_migration.c), [RFC 9000 §§5.1.1–5.1.2](https://www.rfc-editor.org/rfc/rfc9000.html#section-5.1.1), [§9.5](https://www.rfc-editor.org/rfc/rfc9000.html#section-9.5).
+   - **quiche (BUG#2B, receive window stalled).** Path validation succeeds. The f8a5c36 capture shows a gap in the stream before the client has consumed half of its 1 MiB stream window. The server hits the stream limit, and the client sends no MAX_STREAM_DATA or MAX_DATA.
 3. **BUG#3: after a Retry, the client sends a burst that re-sends ClientHello CRYPTO ranges already ACKed, and lsquic closes the connection (RFC 9000 §17.2.5.2; RFC 9002 §6.3).**
    - Repro: m-quic client vs lsquic server, `amplificationlimit`. Failed in 2 of 2 runs.
    - After lsquic's Retry, the client sends a burst of about 1 ms (pn8–15) that repeats ClientHello CRYPTO ranges. lsquic replies with CONNECTION_CLOSE INTERNAL_ERROR(1) in Initial.

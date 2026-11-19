@@ -100,13 +100,9 @@ func (c *Conn) receivePacket(b []byte, ecn ECN, receivedAt Time) (int, error) {
 				return 0, nil
 			}
 		} else {
-			id := [8]byte(b[1:off])
-			switch {
-			case id == c.clientCIDs.entries[0].id:
-				localSequence = c.clientCIDs.entries[0].sequence
-			case id == c.clientCIDs.entries[1].id:
-				localSequence = c.clientCIDs.entries[1].sequence
-			default:
+			var ok bool
+			localSequence, ok = c.matchClientCID([8]byte(b[1:off]))
+			if !ok {
 				return 0, nil
 			}
 		}
@@ -263,6 +259,9 @@ func (c *Conn) receivePacket(b []byte, ecn ECN, receivedAt Time) (int, error) {
 	if err == nil && c.close.state == Active && c.path.source != c.path.peer &&
 		c.path.nonProbing && pn >= expected {
 		c.changePeer()
+	}
+	if err == nil && c.close.state == Active && i == 2 && localSequence > c.clientCIDs.latestUsed {
+		err = c.supplyClientCIDs(localSequence)
 	}
 	if !s.discarded && s.recv.n > 0 {
 		if ecn >= ECT1 && ecn <= CE {
@@ -710,7 +709,7 @@ func (c *Conn) nextSegment(i int, probing bool, budget uint64) segment {
 		}
 	}
 	if i == 2 {
-		if pending := c.clientCIDs.pending; pending != 0 && s.tx.aead != nil && budget >= 34 {
+		if pending := c.clientCIDs.pending; pending != 0 && s.tx.aead != nil && budget >= 42 {
 			index := bits.TrailingZeros8(pending)
 			c.clientCIDs.pending &^= 1 << index
 			return segment{kind: 0x18, offset: c.clientCIDs.entries[index].sequence}
@@ -885,7 +884,7 @@ func (c *Conn) appendSegment(i int, b []byte, p segment) []byte {
 	case 0x18:
 		entry := c.clientCID(p.offset)
 		b = varint(append(b, p.kind), p.offset)
-		b = append(b, 0, byte(len(entry.id)))
+		b = append(varint(b, entry.retirePrior), byte(len(entry.id)))
 		b = append(b, entry.id[:]...)
 		return append(b, entry.token[:]...)
 	case 0x10, 0x12, 0x16:

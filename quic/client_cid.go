@@ -2,42 +2,85 @@ package quic
 
 import "io"
 
-// Keep one spare client CID available for a server validating a new NAT binding.
+const maxClientCIDs = 4
+
 // Servers route through the endpoint's fixed CID and do not issue spare IDs.
 type clientCIDs struct {
-	entries [2]clientCID
-	next    uint64
-	pending uint8
+	// A replacement flight can leave up to limit-1 older IDs routable
+	// until the peer acknowledges their retirement.
+	entries     [2*maxClientCIDs - 1]clientCID
+	next        uint64
+	latestUsed  uint64
+	retirePrior uint64
+	pending     uint8
+	limit       uint8
 }
 
 type clientCID struct {
-	id       [8]byte
-	token    [16]byte
-	sequence uint64
+	id          [8]byte
+	token       [16]byte
+	sequence    uint64
+	retirePrior uint64
+	valid       bool
 }
 
-func (c *Conn) issueClientCID(index int) error {
-	entry := &c.clientCIDs.entries[index]
-	if _, err := io.ReadFull(c.path.random, entry.id[:]); err != nil {
-		return err
+func (c *Conn) supplyClientCIDs(received uint64) error {
+	ids := &c.clientCIDs
+	ids.latestUsed = max(ids.latestUsed, received)
+
+	active := 0
+	waitingForRetire := false
+	for _, entry := range ids.entries {
+		if entry.valid {
+			if entry.sequence < ids.retirePrior {
+				waitingForRetire = true
+			} else {
+				active++
+			}
+		}
 	}
-	if _, err := io.ReadFull(c.path.random, entry.token[:]); err != nil {
-		return err
+	if active == int(ids.limit) && ids.latestUsed == ids.next-1 &&
+		ids.latestUsed > ids.retirePrior && !waitingForRetire {
+		// The peer has used the last spare. Request retirement of older
+		// IDs to make room for new ones (RFC 9000 §§5.1.1–5.1.2, 9.5).
+		ids.retirePrior = ids.latestUsed
+		active = 1
 	}
-	entry.sequence = c.clientCIDs.next
-	c.clientCIDs.pending |= 1 << index
-	c.clientCIDs.next++
+	for i := range ids.entries {
+		entry := &ids.entries[i]
+		if active >= int(ids.limit) {
+			break
+		}
+		if entry.valid {
+			continue
+		}
+		if _, err := io.ReadFull(c.path.random, entry.id[:]); err != nil {
+			return err
+		}
+		if _, err := io.ReadFull(c.path.random, entry.token[:]); err != nil {
+			return err
+		}
+		entry.sequence, entry.retirePrior, entry.valid = ids.next, ids.retirePrior, true
+		ids.pending |= 1 << i
+		ids.next++
+		active++
+	}
 	return nil
 }
 
 func (c *Conn) retireClientCID(sequence, received uint64) error {
-	if sequence >= c.clientCIDs.next || sequence == received {
+	ids := &c.clientCIDs
+	if sequence >= ids.next || sequence == received {
 		return ErrProtocol
 	}
-	for i := range c.clientCIDs.entries {
-		entry := &c.clientCIDs.entries[i]
-		if entry.sequence == sequence {
-			return c.issueClientCID(i)
+	for i := range ids.entries {
+		entry := &ids.entries[i]
+		if entry.valid && entry.sequence == sequence {
+			if ids.pending&(1<<i) != 0 {
+				return ErrProtocol // This CID has not been sent yet.
+			}
+			*entry = clientCID{}
+			return c.supplyClientCIDs(received)
 		}
 	}
 	return nil
@@ -46,9 +89,20 @@ func (c *Conn) retireClientCID(sequence, received uint64) error {
 func (c *Conn) clientCID(sequence uint64) *clientCID {
 	for i := range c.clientCIDs.entries {
 		entry := &c.clientCIDs.entries[i]
-		if entry.sequence == sequence {
+		if entry.valid && entry.sequence == sequence {
 			return entry
 		}
 	}
 	return nil
+}
+
+func (c *Conn) matchClientCID(id [8]byte) (uint64, bool) {
+	ids := &c.clientCIDs
+	for i := range ids.entries {
+		entry := &ids.entries[i]
+		if entry.valid && entry.id == id && ids.pending&(1<<i) == 0 {
+			return entry.sequence, true
+		}
+	}
+	return 0, false
 }

@@ -92,18 +92,8 @@ func TestClientAnswersRebindingChallengeOnSpareCID(t *testing.T) {
 				}
 				// The simulated peer records the advertised spare CID for use
 				// as the destination on its first packet to the rebound path.
-				key := &p.client.spaces[2].tx
-				off := 1 + p.server.localLen
-				header := bytes.Clone(d.Data[:off+4])
-				mask := key.headerMask(d.Data[off+4 : off+20])
-				header[0] ^= mask[0] & 0x1f
-				var pn uint64
-				for i := range 4 {
-					header[off+i] ^= mask[i+1]
-					pn = pn<<8 | uint64(header[off+i])
-				}
-				data, err := key.aead.Open(nil, key.packetNonce(pn), d.Data[off+4:], header)
-				if err == nil && len(data) >= 28 && bytes.Equal(data[:4], []byte{0x18, 1, 0, 8}) {
+				data := openClientShortPacket(t, p, d)
+				if len(data) >= 28 && bytes.Equal(data[:4], []byte{0x18, 1, 0, 8}) {
 					spare = bytes.Clone(data[4:12])
 				}
 				return false
@@ -143,4 +133,173 @@ func TestClientAnswersRebindingChallengeOnSpareCID(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestClientSuppliesCIDForSecondRebind(t *testing.T) {
+	client, server := featureConfigs(t)
+	p := newFeaturePair(t, client, server)
+
+	type advertisedCID struct {
+		id          []byte
+		retirePrior uint64
+	}
+	ids := map[uint64]advertisedCID{0: {id: bytes.Clone(p.client.local[:p.client.localLen])}}
+	p.drop = func(fromClient bool, d Datagram) bool {
+		if !fromClient || p.server == nil || d.Data[0]&0x80 != 0 {
+			return false
+		}
+		r := reader{b: openClientShortPacket(t, p, d)}
+		typ := r.v()
+		if typ == 2 || typ == 3 {
+			r.v()
+			r.v()
+			count := r.v()
+			r.v()
+			for range count {
+				r.v()
+				r.v()
+			}
+			if typ == 3 {
+				r.v()
+				r.v()
+				r.v()
+			}
+			typ = r.v()
+		}
+		if typ == 0x18 {
+			seq, prior := r.v(), r.v()
+			id := bytes.Clone(r.take(uint64(r.take(1)[0])))
+			r.take(16)
+			if r.bad {
+				t.Fatal("malformed NEW_CONNECTION_ID")
+			}
+			ids[seq] = advertisedCID{id, prior}
+			active := 0
+			for n := range ids {
+				if n >= prior {
+					active++
+				}
+			}
+			if active > 2 {
+				t.Fatalf("peer's CID limit exceeded: %d active IDs", active)
+			}
+		}
+		return false
+	}
+	finishFeatureHandshake(p)
+
+	id, err := p.client.OpenStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.client.Write(id, []byte("GET /rebind\r\n"), true); err != nil {
+		t.Fatal(err)
+	}
+	p.exchange()
+
+	// Use the old binding for the first part of the response. The peer
+	// keeps the previous path as a backup and retires CIDs only on request.
+	var received []byte
+	var buf [64]byte
+	read := func(wantFIN bool) {
+		t.Helper()
+		n, fin := p.client.Read(id, buf[:])
+		if fin != wantFIN {
+			t.Fatalf("read %d bytes, FIN=%t, want FIN=%t", n, fin, wantFIN)
+		}
+		received = append(received, buf[:n]...)
+	}
+	write := func(data string, fin bool) {
+		t.Helper()
+		if _, err := p.server.Write(id, []byte(data), fin); err != nil {
+			t.Fatal(err)
+		}
+		p.exchange()
+		read(fin)
+	}
+	write("original ", false)
+
+	for i, port := range []uint16{23457, 23458} {
+		seq := uint64(i + 1)
+		spare, ok := ids[seq]
+		if !ok {
+			t.Fatalf("rebind %d: peer has no unused client CID after receiving %d response bytes", seq, len(received))
+		}
+		if spare.retirePrior != seq-1 {
+			t.Fatalf("CID %d requests retirement through %d, want %d (exclusive)", seq, spare.retirePrior, seq-1)
+		}
+		if spare.retirePrior != 0 {
+			// Explicit retirement follows the request, after an in-flight
+			// packet on the old CID has been accepted.
+			cid := ids[0].id
+			p.server.remoteLen = copy(p.server.remote[:], cid)
+			pn := sendServerTestFrames(p, []byte{1})
+			if !p.client.spaces[2].recv.contains(pn) {
+				t.Fatal("discarded an in-flight packet before its CID was retired")
+			}
+			p.server.remoteLen = copy(p.server.remote[:], ids[1].id)
+			sendServerTestFrames(p, []byte{0x19, 0})
+			p.server.remoteLen = copy(p.server.remote[:], cid)
+			pn = sendServerTestFrames(p, []byte{1})
+			if p.client.spaces[2].recv.contains(pn) {
+				t.Fatal("accepted a packet after its CID was retired")
+			}
+		}
+		p.server.remoteLen = copy(p.server.remote[:], spare.id)
+		p.peer = netip.AddrPortFrom(p.peer.Addr(), port)
+		p.client.keyUpdatePing = true
+		p.sendClient()
+		if !p.server.path.probing {
+			t.Fatalf("rebind %d: peer did not start path validation", seq)
+		}
+		for range 5 {
+			p.exchange()
+		}
+		if !p.server.PathValidated() || p.server.path.peer != p.peer {
+			t.Fatalf("rebind %d: peer did not validate the new path", seq)
+		}
+		final := i == 1
+		part := "first "
+		if final {
+			part = "second"
+		}
+		write(part, final)
+	}
+	if want := "original first second"; string(received) != want {
+		t.Fatalf("download %q, want %q", received, want)
+	}
+}
+
+func openClientShortPacket(t *testing.T, p *corePair, d Datagram) []byte {
+	t.Helper()
+	key := &p.client.spaces[2].tx
+	off := 1 + p.server.localLen
+	header := bytes.Clone(d.Data[:off+4])
+	mask := key.headerMask(d.Data[off+4 : off+20])
+	header[0] ^= mask[0] & 0x1f
+	for i := range 4 {
+		header[off+i] ^= mask[i+1]
+	}
+	pn := uint64(binary.BigEndian.Uint32(header[off:]))
+	data, err := key.aead.Open(nil, key.packetNonce(pn), d.Data[off+4:], header)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
+}
+
+func sendServerTestFrames(p *corePair, frames []byte) uint64 {
+	p.t.Helper()
+	p.prepare()
+	pn := p.server.spaces[2].next
+	d := &p.packets[0]
+	n := p.server.sendPacket(2, d.Data[:0:minInitialSize], false, frames, true, 0)
+	if n == 0 {
+		p.t.Fatal("could not send peer frames")
+	}
+	d.Data = d.Data[:n]
+	if err := p.client.Receive(p.now, p.packets[:1]); err != nil {
+		p.t.Fatal(err)
+	}
+	return pn
 }

@@ -356,11 +356,8 @@ func newConn(cfg Config, dst, src []byte, server bool, slot int, original []byte
 			return nil, err
 		}
 		c.path.random = cfg.Random
-		copy(c.clientCIDs.entries[0].id[:], c.local[:c.localLen])
+		c.clientCIDs.entries[0] = clientCID{id: [8]byte(c.local[:c.localLen]), valid: true}
 		c.clientCIDs.next = 1
-		if err := c.issueClientCID(1); err != nil {
-			return nil, err
-		}
 		dst = c.original[:c.originalLen]
 		src = dst
 		c.validated = true
@@ -440,6 +437,7 @@ func (c *Conn) parameters() []byte {
 func (c *Conn) peerParameters(p []byte) error {
 	r := reader{b: p}
 	var seen uint64
+	activeCIDLimit := uint64(2)
 	for len(r.b) > 0 && !r.bad {
 		id := r.v()
 		data := r.take(r.v())
@@ -469,7 +467,7 @@ func (c *Conn) peerParameters(p []byte) error {
 			if !bytes.Equal(data, c.remote[:c.remoteLen]) {
 				return ErrProtocol
 			}
-		case 1, 3, 4, 5, 6, 8, 10, 11:
+		case 1, 3, 4, 5, 6, 8, 10, 11, 14:
 			v := reader{b: data}
 			n := v.v()
 			if v.bad || len(v.b) != 0 {
@@ -510,6 +508,11 @@ func (c *Conn) peerParameters(p []byte) error {
 					return ErrProtocol
 				}
 				c.maxAckDelay = Time(n) * 1e6
+			case 14:
+				if n < 2 {
+					return ErrProtocol
+				}
+				activeCIDLimit = n
 			}
 		}
 	}
@@ -518,6 +521,10 @@ func (c *Conn) peerParameters(p []byte) error {
 	}
 	if r.bad || seen&(1<<15) == 0 || (!c.server && (seen&1 == 0 || (seen&(1<<16) != 0) != (c.retryLen != 0))) {
 		return ErrProtocol
+	}
+	if !c.server {
+		c.clientCIDs.limit = uint8(min(activeCIDLimit, maxClientCIDs))
+		return c.supplyClientCIDs(0)
 	}
 	return nil
 }
