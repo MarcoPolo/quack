@@ -2,11 +2,20 @@ package quic
 
 import "math"
 
+const (
+	packetThreshold    = 3
+	maxPacketThreshold = 12
+	timeThreshold      = 9 // Eighths of an RTT.
+	maxTimeThreshold   = 16
+)
+
 // RecoveryStats reports cumulative loss-recovery events for a connection.
 type RecoveryStats struct {
+	// CongestionEvents counts multiplicative window reductions.
 	SpuriousLosses, CongestionEvents, CongestionUndos uint64
 }
 
+// RecoveryStats returns the connection's current recovery counters.
 func (c *Conn) RecoveryStats() RecoveryStats { return c.recoveryStats }
 
 func initialCwnd(payload int) int { return min(10*payload, max(14720, 2*payload)) }
@@ -45,6 +54,10 @@ func (c *Conn) acknowledge(i int, r *reader, ecn bool) error {
 			p := s.previous(pn)
 			if p.status == packetLost {
 				c.recoveryStats.SpuriousLosses++
+				if i != 2 || pn >= c.path.recoveryPN {
+					distance := max(largest+1, s.largestAck) - (pn + 1)
+					c.adaptReordering(s, p, distance)
+				}
 			}
 			newlyAckedEliciting = newlyAckedEliciting || p.eliciting && p.status != packetAcked
 			p.status = packetAcked
@@ -200,7 +213,23 @@ func (c *Conn) reduce(p *sentPacket) {
 	c.cubicPrior = w
 	c.cubicCredit = 0
 }
-func (c *Conn) lossDelay() Time { return max(1e6, max(c.srtt, c.latestRTT)*9/8) }
+
+// Leave room for the original packet to arrive at the observed distance.
+// The caps cover modest reordering while bounding the wait for a real loss.
+func (c *Conn) adaptReordering(s *space, p *packetHistory, distance uint64) {
+	threshold := min(max(distance+1, packetThreshold), maxPacketThreshold)
+	s.reordering.packets = max(s.reordering.packets, uint8(threshold-packetThreshold))
+	rtt := max(c.srtt, c.latestRTT)
+	if p.timeThresholdLoss && rtt > 0 {
+		age := min(c.now-p.time, 2*rtt)
+		factor := min(max(8*age/rtt+1, timeThreshold), maxTimeThreshold)
+		s.reordering.time = max(s.reordering.time, uint8(factor-timeThreshold))
+	}
+}
+
+func (c *Conn) lossDelay(s *space) Time {
+	return max(1e6, max(c.srtt, c.latestRTT)*(timeThreshold+Time(s.reordering.time))/8)
+}
 func (s *space) compactSent() {
 	n := 0
 	for _, p := range s.sent[:s.active] {
@@ -219,7 +248,8 @@ func (c *Conn) detectLoss(i int) {
 	if s.active == 0 || s.sent[0].pn+1 >= s.largestAck {
 		return
 	}
-	delay := c.lossDelay()
+	delay := c.lossDelay(s)
+	threshold := packetThreshold + uint64(s.reordering.packets)
 	anyLost, blackHole := false, false
 	for j := range s.sent[:s.active] {
 		p := &s.sent[j]
@@ -229,7 +259,8 @@ func (c *Conn) detectLoss(i int) {
 		if p.size == 0 {
 			continue
 		}
-		if s.largestAck-(p.pn+1) < 3 && c.now-p.time < delay {
+		byTime := c.now-p.time >= delay
+		if s.largestAck-(p.pn+1) < threshold && !byTime {
 			continue
 		}
 		if p.body.kind == pmtuPing {
@@ -244,7 +275,8 @@ func (c *Conn) detectLoss(i int) {
 			blackHole = c.mtu.largeLosses >= 3
 		}
 		if p.pn >= s.historyFloor {
-			s.previous(p.pn).status = packetLost
+			h := s.previous(p.pn)
+			h.status, h.timeThresholdLoss = packetLost, byTime
 			anyLost = true
 		}
 		c.inFlight -= p.size
@@ -325,7 +357,7 @@ func (c *Conn) deadline() (Time, int, bool) {
 		// Outstanding packets are compacted in send order. Only the
 		// oldest can supply the earliest time-threshold loss deadline.
 		if s.active != 0 && s.sent[0].pn+1 < s.largestAck {
-			if t := s.sent[0].time + c.lossDelay(); t < loss {
+			if t := s.sent[0].time + c.lossDelay(s); t < loss {
 				loss = t
 				lossSpace = i
 			}

@@ -50,6 +50,7 @@ func (c *Conn) receiveRetry(b, dst, src []byte, off int) error {
 	}
 	s.active, s.retries, s.cryptoSent = 0, 0, 0
 	s.historyFloor, s.largestAck = s.next, s.next
+	s.reordering = reorderingThresholds{}
 	c.ptoCount, c.probe = 0, 0
 	c.srtt, c.rttvar, c.minRTT, c.latestRTT = 0, 0, 0, 0
 	c.cwnd = initialCwnd(c.PLPMTU())

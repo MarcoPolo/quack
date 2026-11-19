@@ -60,8 +60,13 @@ func TestReordering(t *testing.T) {
 					if !pair.qClient {
 						logRecovery(t, "client", clientStats)
 					}
-					if !pair.qServer && !pair.qClient && mode == "reordered" && overtakes == 0 {
-						t.Fatal("jitter did not cause packet reordering")
+					if !pair.qServer && !pair.qClient && mode == "reordered" {
+						if overtakes == 0 {
+							t.Fatal("jitter did not cause packet reordering")
+						}
+						if r.rate() < 7 {
+							t.Errorf("reordered goodput %.3f Mbit/s, want at least 7", r.rate())
+						}
 					}
 				})
 			})

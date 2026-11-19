@@ -141,11 +141,17 @@ const (
 )
 
 type packetHistory struct {
-	time      Time
-	status    lossStatus
-	rttKnown  bool
-	eliciting bool
+	time                Time
+	status              lossStatus
+	rttKnown, eliciting bool
+	timeThresholdLoss   bool
 }
+
+// The zero value encodes the RFC 9002 defaults.
+type reorderingThresholds struct {
+	packets, time uint8
+}
+
 type space struct {
 	history                                             [1024]packetHistory
 	historyFloor, ackedThrough, persistentEnd, oldestPN uint64
@@ -161,6 +167,7 @@ type space struct {
 	ackAt, largestReceivedAt                            Time
 	receivedECN                                         [4]uint64
 	next, largestAck                                    uint64 // largest acknowledged plus one
+	reordering                                          reorderingThresholds
 	sent                                                [512]sentPacket
 	retry                                               [512]segment
 	retries                                             int
