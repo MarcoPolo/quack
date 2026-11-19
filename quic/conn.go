@@ -575,6 +575,14 @@ func (c *Conn) tlsEvents() error {
 				return ErrProtocol
 			}
 			s := &c.spaces[i]
+			// With accepted ECH, TLS alone can read the inner ClientHello.
+			// Keep the original version if HRR precedes its parameters.
+			if i == 0 && c.server && c.versions.enabled && c.versions.current == Version1 && s.cryptoWrite == 0 &&
+				!c.versions.peerParametersReceived && !c.tls.ConnectionState().ECHAccepted {
+				if err := c.negotiateBeforeHelloRetry(s.cryptoIn[:s.cryptoRead]); err != nil {
+					return err
+				}
+			}
 			if len(e.Data) > len(s.cryptoOut)-int(s.cryptoWrite) {
 				return ErrProtocol
 			}
@@ -583,6 +591,7 @@ func (c *Conn) tlsEvents() error {
 			if err := c.peerParameters(e.Data); err != nil {
 				return err
 			}
+			c.versions.peerParametersReceived = true
 		case tls.QUICResumeSession:
 			c.resumeSession(e.SessionState)
 		case tls.QUICStoreSession:

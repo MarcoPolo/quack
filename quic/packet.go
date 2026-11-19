@@ -741,7 +741,7 @@ func (c *Conn) nextSegment(i int, probing bool, budget uint64) segment {
 			}
 			return fitSegment(p, budget)
 		}
-		if s.cryptoProbeFrom != 0 && (i != 0 || !c.server) {
+		if s.cryptoProbeFrom != 0 && (i != 0 || !c.server || c.probes[1] == 0) {
 			// Both datagrams can recover a short flight when the second
 			// probe has no fresh data or other frames to carry.
 			s.cryptoProbeFrom = 0

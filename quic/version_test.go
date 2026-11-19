@@ -66,6 +66,112 @@ func TestV2Handshake(t *testing.T) {
 	}
 }
 
+func TestV2HelloRetryRequestWithFragmentedClientHello(t *testing.T) {
+	client, server := featureConfigs(t)
+	client.EnableVersion2, server.EnableVersion2 = true, true
+	client.TLS.CurvePreferences = []tls.CurveID{tls.X25519MLKEM768, tls.CurveP256}
+	server.TLS.CurvePreferences = []tls.CurveID{tls.CurveP256}
+	p := newFeaturePair(t, client, server)
+	p.prepare()
+	s := &p.client.spaces[0]
+	end := s.cryptoWrite
+	var start uint64
+	for i, limit := range []uint64{end / 3, 2 * end / 3, end} {
+		s.cryptoWrite = limit
+		d := &p.packets[i]
+		pn := s.next
+		n := p.client.sendPacket(0, d.Data[:0:minInitialSize], false, nil, false, 0)
+		if n != minInitialSize || s.previous(pn).crypto != (cryptoSpan{uint16(start), uint16(limit - start)}) {
+			t.Fatalf("could not encode ClientHello fragment %d", i)
+		}
+		d.Data = d.Data[:n]
+		start = limit
+	}
+	fragments := p.packets[:3]
+	for _, i := range []int{0, 2, 1} {
+		p.endpoint.Receive(p.now, []AddressedDatagram{{Datagram: fragments[i], Addr: p.peer}})
+		for p.server = range p.endpoint.Connections() {
+		}
+		if p.server == nil {
+			t.Fatal("server did not accept Initial fragment")
+		}
+		if i != 1 {
+			if p.server.spaces[0].cryptoWrite != 0 {
+				t.Fatal("server produced CRYPTO before reassembling the ClientHello")
+			}
+			var buf [DatagramSize]byte
+			out := []AddressedDatagram{{Datagram: Datagram{Data: buf[:0]}}}
+			if n := p.endpoint.Send(p.now, out); n != 1 || binary.BigEndian.Uint32(out[0].Data[1:5]) != Version1 {
+				t.Fatal("server did not acknowledge the incomplete ClientHello in v1")
+			}
+			if err := p.client.Receive(p.now, []Datagram{out[0].Datagram}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	initial := &p.server.spaces[0]
+	hrrRandom := hexBytes(t, "cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c")
+	if initial.cryptoWrite < 38 || !bytes.Equal(initial.cryptoOut[6:38], hrrRandom) {
+		t.Fatal("server did not produce a TLS HelloRetryRequest")
+	}
+	p.sendServer()
+	if p.client.Version() != Version2 || p.server.Version() != Version2 {
+		t.Fatalf("HelloRetryRequest used the wrong version: client %#x, server %#x", p.client.Version(), p.server.Version())
+	}
+	if s.next != 3 || s.ackedThrough != 3 || s.cryptoUnacked.next(0, end, true) != end || s.cryptoPendingFrom != end {
+		t.Fatal("version switch did not preserve packet numbers and retire the fragmented ClientHello")
+	}
+	finishFeatureHandshake(p)
+}
+
+func TestV2HelloRetryRequestSurvivesLossOfFirstProbe(t *testing.T) {
+	client, server := featureConfigs(t)
+	client.EnableVersion2, server.EnableVersion2 = true, true
+	client.TLS.CurvePreferences = []tls.CurveID{tls.X25519MLKEM768, tls.CurveP256}
+	server.TLS.CurvePreferences = []tls.CurveID{tls.CurveP256}
+	p := newFeaturePair(t, client, server)
+	p.sendClient()
+	for p.server = range p.endpoint.Connections() {
+	}
+	if p.server == nil {
+		t.Fatal("server did not accept ClientHello")
+	}
+	c := p.server
+	p.prepare()
+	if n := c.Send(p.now, p.packets[:]); n != 1 || binary.BigEndian.Uint32(p.packets[0].Data[1:5]) != Version2 {
+		t.Fatalf("first server flight sent %d datagrams, want one v2 Initial", n)
+	}
+	initial := &c.spaces[0]
+	hrr := initial.sent[0].body
+	if hrr.kind != 6 || hrr.offset != 0 || uint64(hrr.length) != initial.cryptoWrite || c.spaces[1].tx.aead != nil {
+		t.Fatal("expected a complete HelloRetryRequest and no Handshake data")
+	}
+
+	// Drop the first flight and the first PTO datagram. The second probe
+	// must recover the HRR so the client can send its second ClientHello.
+	p.now = c.NextTimeout()
+	c.HandleTimeout(p.now)
+	p.prepare()
+	firstProbe := initial.next
+	if n := c.Send(p.now, p.packets[:]); n != 2 {
+		t.Fatalf("PTO sent %d datagrams, want two", n)
+	}
+	for i, d := range p.packets[:2] {
+		if binary.BigEndian.Uint32(d.Data[1:5]) != Version2 || initial.previous(firstProbe+uint64(i)).crypto.length != hrr.length {
+			t.Fatalf("probe %d did not carry the full v2 HelloRetryRequest", i+1)
+		}
+	}
+	if err := p.client.Receive(p.now, p.packets[1:2]); err != nil {
+		t.Fatal(err)
+	}
+	p.sendClient()
+	if p.client.Version() != Version2 || initial.cryptoPendingFrom != uint64(hrr.length) || initial.cryptoWrite <= uint64(hrr.length) ||
+		initial.cryptoUnacked.next(0, initial.cryptoWrite, true) != uint64(hrr.length) {
+		t.Fatal("the second probe did not advance the handshake and retire the acknowledged HelloRetryRequest")
+	}
+	finishFeatureHandshake(p)
+}
+
 func TestVersionInformationValidation(t *testing.T) {
 	for _, data := range []string{"", "00000001", "0000000100000000", "000000010000000101", "6b3343cf00000001"} {
 		c := Conn{server: true, versions: versionState{original: Version1, current: Version1, enabled: true}}
