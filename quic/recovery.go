@@ -56,6 +56,7 @@ func (c *Conn) discard(i int) {
 	s.active = 0
 	c.ptoCount = 0
 	c.probes[i] = 0
+	c.antiDeadlockStart = c.now
 }
 func (c *Conn) acknowledge(i int, r *reader, ecn bool) error {
 	s := &c.spaces[i]
@@ -65,7 +66,7 @@ func (c *Conn) acknowledge(i int, r *reader, ecn bool) error {
 	}
 	end, start := largest+1, largest-span
 	var sample Time
-	var haveSample, acked, newlyAckedEliciting bool
+	var haveSample, acked, newlyAcked, newlyAckedEliciting bool
 	var ackThrough uint64
 	undoReady := false
 	if largest+1 > s.largestAck && largest >= s.historyFloor && (i != 2 || largest >= c.path.recoveryPN) {
@@ -76,8 +77,12 @@ func (c *Conn) acknowledge(i int, r *reader, ecn bool) error {
 		for pn := max(start, s.historyFloor, s.ackedThrough); pn < end; pn++ {
 			p := s.previous(pn)
 			ackThrough = max(ackThrough, p.ackThrough)
-			if p.crypto.length != 0 && p.status != packetAcked {
-				s.acknowledgeCrypto(uint64(p.crypto.offset), uint64(p.crypto.length))
+			if p.status != packetAcked {
+				newlyAcked = true
+				newlyAckedEliciting = newlyAckedEliciting || p.eliciting
+				if p.crypto.length != 0 {
+					s.acknowledgeCrypto(uint64(p.crypto.offset), uint64(p.crypto.length))
+				}
 			}
 			if p.status == packetLost {
 				c.recoveryStats.SpuriousLosses++
@@ -90,7 +95,6 @@ func (c *Conn) acknowledge(i int, r *reader, ecn bool) error {
 					c.adaptReordering(s, p, distance)
 				}
 			}
-			newlyAckedEliciting = newlyAckedEliciting || p.eliciting && p.status != packetAcked
 			p.status = packetAcked
 		}
 		if start <= s.ackedThrough {
@@ -170,6 +174,9 @@ func (c *Conn) acknowledge(i int, r *reader, ecn bool) error {
 	}
 	if acked && c.peerValidated {
 		c.ptoCount = 0
+	}
+	if c.awaitingPeerValidation() && (acked || newlyAcked) {
+		c.antiDeadlockStart = c.now
 	}
 	if stats := c.senderStats; stats != nil {
 		stats.PeakCwnd = max(stats.PeakCwnd, c.cwnd)
@@ -476,6 +483,11 @@ func (c *Conn) ptoPeriod(i int) Time {
 	}
 	return period
 }
+
+func (c *Conn) awaitingPeerValidation() bool {
+	return !c.server && !c.peerValidated && !c.confirmed
+}
+
 func (c *Conn) deadline() (Time, int, bool) {
 	if c.close.state == Closing || c.close.state == Draining {
 		return c.close.until, -1, false
@@ -506,12 +518,17 @@ func (c *Conn) deadline() (Time, int, bool) {
 			ptoSpace = i
 		}
 	}
-	if pto == Never && !c.server && !c.peerValidated && !c.confirmed {
-		ptoSpace = 0
+	if c.awaitingPeerValidation() {
+		// RFC 9002 §6.2.2.1 requires a client probe even after all Initials
+		// are acknowledged. Use Handshake as soon as it can validate the path.
 		if c.spaces[1].tx.aead != nil {
 			ptoSpace = 1
 		}
-		pto = c.lastSend + (c.ptoPeriod(ptoSpace) << min(c.ptoCount, 16))
+		if pto == Never {
+			// Appendix A.8 starts this interval at the event that armed it.
+			// Timer reads and early wakeups leave that origin intact.
+			pto = c.antiDeadlockStart + (c.ptoPeriod(ptoSpace) << min(c.ptoCount, 16))
+		}
 	}
 	if loss != Never {
 		if loss < c.idleAt {
@@ -558,6 +575,7 @@ func (c *Conn) HandleTimeout(now Time) {
 	}
 	if loss {
 		c.detectLoss(i)
+		c.antiDeadlockStart = now
 		return
 	}
 	if i == 2 && c.hasLargePMTUPacket() {
@@ -569,6 +587,11 @@ func (c *Conn) HandleTimeout(now Time) {
 	c.ptoCount++
 	var probes [3]uint8
 	probes[i] = 2
+	if c.awaitingPeerValidation() && c.spaces[0].active == 0 && c.spaces[1].active == 0 {
+		// One ack-eliciting packet is enough to unblock the server (Appendix A.9).
+		probes[i] = 1
+		c.antiDeadlockStart = now
+	}
 	if c.server && i < 2 {
 		initial := &c.spaces[0]
 		if !initial.discarded && initial.cryptoUnacked.next(0, initial.cryptoWrite, true) < initial.cryptoWrite {

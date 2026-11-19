@@ -231,7 +231,7 @@ type Conn struct {
 	connWindowUpdate                                         receiveWindowUpdate
 	advertiseData                                            bool
 	started, peerValidated                                   bool
-	lastSend, appLimitedSince                                Time
+	antiDeadlockStart, appLimitedSince                       Time
 	idleAt, idlePeriod                                       Time
 	sentSinceReceive                                         bool
 	tls                                                      *tls.QUICConn
@@ -904,7 +904,7 @@ func (c *Conn) setTime(now Time) {
 	c.now = now
 	if !c.started {
 		c.started = true
-		c.lastSend = now
+		c.antiDeadlockStart = now
 		c.resetIdle()
 	}
 	if c.server && c.confirmed && c.early.aead != nil && now >= c.earlyUntil {

@@ -585,7 +585,6 @@ func (c *Conn) sendPacket(i int, b []byte, mtuProbe bool, pathFrames []byte, pro
 		} else {
 			s.lastEliciting = c.now
 		}
-		c.lastSend = c.now
 		if c.appLimitedSince >= 0 {
 			if c.cubicEpoch >= 0 {
 				c.cubicEpoch += c.now - c.appLimitedSince

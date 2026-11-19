@@ -135,6 +135,67 @@ func TestFragmentedServerFlightWithSecondDatagramLoss(t *testing.T) {
 	})
 }
 
+func TestClientProbesAfterInitialACKs(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clientTLS, serverTLS, data := workload(t, 1)
+		clientTLS.CurvePreferences = []tls.CurveID{tls.X25519MLKEM768}
+		serverTLS.CurvePreferences = clientTLS.CurvePreferences
+		n := newNetwork(20 * time.Millisecond)
+		const releaseAfter = 7 // Allow for PTOs with and without packets in flight.
+		var initialRounds atomic.Int32
+		var lastInitial time.Time
+		var initials [releaseAfter]int
+		client := &droppingConn{
+			PacketConn: packetConn{endpoint(n, clientAddr(9000), fastLink, fastLink)},
+			drop: func(b []byte, _ net.Addr) bool {
+				if b[0]&0xf0 != 0xc0 || len(b) < 1200 {
+					return false
+				}
+				round := initialRounds.Load()
+				if now := time.Now(); now != lastInitial {
+					lastInitial = now
+					round = initialRounds.Add(1)
+				}
+				if round <= releaseAfter {
+					initials[round-1]++
+				}
+				return false
+			},
+		}
+		acksPassed := 0
+		server := &droppingConn{
+			PacketConn: packetConn{endpoint(n, serverAddr, fastLink, fastLink)},
+			drop: func(b []byte, _ net.Addr) bool {
+				if b[0]&0x80 == 0 || initialRounds.Load() >= releaseAfter {
+					return false
+				}
+				if b[0]&0x30 == 0 && len(b) < 1200 {
+					acksPassed++ // Standalone Initial ACKs are unpadded on the server.
+					return false
+				}
+				return true
+			},
+		}
+		startNetwork(t, n)
+		startMServer(t, server, serverTLS, data[:128], nil)
+		defer client.Close()
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		r := fetchM(ctx, client, clientTLS, nil, nil)
+		r.check(t, data[:128])
+		synctest.Wait()
+		singleProbes := 0
+		for _, count := range initials[1:] {
+			if count == 1 {
+				singleProbes++
+			}
+		}
+		if server.dropped == 0 || acksPassed < 3 || initials[0] != 2 || singleProbes < 3 {
+			t.Fatalf("expected a split ClientHello and three single-probe rounds, got %v with %d server drops and %d ACKs", initials, server.dropped, acksPassed)
+		}
+	})
+}
+
 func TestRequestRecoveryWithOnlyPMTUFeedback(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		clientTLS, serverTLS, data := workload(t, 1)

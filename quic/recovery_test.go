@@ -464,6 +464,131 @@ func TestClientPTOSkipsAcknowledgedCrypto(t *testing.T) {
 	}
 }
 
+func TestClientAntiDeadlockPTO(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		curve tls.CurveID
+		space int
+		kind  byte
+	}{
+		{"Initial", tls.X25519MLKEM768, 0, 0},
+		{"Handshake", tls.X25519, 1, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client, server := featureConfigs(t)
+			client.TLS.CurvePreferences = []tls.CurveID{tc.curve}
+			server.TLS.CurvePreferences = client.TLS.CurvePreferences
+			p := newFeaturePair(t, client, server)
+			c, initial := p.client, &p.client.spaces[0]
+			p.sendClient()
+			for p.server = range p.endpoint.Connections() {
+			}
+			if p.server == nil || initial.next != uint64(2-tc.space) {
+				t.Fatal("missing ClientHello packets")
+			}
+			clientHelloEnd := initial.next
+			p.now += 5 * recoveryMS
+			p.prepare()
+			if n := p.server.Send(p.now, p.packets[:]); n < 2 {
+				t.Fatalf("server first flight sent only %d datagrams", n)
+			}
+			p.now += 5 * recoveryMS
+			if tc.space == 1 {
+				// Deliver ServerHello and drop the rest of the TLS flight.
+				if err := c.Receive(p.now, p.packets[:1]); err != nil {
+					t.Fatal(err)
+				}
+				p.sendClient() // Acknowledge ServerHello while waiting for Handshake CRYPTO.
+			}
+			// Allow standalone ACKs through while the server's TLS flight is lost.
+			// Temporarily consume the congestion credit to separate ACKs from CRYPTO.
+			serverACK := func(deliver bool) {
+				t.Helper()
+				p.prepare()
+				s := &p.server.spaces[tc.space]
+				pn := s.next
+				cwnd := p.server.cwnd
+				p.server.cwnd = p.server.inFlight
+				n := p.server.Send(p.now, p.packets[:1])
+				p.server.cwnd = cwnd
+				if n != 1 || s.next != pn+1 || s.previous(pn).eliciting {
+					t.Fatal("missing standalone server ACK")
+				}
+				if deliver {
+					p.now += 5 * recoveryMS
+					if err := c.Receive(p.now, p.packets[:1]); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			if tc.space == 0 {
+				p.server.spaces[0].ack = true // The first flight's ACK was lost too.
+				serverACK(true)
+			}
+			if c.inFlight != 0 || initial.ackedThrough != clientHelloEnd || c.peerValidated || c.Ready() ||
+				(c.spaces[1].tx.aead != nil) != (tc.space == 1) {
+				t.Fatal("expected all Initial packets ACKed and the handshake stalled without address validation")
+			}
+
+			idle := c.idleAt
+			s := &c.spaces[tc.space]
+			for round := range 3 {
+				backoff := round
+				if tc.space == 1 && round != 0 {
+					backoff-- // Sending the first Handshake packet discards Initial keys.
+				}
+				want := p.now + c.ptoPeriod(tc.space)<<backoff
+				at := c.NextTimeout()
+				if at != want || at >= idle || c.ptoCount != uint(backoff) {
+					t.Fatalf("probe round %d: PTO at %v, want %v before idle at %v (backoff %d)", round+1, at, want, idle, c.ptoCount)
+				}
+				c.HandleTimeout(at - 1) // Waking early must preserve the pending PTO.
+				if c.NextTimeout() != at || c.probes != [3]uint8{} {
+					t.Fatal("early wake changed the PTO")
+				}
+				p.now = at
+				c.HandleTimeout(p.now)
+				p.prepare()
+				pn := s.next
+				n := c.Send(p.now, p.packets[:])
+				wantPackets := 1
+				if tc.space == 1 && round != 0 {
+					wantPackets = 2 // Ordinary PTO while the unacknowledged PINGs are in flight.
+				}
+				if n != wantPackets || s.next != pn+uint64(n) || c.State() != Active {
+					t.Fatalf("probe round %d: sent %d datagrams, want %d in %s", round+1, n, wantPackets, tc.name)
+				}
+				for j, d := range p.packets[:n] {
+					if packetKind(d.Data[0], Version1) != tc.kind || !s.previous(pn+uint64(j)).eliciting ||
+						s.previous(pn+uint64(j)).crypto.length != 0 || tc.space == 0 && len(d.Data) < minInitialSize {
+						t.Fatalf("probe round %d: want %s PING with no acknowledged CRYPTO", round+1, tc.name)
+					}
+				}
+				p.receiveServer(n)
+				if tc.space == 0 {
+					serverACK(true)
+					if c.inFlight != 0 || c.peerValidated {
+						t.Fatal("Initial ACK should empty the flight without proving validation")
+					}
+				} else if round == 2 {
+					serverACK(true)
+					if c.inFlight != 0 || !c.peerValidated || c.Confirmed() || c.NextTimeout() != c.idleAt {
+						t.Fatal("Handshake ACK should disarm the PTO with no packets in flight")
+					}
+				} else {
+					serverACK(false) // Drop the Handshake ACK and keep probing.
+				}
+			}
+			p.now = max(p.now, p.server.NextTimeout())
+			p.server.HandleTimeout(p.now)
+			if p.now >= idle {
+				t.Fatal("server recovery exceeded the original idle window")
+			}
+			finishFeatureHandshake(p)
+		})
+	}
+}
+
 func TestAdaptivePacketThreshold(t *testing.T) {
 	c := recoveryConn()
 	s := &c.spaces[2]
