@@ -126,3 +126,19 @@ func checkSilentPathFailure(p *corePair) {
 		p.t.Errorf("connection sent %d datagrams after validation expiry, want 0", n)
 	}
 }
+func TestEarlyPathFrames(t *testing.T) {
+	var c Conn
+	challenge := []byte{0x1a, 1, 2, 3, 4, 5, 6, 7, 8}
+	if eliciting, _, err := c.framesAt(2, challenge, true, 0); err != nil || eliciting != 0x1a {
+		t.Fatalf("0-RTT PATH_CHALLENGE = (%#x, %v), want an ack-eliciting frame", eliciting, err)
+	}
+	if len(c.path.responses) != 1 || c.path.responses[0].token != 0x0102030405060708 {
+		t.Fatal("0-RTT PATH_CHALLENGE did not queue the matching response")
+	}
+	for _, typ := range []byte{2, 3, 6, 7, 0x1b, 0x1e} {
+		frame := append([]byte{typ}, make([]byte, 8)...)
+		if _, trigger, err := c.framesAt(2, frame, true, 0); err != ErrProtocol || trigger != uint64(typ) {
+			t.Errorf("0-RTT frame %#x = (%#x, %v), want PROTOCOL_VIOLATION", typ, trigger, err)
+		}
+	}
+}

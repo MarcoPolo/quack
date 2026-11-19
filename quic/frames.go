@@ -36,7 +36,7 @@ func (c *Conn) framesAt(i int, data []byte, early bool, localSequence uint64) (u
 		if typ != 0 && typ != newConnectionIDFrame && typ != 0x1a && typ != 0x1b {
 			c.path.nonProbing = true
 		}
-		if early && (typ == 2 || typ == 3 || typ == 6 || typ == 7 || typ == 0x1a || typ == 0x1b || typ == 0x1e) {
+		if early && (typ == 2 || typ == 3 || typ == 6 || typ == 7 || typ == 0x1b || typ == 0x1e) {
 			return 0, typ, ErrProtocol
 		}
 		switch {
