@@ -32,6 +32,7 @@ type requestState struct {
 	id           uint64
 	data         [MaxRequest]byte
 	n            int
+	bytes        uint64
 	active, done bool
 	file         fs.File
 }
@@ -41,6 +42,7 @@ type Responder struct {
 	requests       []requestState
 	inlineRequests [quic.MaxConcurrentStreams]requestState
 	served         int
+	servedBytes    uint64
 	chunk          [32 << 10]byte
 }
 
@@ -110,10 +112,12 @@ func (r *Responder) Step(c *quic.Conn) error {
 			if _, err := c.Write(id, r.chunk[:n], fin); err != nil {
 				return err
 			}
+			state.bytes += uint64(n)
 			if fin {
 				state.close()
 				state.done = true
 				r.served++
+				r.servedBytes += state.bytes
 				break
 			}
 			if n == 0 {
@@ -140,6 +144,9 @@ func (r *Responder) Close() {
 
 // Served returns the number of HQ request streams handled on this connection.
 func (r *Responder) Served() int { return r.served }
+
+// ServedBytes is the total response size of streams for which FIN was queued.
+func (r *Responder) ServedBytes() uint64 { return r.servedBytes }
 
 func (r *Responder) Complete() bool {
 	if r.served == 0 {

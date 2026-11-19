@@ -28,6 +28,7 @@ import (
 	qgo "github.com/quic-go/quic-go"
 	"golang.org/x/sys/unix"
 
+	"origin.cursor.com/marcopolo/m-quic/internal/benchworker"
 	"origin.cursor.com/marcopolo/m-quic/internal/callgrind"
 	"origin.cursor.com/marcopolo/m-quic/internal/perfcount"
 	"origin.cursor.com/marcopolo/m-quic/internal/testutil"
@@ -197,18 +198,8 @@ func runQuicGo(ctx context.Context, sock net.PacketConn, cfg *tls.Config, server
 			return err
 		}
 		defer conn.CloseWithError(0, "")
-		s, err := conn.OpenStreamSync(ctx)
+		s, err := benchworker.OpenRequest(ctx, conn, request, m.begin)
 		if err != nil {
-			return err
-		}
-		if deadline, ok := ctx.Deadline(); ok {
-			s.SetDeadline(deadline)
-		}
-		m.begin()
-		if _, err = io.WriteString(s, request); err != nil {
-			return err
-		}
-		if err = s.Close(); err != nil {
 			return err
 		}
 		_, err = io.Copy(body, s)
@@ -225,14 +216,7 @@ func runQuicGo(ctx context.Context, sock net.PacketConn, cfg *tls.Config, server
 		return err
 	}
 	defer conn.CloseWithError(0, "")
-	s, err := conn.AcceptStream(ctx)
-	if err != nil {
-		return err
-	}
-	if deadline, ok := ctx.Deadline(); ok {
-		s.SetDeadline(deadline)
-	}
-	b, err := io.ReadAll(io.LimitReader(s, int64(len(request)+1)))
+	s, b, err := benchworker.AcceptRequest(ctx, conn, len(request))
 	if err != nil {
 		return err
 	}
@@ -251,15 +235,8 @@ func runQuicGo(ctx context.Context, sock net.PacketConn, cfg *tls.Config, server
 	if err := s.Close(); err != nil {
 		return err
 	}
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-conn.Context().Done():
-		var close *qgo.ApplicationError
-		err := context.Cause(conn.Context())
-		if !errors.As(err, &close) || !close.Remote || close.ErrorCode != 0 {
-			return fmt.Errorf("expected clean peer close: %w", err)
-		}
+	if err := benchworker.WaitForPeerClose(ctx, conn); err != nil {
+		return err
 	}
 	m.finish()
 	return nil

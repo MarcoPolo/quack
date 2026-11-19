@@ -61,6 +61,8 @@ func (s *plainSocket) receive(in *batch) (int, error) {
 
 func (s *plainSocket) close() {}
 
+func (s *plainSocket) capabilities() SocketCapabilities { return SocketCapabilities{} }
+
 func newPlainPacketSocket(conn net.PacketConn, peer netip.AddrPort) plainSocket {
 	socket := &plainPacketSocket{conn: conn}
 	socket.setPeer(peer)

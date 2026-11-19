@@ -376,6 +376,10 @@ func (s *linuxSocket) close() {
 	}
 }
 
+func (s *linuxSocket) capabilities() SocketCapabilities {
+	return SocketCapabilities{GSO: s.gso && s.conn.RemoteAddr() == nil, GRO: s.gro}
+}
+
 // routeUDPPayload queries the route selected for the peer without connecting a
 // shared listener. Preserve a specifically bound source address.
 func routeUDPPayload(conn *net.UDPConn, peer netip.AddrPort) int {

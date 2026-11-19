@@ -22,12 +22,14 @@ func Serve(ctx context.Context, sock net.PacketConn, cfg quic.Config, files fs.F
 
 // ServerEvent describes a change in the observed connection state.
 type ServerEvent struct {
+	Socket                SocketCapabilities
 	PLPMTU                int
 	PeerAddress           netip.AddrPort
 	PathValidated         bool
 	ID                    string
 	Version               uint32
 	Streams               int
+	BytesServed           uint64
 	State                 quic.State
 	Session               quic.SessionInfo
 	Recovery              quic.RecoveryStats
@@ -97,6 +99,10 @@ func serve(ctx context.Context, sock net.PacketConn, cfg quic.Config, files fs.F
 				app.responder.Close()
 			}
 			if c.State() == quic.Closed {
+				if report != nil {
+					app.event.State = quic.Closed
+					report(app.event)
+				}
 				delete(apps, c)
 			}
 		}
@@ -133,9 +139,10 @@ func serve(ctx context.Context, sock net.PacketConn, cfg quic.Config, files fs.F
 				if entry.id == "" {
 					entry.id = string(c.LocalID())
 				}
-				event := ServerEvent{PeerAddress: endpoint.PeerAddress(c), PathValidated: c.PathValidated(), ID: entry.id, Version: c.Version(), PLPMTU: c.PLPMTU(), Retry: c.RetryValidated(), State: c.State(), Session: c.SessionInfo(), Recovery: c.RecoveryStats(), Confirmed: c.Confirmed(), KeyUpdated: c.KeyUpdateConfirmed()}
+				event := ServerEvent{Socket: wire.capabilities(), PeerAddress: endpoint.PeerAddress(c), PathValidated: c.PathValidated(), ID: entry.id, Version: c.Version(), PLPMTU: c.PLPMTU(), Retry: c.RetryValidated(), State: c.State(), Session: c.SessionInfo(), Recovery: c.RecoveryStats(), Confirmed: c.Confirmed(), KeyUpdated: c.KeyUpdateConfirmed()}
 				if r != nil {
 					event.Streams = r.Served()
+					event.BytesServed = r.ServedBytes()
 				}
 				if err := c.Err(); err != nil {
 					var peerClose *quic.PeerClose

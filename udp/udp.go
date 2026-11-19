@@ -73,9 +73,14 @@ func Fetch(ctx context.Context, sock net.PacketConn, peer netip.AddrPort, tlsCon
 	return FetchMany(ctx, sock, peer, quic.Config{TLS: tlsConfig, Random: rand.Reader, WallTime: time.Now()}, []Request{{Path: path, Destination: dst}}, obs)
 }
 
-// FetchOptions configure behaviors specific to an hq client invocation.
+// SocketCapabilities reports the offloads enabled in the UDP adapter.
+type SocketCapabilities struct {
+	GSO, GRO bool
+}
+
 // ClientEvent describes a connection attempt when the fetch driver exits.
 type ClientEvent struct {
+	Socket                                                   SocketCapabilities
 	PLPMTU                                                   int
 	ID                                                       string
 	Version                                                  uint32
@@ -85,9 +90,13 @@ type ClientEvent struct {
 	Confirmed, Retry, KeyUpdateInitiated, KeyUpdateConfirmed bool
 }
 
+// FetchOptions configure behaviors specific to an hq client invocation.
 type FetchOptions struct {
-	Report                              func(ClientEvent)
-	WaitForPeerClose                    bool
+	Report           func(ClientEvent)
+	WaitForPeerClose bool
+	// ReturnAfterClose skips the closing period after transmitting a local
+	// close. It has no effect when WaitForPeerClose is set.
+	ReturnAfterClose                    bool
 	UpdateKeys                          bool
 	RequireResumption, RequireEarlyData bool
 }
@@ -121,9 +130,11 @@ func FetchManyWithOptions(ctx context.Context, sock net.PacketConn, peer netip.A
 	requested, first := 0, 0
 	remaining := len(requests)
 	updateKeys := options.UpdateKeys
+	var capabilities *SocketCapabilities
 	if options.Report != nil {
+		capabilities = new(SocketCapabilities)
 		defer func() {
-			options.Report(ClientEvent{ID: string(c.LocalID()), Version: c.Version(), PLPMTU: c.PLPMTU(), Streams: requested - remaining,
+			options.Report(ClientEvent{Socket: *capabilities, ID: string(c.LocalID()), Version: c.Version(), PLPMTU: c.PLPMTU(), Streams: requested - remaining,
 				Session: c.SessionInfo(), Recovery: c.RecoveryStats(), Confirmed: c.Confirmed(), Retry: c.RetryReceived(),
 				KeyUpdateInitiated: options.UpdateKeys && !updateKeys, KeyUpdateConfirmed: c.KeyUpdateConfirmed()})
 		}()
@@ -200,7 +211,7 @@ func FetchManyWithOptions(ctx context.Context, sock net.PacketConn, peer netip.A
 			return false, nil
 		}
 		return remaining == 0, nil
-	}, obs, options.WaitForPeerClose)
+	}, obs, options, capabilities)
 }
 
 func unmap(p netip.AddrPort) netip.AddrPort { return netip.AddrPortFrom(p.Addr().Unmap(), p.Port()) }
@@ -218,7 +229,7 @@ func isTimeout(err error) bool {
 	return err != nil && errors.As(err, &e) && e.Timeout()
 }
 
-func run(ctx context.Context, sock net.PacketConn, peer netip.AddrPort, c *quic.Conn, app func() (bool, error), obs Observer, waitForPeerClose bool) error {
+func run(ctx context.Context, sock net.PacketConn, peer netip.AddrPort, c *quic.Conn, app func() (bool, error), obs Observer, options FetchOptions, capabilities *SocketCapabilities) error {
 	start := time.Now()
 	var in, out batch
 	established, completed := false, false
@@ -228,10 +239,13 @@ func run(ctx context.Context, sock net.PacketConn, peer netip.AddrPort, c *quic.
 		return err
 	}
 	defer wire.close()
+	if capabilities != nil {
+		defer func() { *capabilities = wire.capabilities() }()
+	}
 	sends, _ := obs.(SendObserver)
 	for {
 		if err := ctx.Err(); err != nil {
-			if completed && !waitForPeerClose {
+			if completed && !options.WaitForPeerClose {
 				return nil
 			}
 			return err
@@ -277,14 +291,21 @@ func run(ctx context.Context, sock net.PacketConn, peer netip.AddrPort, c *quic.
 			}
 		}
 		if c.State() == quic.Closed {
-			if completed && (!waitForPeerClose || cleanPeerClose(c.Err())) {
+			if completed && (!options.WaitForPeerClose || cleanPeerClose(c.Err())) {
 				return nil
 			}
 			return c.Err()
 		}
-		if completed && !waitForPeerClose && c.State() == quic.Active {
-			c.CloseWithError(now, 0, "")
-			continue
+		if completed && !options.WaitForPeerClose {
+			switch c.State() {
+			case quic.Active:
+				c.CloseWithError(now, 0, "")
+				continue
+			case quic.Closing:
+				if options.ReturnAfterClose && !c.Pending() {
+					return nil
+				}
+			}
 		}
 		if err := c.Err(); err != nil {
 			if !completed || !cleanPeerClose(err) {
