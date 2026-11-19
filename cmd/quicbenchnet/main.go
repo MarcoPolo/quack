@@ -37,18 +37,7 @@ func listenUDP(addr netip.AddrPort) (*net.UDPConn, error) {
 	if addr.Addr().Is4() {
 		network = "udp4"
 	}
-	sock, err := net.ListenUDP(network, net.UDPAddrFromAddrPort(addr))
-	if err != nil {
-		return nil, err
-	}
-	// Request the same effective minimum as quic-go, subject to the
-	// kernel's net.core.rmem_max and wmem_max. Linux doubles these values.
-	const buffer = 7 << 20
-	if err := errors.Join(sock.SetReadBuffer(buffer), sock.SetWriteBuffer(buffer)); err != nil {
-		sock.Close()
-		return nil, err
-	}
-	return sock, nil
+	return net.ListenUDP(network, net.UDPAddrFromAddrPort(addr))
 }
 
 func serverTLS(certPath, keyPath string) (*tls.Config, error) {

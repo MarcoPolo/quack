@@ -17,6 +17,7 @@ import (
 
 const batchSize = 32
 const receiveSize = quic.MaxDatagramSize
+const targetSocketBuffer = 7 << 20
 
 type batch struct {
 	packets   [batchSize]quic.Datagram
@@ -73,9 +74,11 @@ func Fetch(ctx context.Context, sock net.PacketConn, peer netip.AddrPort, tlsCon
 	return FetchMany(ctx, sock, peer, quic.Config{TLS: tlsConfig, Random: rand.Reader, WallTime: time.Now()}, []Request{{Path: path, Destination: dst}}, obs)
 }
 
-// SocketCapabilities reports the offloads enabled in the UDP adapter.
+// SocketCapabilities reports the enabled UDP offloads and the actual socket
+// buffer sizes in bytes. A zero size means it could not be read.
 type SocketCapabilities struct {
-	GSO, GRO bool
+	GSO, GRO                  bool
+	ReceiveBuffer, SendBuffer int
 }
 
 // ClientEvent describes a connection attempt when the fetch driver exits.

@@ -5,6 +5,7 @@ package udp
 import (
 	"bytes"
 	"net"
+	"net/netip"
 	"testing"
 	"time"
 
@@ -12,6 +13,56 @@ import (
 
 	"origin.cursor.com/marcopolo/m-quic/quic"
 )
+
+func TestLinuxSocketBuffers(t *testing.T) {
+	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if err := conn.SetReadBuffer(16 << 20); err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.SetWriteBuffer(targetSocketBuffer); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := conn.SyscallConn()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sizes := func() (receive, send int) {
+		t.Helper()
+		var readErr, writeErr error
+		err := raw.Control(func(fd uintptr) {
+			receive, readErr = unix.GetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_RCVBUF)
+			send, writeErr = unix.GetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_SNDBUF)
+		})
+		if err != nil || readErr != nil || writeErr != nil {
+			t.Fatalf("read socket buffers: %v, %v, %v", err, readErr, writeErr)
+		}
+		return receive, send
+	}
+	_, targetSend := sizes()
+	if err := conn.SetWriteBuffer(8 << 10); err != nil {
+		t.Fatal(err)
+	}
+	beforeReceive, beforeSend := sizes()
+	s, err := newPacketSocket(conn, netip.AddrPort{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.close()
+	receive, send := sizes()
+	if c := s.capabilities(); c.ReceiveBuffer != receive || c.SendBuffer != send {
+		t.Fatalf("socket reports %+v, want receive=%d send=%d", c, receive, send)
+	}
+	if receive < beforeReceive || beforeReceive >= targetSocketBuffer && receive != beforeReceive {
+		t.Fatalf("receive buffer changed from %d to %d", beforeReceive, receive)
+	}
+	if send < max(targetSend, beforeSend) {
+		t.Fatalf("send buffer is %d, want at least the supported target %d (was %d)", send, targetSend, beforeSend)
+	}
+}
 
 func TestLinuxSocketBatch(t *testing.T) {
 	open := func() *net.UDPConn {

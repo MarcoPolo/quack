@@ -14,6 +14,7 @@ type plainSocket struct {
 	conn    *net.UDPConn
 	peer    netip.AddrPort
 	generic *plainPacketSocket
+	buffers SocketCapabilities
 }
 
 func (s *plainSocket) setPeer(peer netip.AddrPort) error {
@@ -61,7 +62,7 @@ func (s *plainSocket) receive(in *batch) (int, error) {
 
 func (s *plainSocket) close() {}
 
-func (s *plainSocket) capabilities() SocketCapabilities { return SocketCapabilities{} }
+func (s *plainSocket) capabilities() SocketCapabilities { return s.buffers }
 
 func newPlainPacketSocket(conn net.PacketConn, peer netip.AddrPort) plainSocket {
 	socket := &plainPacketSocket{conn: conn}

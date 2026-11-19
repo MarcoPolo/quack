@@ -58,6 +58,8 @@ func newSocket(conn *net.UDPConn, peer netip.AddrPort) (*linuxSocket, error) {
 	var dfErr error
 	var familyKnown bool
 	if err := raw.Control(func(fd uintptr) {
+		s.buffers.ReceiveBuffer = raiseSocketBuffer(int(fd), unix.SO_RCVBUF, unix.SO_RCVBUFFORCE)
+		s.buffers.SendBuffer = raiseSocketBuffer(int(fd), unix.SO_SNDBUF, unix.SO_SNDBUFFORCE)
 		addr, _ := unix.Getsockname(int(fd))
 		switch addr.(type) {
 		case *unix.SockaddrInet4:
@@ -95,6 +97,27 @@ func newSocket(conn *net.UDPConn, peer netip.AddrPort) (*linuxSocket, error) {
 		}
 	}
 	return s, nil
+}
+
+func raiseSocketBuffer(fd, option, force int) int {
+	size, err := unix.GetsockoptInt(fd, unix.SOL_SOCKET, option)
+	if err != nil {
+		return 0
+	}
+	if size >= targetSocketBuffer {
+		return size
+	}
+	// Linux doubles the requested size for kernel overhead. Like quic-go,
+	// request 7 MiB and use the reported size to check the minimum.
+	_ = unix.SetsockoptInt(fd, unix.SOL_SOCKET, option, targetSocketBuffer)
+	size, _ = unix.GetsockoptInt(fd, unix.SOL_SOCKET, option)
+	if size < targetSocketBuffer {
+		// This requires CAP_NET_ADMIN. Keep the clamped size if denied.
+		if err := unix.SetsockoptInt(fd, unix.SOL_SOCKET, force, targetSocketBuffer); err == nil {
+			size, _ = unix.GetsockoptInt(fd, unix.SOL_SOCKET, option)
+		}
+	}
+	return size
 }
 func (s *linuxSocket) setPeer(peer netip.AddrPort) error {
 	if s.generic != nil {
@@ -377,7 +400,10 @@ func (s *linuxSocket) close() {
 }
 
 func (s *linuxSocket) capabilities() SocketCapabilities {
-	return SocketCapabilities{GSO: s.gso && s.conn.RemoteAddr() == nil, GRO: s.gro}
+	caps := s.plainSocket.capabilities()
+	caps.GSO = s.gso && s.conn.RemoteAddr() == nil
+	caps.GRO = s.gro
+	return caps
 }
 
 // routeUDPPayload queries the route selected for the peer without connecting a
