@@ -1,15 +1,19 @@
 package simtest
 
 import (
+	"bytes"
 	"context"
+	cryptorand "crypto/rand"
 	"math/rand/v2"
 	"net"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/marcopolo/simnet"
 
+	"origin.cursor.com/marcopolo/m-quic/hq"
 	"origin.cursor.com/marcopolo/m-quic/quic"
 	"origin.cursor.com/marcopolo/m-quic/udp"
 )
@@ -84,4 +88,113 @@ func TestImpairment(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestRequestRecoveryWithOnlyPMTUFeedback(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clientTLS, serverTLS, data := workload(t, 1)
+		data = data[:128]
+		n := newNetwork(10 * time.Millisecond)
+		var dropACKs atomic.Bool
+		firstProbeDropped, repeatProbePassed := false, false
+		ackDrops := 0
+		server := &droppingConn{
+			PacketConn: packetConn{endpoint(n, serverAddr, fastLink, fastLink)},
+			drop: func(b []byte, _ net.Addr) bool {
+				if b[0]&0x80 != 0 {
+					return false
+				}
+				if len(b) >= 1200 {
+					if !firstProbeDropped {
+						firstProbeDropped = true
+						return true
+					}
+					repeatProbePassed = dropACKs.Load()
+				}
+				// After confirmation, standalone ACKs are the only small
+				// server datagrams in this workload. The response is 128 bytes.
+				if dropACKs.Load() && len(b) < 64 {
+					ackDrops++
+					return true
+				}
+				return false
+			},
+		}
+		startNetwork(t, n)
+		startMServer(t, server, serverTLS, data, nil)
+		peer := net.UDPAddrFromAddrPort(serverAddr)
+		sock := packetConn{endpoint(n, clientAddr(9000), fastLink, fastLink)}
+		defer sock.Close()
+		client, err := quic.NewClient(quic.Config{TLS: clientTLS, Random: cryptorand.Reader, PathUDPPayloadLimit: 1200})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer client.Close()
+		start := time.Now()
+		now := func() quic.Time { return quic.Time(time.Since(start)) }
+		if err := sock.SetReadDeadline(start.Add(3 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		var wire [quic.DatagramSize]byte
+		out := []quic.Datagram{{Data: wire[:0]}}
+		send := func() {
+			t.Helper()
+			for client.Send(now(), out) == 1 {
+				if _, err := sock.WriteTo(out[0].Data, peer); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		receive := func() {
+			t.Helper()
+			n, _, err := sock.ReadFrom(wire[:])
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := client.Receive(now(), []quic.Datagram{{Data: wire[:n]}}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for !client.Confirmed() {
+			send()
+			receive()
+		}
+		send()
+		dropACKs.Store(true)
+		id, err := hq.Request(client, "/file")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if client.Send(now(), out) != 1 || out[0].Data[0]&0x80 != 0 {
+			t.Fatal("missing first 1-RTT request packet to drop")
+		}
+		// Later incomplete requests elicit ACKs without generating responses.
+		for range 3 {
+			id, err := client.OpenStream()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := client.Write(id, []byte("GET "), false); err != nil {
+				t.Fatal(err)
+			}
+		}
+		send()
+		// Drive the client without PTO so only received ACKs can recover the request.
+		var got [128]byte
+		read := 0
+		for {
+			receive()
+			send()
+			n, fin := client.Read(id, got[read:])
+			read += n
+			if fin {
+				break
+			}
+		}
+		synctest.Wait()
+		if !firstProbeDropped || ackDrops == 0 || !repeatProbePassed || !bytes.Equal(got[:read], data) {
+			t.Fatalf("first probe dropped=%t, standalone ACK drops=%d, later probe passed=%t, response bytes=%d",
+				firstProbeDropped, ackDrops, repeatProbePassed, read)
+		}
+	})
 }

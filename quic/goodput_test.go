@@ -196,8 +196,7 @@ func TestRunnerGoodput(t *testing.T) {
 					for _, d := range batch[:n] {
 						if from == 0 && started != 0 {
 							// Established client datagrams carry one 1-RTT packet.
-							// ACK-only packets are absent from the in-flight list.
-							if carriesACK(&c.spaces[2], pn) {
+							if c.spaces[2].previous(pn).ackThrough != 0 {
 								acks++
 							}
 							pn++
@@ -215,14 +214,4 @@ func TestRunnerGoodput(t *testing.T) {
 			t.Fatalf("transfer timed out after %d bytes", read)
 		})
 	}
-}
-
-func carriesACK(s *space, pn uint64) bool {
-	for i := s.active - 1; i >= 0; i-- {
-		p := &s.sent[i]
-		if p.pn <= pn {
-			return p.pn < pn || p.ackThrough != 0
-		}
-	}
-	return true
 }

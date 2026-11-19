@@ -159,7 +159,8 @@ func (c *Conn) sendPath(out *Datagram) bool {
 	if kind == 0 || budget < c.pathPacketOverhead() {
 		return false
 	}
-	n := c.sendPacket(2, out.Data[:0:min(budget, minInitialSize)], false, kind, token)
+	// ACK is a non-probing frame. Keep validation on other paths probing-only.
+	n := c.sendPacket(2, out.Data[:0:min(budget, minInitialSize)], false, kind, token, addr != p.peer)
 	if n == 0 {
 		return false
 	}

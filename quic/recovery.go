@@ -67,6 +67,7 @@ func (c *Conn) acknowledge(i int, r *reader, ecn bool) error {
 	for {
 		for pn := max(start, s.historyFloor, s.ackedThrough); pn < end; pn++ {
 			p := s.previous(pn)
+			ackThrough = max(ackThrough, p.ackThrough)
 			if p.status == packetLost {
 				c.recoveryStats.SpuriousLosses++
 				if p.lossEvent != 0 && p.lossEvent == c.undo.event {
@@ -93,7 +94,6 @@ func (c *Conn) acknowledge(i int, r *reader, ecn bool) error {
 				continue
 			}
 			c.inFlight -= p.size
-			ackThrough = max(ackThrough, p.ackThrough)
 			if i == 2 && c.mtu.size != 0 {
 				c.pmtuACK(p)
 			}
@@ -140,8 +140,8 @@ func (c *Conn) acknowledge(i int, r *reader, ecn bool) error {
 	if ackThrough > s.oldestPN {
 		s.oldestPN = ackThrough
 		s.recv.discardBefore(ackThrough)
-		if s.recv.n == 0 {
-			s.ack, s.ackDeferred, s.ackCount = false, false, 0
+		if s.largestEliciting <= s.oldestPN {
+			s.ack, s.ackCount = false, 0
 		}
 	}
 	s.largestAck = max(s.largestAck, largest+1)

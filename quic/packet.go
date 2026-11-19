@@ -147,7 +147,7 @@ func (c *Conn) receivePacket(b []byte, ecn ECN) (int, error) {
 		expected = max(expected, s.recv.a[s.recv.n-1].end)
 	}
 	pn := decodePN(expected, truncated, uint(n*8))
-	if c.close.state == Active && (pn < s.oldestPN || s.recv.contains(pn)) {
+	if c.close.state == Active && pn < expected && (pn < s.oldestPN || s.recv.contains(pn)) {
 		return end, nil
 	}
 	h := p[:off+n]
@@ -228,7 +228,10 @@ func (c *Conn) receivePacket(b []byte, ecn ECN) (int, error) {
 	if pn >= expected {
 		s.largestReceivedAt = c.now
 	}
-	if !s.recv.add(pn, pn+1) {
+	if pn == expected && s.recv.n > 0 {
+		// Extend the newest range directly for in-order packets.
+		s.recv.a[s.recv.n-1].end = pn + 1
+	} else if !s.recv.add(pn, pn+1) {
 		old := s.recv.a[0]
 		if pn < old.start {
 			return end, nil
@@ -252,7 +255,8 @@ func (c *Conn) receivePacket(b []byte, ecn ECN) (int, error) {
 		if ecn >= ECT1 && ecn <= CE {
 			s.receivedECN[ecn]++
 		}
-		if eliciting {
+		if eliciting && pn >= s.oldestPN && err == nil {
+			s.largestEliciting = max(s.largestEliciting, pn+1)
 			s.scheduleACK(c.now, i != 2 || !confirmed || pn != expected || ecn == CE)
 		}
 	}
@@ -310,7 +314,7 @@ func (c *Conn) sendBatch(out []Datagram, limit int) int {
 		}
 		if size := c.mtu.target; c.pmtuReady() && (!c.server || c.validated) && cap(out[j].Data) >= size &&
 			c.inFlight+size <= c.cwnd && c.spaces[2].active < len(c.spaces[2].sent)-2 {
-			if n := c.sendPacket(2, out[j].Data[:0:size], true, 0, 0); n != 0 {
+			if n := c.sendPacket(2, out[j].Data[:0:size], true, 0, 0, false); n != 0 {
 				out[j].Data = out[j].Data[:n]
 				out[j].probeOwner, out[j].probeNumber = c, c.mtu.probe
 				c.sentBytes += n
@@ -325,7 +329,7 @@ func (c *Conn) sendBatch(out []Datagram, limit int) int {
 		}
 		written := false
 		for i := firstSpace; i < len(c.spaces); i++ {
-			if n := c.sendPacket(i, out[j].Data[:0:limit], false, 0, 0); n > 0 {
+			if n := c.sendPacket(i, out[j].Data[:0:limit], false, 0, 0, false); n > 0 {
 				out[j].Data = out[j].Data[:n]
 				c.sentBytes += n
 				written = true
@@ -344,7 +348,7 @@ func (c *Conn) sendBatch(out []Datagram, limit int) int {
 	}
 	return len(out)
 }
-func (c *Conn) sendPacket(i int, b []byte, mtuProbe bool, pathKind byte, pathToken uint64) int {
+func (c *Conn) sendPacket(i int, b []byte, mtuProbe bool, pathKind byte, pathToken uint64, probingOnly bool) int {
 	s := &c.spaces[i]
 	key := &s.tx
 	early := i == 2 && key.aead == nil && c.EarlyReady()
@@ -381,11 +385,35 @@ func (c *Conn) sendPacket(i int, b []byte, mtuProbe bool, pathKind byte, pathTok
 		b = append(b, c.remote[:c.remoteLen]...)
 	}
 	off := len(b)
-	var body segment
 	closing := c.close.state == Closing
 	if closing && c.close.pending&(1<<i) == 0 {
 		return 0
 	}
+	ackDue := !early && (s.ack || s.ackCount != 0 && c.now >= s.ackAt)
+	pn := s.next
+	b = binary.BigEndian.AppendUint32(b, uint32(pn))
+	var ackThrough uint64
+	if !early && (ackDue || s.largestEliciting > s.oldestPN) && !probingOnly {
+		before := len(b)
+		var delay uint64
+		if i == 2 {
+			delay = uint64(max(0, c.now-s.largestReceivedAt)) / 8000
+		}
+		if pathKind != 0 && cap(b)-len(b)-16-9 < maxAckSize {
+			// Address validation can have a small amplification budget.
+			var scratch [maxAckSize]byte
+			ack := appendAck(scratch[:0], &s.recv, delay, s.receivedECN)
+			if len(ack) <= cap(b)-len(b)-16-9 {
+				b = append(b, ack...)
+			}
+		} else {
+			b = appendAck(b, &s.recv, delay, s.receivedECN)
+		}
+		if len(b) > before {
+			ackThrough = s.recv.a[s.recv.n-1].end
+		}
+	}
+	var body segment
 	probing := !closing && c.probe > 0 && c.probeSpace == i
 	canSend := i != 2 || probing || c.pacingLimit < 0 || c.inFlight+cap(b) <= c.pacingLimit
 	if pathKind != 0 {
@@ -396,56 +424,41 @@ func (c *Conn) sendPacket(i int, b []byte, mtuProbe bool, pathKind byte, pathTok
 			return 0
 		}
 		body.kind = pmtuPing
-	} else if !closing && !s.ackDeferred && (probing && s.active < len(s.sent) || c.inFlight+cap(b) <= c.cwnd && s.active < len(s.sent)-2) {
+	} else if !closing && (probing && s.active < len(s.sent) || c.inFlight+cap(b) <= c.cwnd && s.active < len(s.sent)-2) {
 		if canSend {
-			body = c.nextSegment(i, probing, uint64(cap(b)-off-4-16))
+			body = c.nextSegment(i, probing, uint64(cap(b)-len(b)-16))
 		} else {
 			c.pacingBlocked = true
 		}
 	}
-	ackDue := !early && (s.ack || s.ackCount != 0 && (c.now >= s.ackAt || body.kind != 0))
 	if !closing && !ackDue && body.kind == 0 {
 		return 0
 	}
-	pn := s.next
 	s.next++
 	if s.next > uint64(len(s.history)) {
 		s.historyFloor = s.next - uint64(len(s.history))
 	}
-	*s.previous(pn) = packetHistory{time: c.now, rttKnown: c.srtt != 0, eliciting: body.kind != 0}
-	b = binary.BigEndian.AppendUint32(b, uint32(pn))
+	*s.previous(pn) = packetHistory{time: c.now, ackThrough: ackThrough, rttKnown: c.srtt != 0, eliciting: body.kind != 0}
+	// A probe can be lost because its path or size is still unvalidated.
+	// Keep the regular ACK scheduled so the probe cannot suppress it.
+	if ackThrough != 0 && !mtuProbe && pathKind == 0 {
+		s.ack, s.ackCount = false, 0
+	}
 	if closing {
 		b = c.appendClose(i, b)
 		c.close.pending &^= 1 << i
 	} else if pathKind != 0 {
 		b = binary.BigEndian.AppendUint64(append(b, pathKind), pathToken)
 		if cap(b) >= minInitialSize {
-			padding := b[len(b) : minInitialSize-16]
-			clear(padding)
+			clear(b[len(b) : minInitialSize-16])
 			b = b[:minInitialSize-16]
 		}
 	} else if mtuProbe {
+		b = append(b, 1)
+		clear(b[len(b) : cap(b)-16])
 		b = b[:cap(b)-16]
-		clear(b[off+4:])
-		b[off+4] = 1
 	} else {
 		b = c.appendSegment(i, b, body)
-	}
-	var ackThrough uint64
-	if !closing && !mtuProbe && pathKind == 0 && ackDue {
-		var scratch [160]byte
-		var delay uint64
-		if i == 2 {
-			delay = uint64(max(0, c.now-s.largestReceivedAt)) / 8000
-		}
-		ack := appendAck(scratch[:0], &s.recv, delay, s.receivedECN)
-		if len(b)+len(ack)+16 <= cap(b) {
-			b = append(b, ack...)
-			ackThrough = s.recv.a[s.recv.n-1].end
-			s.ack, s.ackDeferred, s.ackCount = false, false, 0
-		} else {
-			s.ackDeferred = true
-		}
 	}
 	if i == 0 && (!c.server || body.kind != 0 || closing) {
 		for len(b) < minInitialSize-16 {
@@ -466,7 +479,7 @@ func (c *Conn) sendPacket(i int, b []byte, mtuProbe bool, pathKind byte, pathTok
 		b[off+j] ^= mask[j+1]
 	}
 	if body.kind != 0 {
-		s.sent[s.active] = sentPacket{pn: pn, ackThrough: ackThrough, time: c.now, size: len(b), body: body}
+		s.sent[s.active] = sentPacket{pn: pn, time: c.now, size: len(b), body: body}
 		s.active++
 		if mtuProbe {
 			c.mtu.probe = pn + 1
@@ -503,10 +516,16 @@ func (c *Conn) sendPacket(i int, b []byte, mtuProbe bool, pathKind byte, pathTok
 	}
 	return len(b)
 }
+
+const (
+	maxAckRanges = 8
+	maxAckSize   = 2 + 8*(6+2*(maxAckRanges-1)) // Type, range count, and up to eight bytes per varint.
+)
+
 func appendAck(b []byte, s *ranges, delay uint64, ecn [4]uint64) []byte {
 	last := s.a[s.n-1]
 	// Keep the ACK frame bounded so there is always room for a segment.
-	n := min(s.n, 8)
+	n := min(s.n, maxAckRanges)
 	typ := byte(2)
 	if ecn[ECT0]|ecn[ECT1]|ecn[CE] != 0 {
 		typ = 3

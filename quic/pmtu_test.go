@@ -102,24 +102,26 @@ func TestPMTUProbeFailurePreservesCongestionWindow(t *testing.T) {
 	for _, method := range []string{"timeout", "local EMSGSIZE", "recovery loss"} {
 		t.Run(method, func(t *testing.T) {
 			p := newCorePair(t, false, DatagramSize, DatagramSize)
+			p.server.keyUpdatePing = true
+			p.sendServer()
 			p.client.resetPMTU()
 			p.prepare()
 			cwnd := p.client.cwnd
-			if n := p.client.Send(p.now, p.packets[:]); n != 1 || p.client.inFlight != minInitialSize {
-				t.Fatal("probe missing from bytes in flight")
+			s := &p.client.spaces[2]
+			if n := p.client.Send(p.now, p.packets[:1]); n != 1 || p.client.inFlight != minInitialSize || s.previous(s.next-1).ackThrough == 0 {
+				t.Fatal("expected an ACK-bearing probe counted in bytes in flight")
 			}
 			switch method {
 			case "timeout":
-				p.client.HandleTimeout(p.client.NextTimeout())
+				p.client.HandleTimeout(p.client.mtu.next)
 			case "local EMSGSIZE":
 				p.packets[0].ReportTooLarge()
 			case "recovery loss":
-				s := &p.client.spaces[2]
 				s.largestAck = s.next + 3
 				p.client.detectLoss(2)
 			}
 			if p.client.cwnd != cwnd || p.client.inFlight != 0 || p.client.mtu.probe != 0 ||
-				p.client.spaces[2].retries != 0 || p.client.recoveryStart >= 0 {
+				s.retries != 0 || p.client.recoveryStart >= 0 || p.client.mtu.largeLosses != 0 {
 				t.Fatal("probe failure affected congestion recovery")
 			}
 		})

@@ -127,10 +127,10 @@ type segment struct {
 	fin    bool
 }
 type sentPacket struct {
-	pn, ackThrough uint64
-	time           Time
-	size           int
-	body           segment
+	pn   uint64
+	time Time
+	size int
+	body segment
 }
 type lossStatus uint8
 
@@ -142,6 +142,7 @@ const (
 
 type packetHistory struct {
 	time                Time
+	ackThrough          uint64 // Largest packet number carried in an ACK, plus one.
 	lossEvent           uint32
 	status              lossStatus
 	rttKnown, eliciting bool
@@ -163,7 +164,8 @@ type space struct {
 	phaseStart, txPhaseStart                            uint64
 	rx, tx                                              packetKey
 	recv                                                ranges
-	ack, ackDeferred                                    bool
+	largestEliciting                                    uint64 // Largest received ack-eliciting packet number, plus one.
+	ack                                                 bool
 	ackCount                                            uint8
 	ackAt, largestReceivedAt                            Time
 	receivedECN                                         [4]uint64

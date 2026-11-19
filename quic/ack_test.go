@@ -1,6 +1,10 @@
 package quic
 
-import "testing"
+import (
+	"bytes"
+	"net/netip"
+	"testing"
+)
 
 func TestApplicationACKScheduling(t *testing.T) {
 	for _, tc := range []struct {
@@ -42,5 +46,160 @@ func TestApplicationACKScheduling(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestRequestRecoveryWithoutServerACKOnlyPackets(t *testing.T) {
+	for _, carrier := range []string{"PMTU probe", "HANDSHAKE_DONE"} {
+		t.Run(carrier, func(t *testing.T) {
+			p := newCorePair(t, false, DatagramSize, DatagramSize)
+			p.client.pacing, p.server.pacing = pacer{}, pacer{}
+			id, err := p.client.OpenStream()
+			if err != nil {
+				t.Fatal(err)
+			}
+			request := []byte("GET /file\r\n")
+			if _, err := p.client.Write(id, request, true); err != nil {
+				t.Fatal(err)
+			}
+			p.prepare()
+			if p.client.Send(p.now, p.packets[:1]) != 1 {
+				t.Fatal("missing first request packet to drop")
+			}
+
+			// Deliver later ack-eliciting traffic and drop every standalone ACK.
+			// CE forces immediate ACK_ECN feedback without advancing to PTO.
+			s := &p.server.spaces[2]
+			for range 4 {
+				p.client.keyUpdatePing = true
+				p.prepare()
+				if p.client.Send(p.now, p.packets[:1]) != 1 {
+					t.Fatal("missing later PING")
+				}
+				p.packets[0].ECN = CE
+				p.receiveServer(1)
+				p.prepare()
+				if p.server.Send(p.now, p.packets[:1]) != 1 || s.previous(s.next-1).eliciting {
+					t.Fatal("expected a standalone server ACK")
+				}
+			}
+			if p.server.Send(p.now, p.packets[:1]) != 0 || p.server.StreamOpen(id) {
+				t.Fatal("server should have no ACK due or request to process")
+			}
+
+			if carrier == "PMTU probe" {
+				p.server.changePMTU(minInitialSize)
+				p.server.beginPMTUSearch()
+			} else {
+				p.server.handshakeDone = true
+			}
+			p.prepare()
+			if p.server.Send(p.now, p.packets[:1]) != 1 || !s.previous(s.next-1).eliciting {
+				t.Fatal("missing server probe or control packet")
+			}
+			if carrier == "PMTU probe" && (len(p.packets[0].Data) != DatagramSize || p.packets[0].probeOwner != p.server) {
+				t.Fatalf("invalid PMTU probe of %d bytes", len(p.packets[0].Data))
+			}
+			if err := p.client.Receive(p.now, p.packets[:1]); err != nil {
+				t.Fatal(err)
+			}
+			if p.client.spaces[2].retries != 1 {
+				t.Fatal("server packet did not expose the lost request")
+			}
+
+			p.sendClient()
+			buf := make([]byte, len(request))
+			if n, fin := p.server.Read(id, buf); n != len(request) || !fin || !bytes.Equal(buf, request) {
+				t.Fatalf("server read %q, FIN %t", buf[:n], fin)
+			}
+			if carrier == "PMTU probe" && (p.server.PLPMTU() != DatagramSize || p.server.inFlight != 0) {
+				t.Fatal("acknowledged probe did not raise PLPMTU and leave flight")
+			}
+			response := []byte("response")
+			if _, err := p.server.Write(id, response, true); err != nil {
+				t.Fatal(err)
+			}
+			p.sendServer()
+			if n, fin := p.client.Read(id, buf); n != len(response) || !fin || !bytes.Equal(buf[:n], response) {
+				t.Fatalf("client read %q, FIN %t", buf[:n], fin)
+			}
+		})
+	}
+}
+
+func TestACKOfACKOnlyPacketTrimsRanges(t *testing.T) {
+	p := newCorePair(t, false, DatagramSize, DatagramSize)
+	p.client.keyUpdatePing = true
+	p.sendClient()
+	s := &p.server.spaces[2]
+	p.now += localMaxAckDelay
+	p.prepare()
+	ackPN := s.next
+	if p.server.Send(p.now, p.packets[:1]) != 1 || s.previous(ackPN).eliciting {
+		t.Fatal("missing standalone ACK")
+	}
+	through := s.previous(ackPN).ackThrough
+	if through == 0 || through != s.largestEliciting {
+		t.Fatal("standalone ACK did not cover the latest PING")
+	}
+
+	// The peer can include the ACK-only packet when it later sends an ACK.
+	ackRecovery(t, p.server, 2, ackPN)
+	if s.oldestPN != through || s.recv.contains(through-1) {
+		t.Fatal("acknowledged receive range was retained")
+	}
+	p.server.keyUpdatePing = true
+	p.prepare()
+	if p.server.Send(p.now, p.packets[:1]) != 1 || s.previous(s.next-1).ackThrough != 0 {
+		t.Fatal("retired ACK was repeated on a later PING")
+	}
+}
+
+func TestHandshakePTORepeatsACK(t *testing.T) {
+	client, server := featureConfigs(t)
+	p := newFeaturePair(t, client, server)
+	p.sendClient()
+	p.sendServer()
+	s := &p.client.spaces[1]
+	if !p.client.Ready() || p.client.Confirmed() || s.largestEliciting == 0 {
+		t.Fatal("expected the server Handshake flight before confirmation")
+	}
+	p.prepare()
+	pn := s.next
+	p.client.Send(p.now, p.packets[:]) // Drop the client Handshake flight, including its ACK.
+	if s.next != pn+1 || s.previous(pn).ackThrough != s.largestEliciting || s.ack {
+		t.Fatal("missing ACK on the original Handshake flight")
+	}
+	p.now = p.client.NextTimeout()
+	p.client.HandleTimeout(p.now)
+	if p.client.probe == 0 || p.client.probeSpace != 1 {
+		t.Fatal("expected a Handshake PTO")
+	}
+	p.prepare()
+	pn = s.next
+	if p.client.Send(p.now, p.packets[:1]) != 1 || s.next != pn+1 || s.previous(pn).ackThrough != s.largestEliciting {
+		t.Fatal("Handshake PTO did not repeat the ACK")
+	}
+	p.receiveServer(1)
+	finishFeatureHandshake(p)
+}
+
+func TestPathResponseRepeatsACKOnActivePath(t *testing.T) {
+	p := newCorePair(t, true, DatagramSize, DatagramSize)
+	p.client.keyUpdatePing = true
+	p.sendClient()
+	s := &p.server.spaces[2]
+	for _, addr := range []netip.AddrPort{p.peer, netip.MustParseAddrPort("127.0.0.1:12346")} {
+		p.server.path.source, p.server.path.received = addr, minInitialSize
+		var token [8]byte
+		p.server.receiveChallenge(token[:])
+		p.prepare()
+		pn := s.next
+		if !p.server.sendPath(&p.packets[0]) || p.packets[0].pathAddr != addr || len(p.packets[0].Data) != minInitialSize {
+			t.Fatal("missing padded PATH_RESPONSE")
+		}
+		if got, want := s.previous(pn).ackThrough != 0, addr == p.peer; got != want {
+			t.Fatalf("PATH_RESPONSE on %v carried ACK: %t, want %t", addr, got, want)
+		}
 	}
 }
