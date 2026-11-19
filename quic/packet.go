@@ -97,8 +97,10 @@ func (c *Conn) receivePacket(b []byte, ecn ECN, receivedAt Time) (int, bool, uin
 			return 0, false, 0, nil
 		}
 		r := reader{b: b[off:]}
+		var tokenLen uint64
 		if i == 0 {
-			r.take(r.v())
+			tokenLen = r.v()
+			r.take(tokenLen)
 		}
 		n := r.v()
 		if r.bad || n > uint64(len(r.b)) {
@@ -106,7 +108,7 @@ func (c *Conn) receivePacket(b []byte, ecn ECN, receivedAt Time) (int, bool, uin
 		}
 		off = len(b) - len(r.b)
 		end = off + int(n)
-		if b[0]&0x40 == 0 {
+		if b[0]&0x40 == 0 || !c.server && tokenLen != 0 {
 			return end, false, 0, nil
 		}
 	} else {

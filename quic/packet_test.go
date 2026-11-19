@@ -75,3 +75,18 @@ func TestDiscardClearedFixedBit(t *testing.T) {
 		}
 	})
 }
+
+func TestClientDiscardsInitialWithToken(t *testing.T) {
+	client, server := featureConfigs(t)
+	p := newFeaturePair(t, client, server)
+	c := p.client
+	first := longFirst(0, 3, c.Version())
+	withToken := initialTestPacket(c, first, 0, []byte{0xff}, []byte{1})
+	withoutToken := initialTestPacket(c, first, 1, nil, []byte{1})
+	if err := c.Receive(p.now, []Datagram{{Data: append(withToken, withoutToken...)}}); err != nil {
+		t.Fatal(err)
+	}
+	if s := &c.spaces[0]; s.recv.contains(0) || !s.recv.contains(1) || c.State() != Active {
+		t.Fatalf("Initial receive ranges = %+v, state = %v, want only the packet without a token on an active connection", s.recv.a[:s.recv.n], c.State())
+	}
+}
