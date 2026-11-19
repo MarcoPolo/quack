@@ -43,6 +43,76 @@ func ackRecoveryECN(t *testing.T, c *Conn, space int, ce uint64, pns ...uint64) 
 	}
 }
 
+func TestServerPTOSuspendsWithoutAmplificationCredit(t *testing.T) {
+	client, server := featureConfigs(t)
+	client.TLS.CurvePreferences = []tls.CurveID{tls.X25519}
+	server.TLS.CurvePreferences = client.TLS.CurvePreferences
+	p := newFeaturePair(t, client, server)
+	p.sendClient()
+	for p.server = range p.endpoint.Connections() {
+	}
+	c := p.server
+	if c == nil {
+		t.Fatal("server did not accept ClientHello")
+	}
+	p.prepare()
+	if n := c.Send(p.now, p.packets[:]); n != 2 {
+		t.Fatalf("first server flight sent %d datagrams, want two", n)
+	}
+	// Lose the first flight and the server's first PTO probe. The one
+	// padded ClientHello leaves enough credit for that probe only.
+	p.now = c.NextTimeout()
+	c.HandleTimeout(p.now)
+	p.prepare()
+	if n := c.Send(p.now, p.packets[:]); n != 1 || c.ptoCount != 1 {
+		t.Fatalf("first PTO sent %d datagrams with backoff count %d", n, c.ptoCount)
+	}
+	if credit := 3*c.receivedBytes - c.sentBytes; c.validated || credit <= 0 || credit >= c.MaxUDPPayloadSize() {
+		t.Fatalf("expected positive credit below one probe datagram, got %d bytes", credit)
+	}
+
+	period := c.ptoPeriod(0)
+	for range 5 {
+		if at := c.NextTimeout(); at != c.idleAt {
+			t.Errorf("blocked server armed timeout at %v ns, want idle timeout at %v ns", at, c.idleAt)
+		}
+		p.now += period
+		c.HandleTimeout(p.now)
+	}
+	if c.ptoCount != 1 {
+		t.Errorf("blocked server increased PTO backoff count from 1 to %d", c.ptoCount)
+	}
+
+	// The client's padded PTO probe restores credit without validating the
+	// address. The elapsed server PTO becomes actionable upon receipt.
+	p.client.HandleTimeout(p.now)
+	p.prepare()
+	if n := p.client.Send(p.now, p.packets[:1]); n != 1 || len(p.packets[0].Data) < minInitialSize {
+		t.Fatal("client did not send a padded Initial probe")
+	}
+	p.receiveServer(1)
+	if c.validated {
+		t.Fatal("receiving an Initial unexpectedly validated the client address")
+	}
+	at := c.NextTimeout()
+	if at > p.now {
+		t.Fatalf("elapsed server PTO did not rearm for immediate send: next timeout in %v ns (base PTO %v ns)", at-p.now, period)
+	}
+	c.HandleTimeout(p.now)
+	if c.ptoCount != 2 {
+		t.Fatalf("expected a new PTO round after credit returned, backoff count = %d", c.ptoCount)
+	}
+	p.prepare()
+	initial := &c.spaces[0]
+	pn := initial.next
+	if n := c.Send(p.now, p.packets[:1]); n != 1 || initial.next == pn || !initial.previous(pn).eliciting {
+		t.Fatal("server did not send an ack-eliciting Initial probe after credit returned")
+	}
+	if c.sentBytes > 3*c.receivedBytes {
+		t.Fatal("server probe exceeded amplification credit")
+	}
+}
+
 func TestServerPTOProbesInitialAndHandshake(t *testing.T) {
 	for _, tc := range []struct {
 		name string

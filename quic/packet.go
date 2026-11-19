@@ -323,6 +323,10 @@ func (c *Conn) Send(now Time, out []Datagram) int {
 	return n
 }
 
+func (c *Conn) amplificationBlocked(size int) bool {
+	return c.server && !c.validated && c.sentBytes+size > 3*c.receivedBytes
+}
+
 func (c *Conn) sendBatch(out []Datagram, limit int) int {
 	firstSpace := 0
 	for firstSpace < 2 && c.spaces[firstSpace].discarded {
@@ -333,7 +337,7 @@ func (c *Conn) sendBatch(out []Datagram, limit int) int {
 		out[j].ECN = NotECT
 		out[j].probeOwner = nil
 		out[j].pathAddr = netip.AddrPort{}
-		canSendDatagram := cap(out[j].Data) >= limit && (!c.server || c.validated || c.sentBytes+limit <= 3*c.receivedBytes)
+		canSendDatagram := cap(out[j].Data) >= limit && !c.amplificationBlocked(limit)
 		// Give an expired delayed ACK the regular send slot. Path and PMTU
 		// probes can carry an ACK but leave it pending for a regular packet.
 		ackDue := canSendDatagram && c.close.state == Active && app.ackCount != 0 && c.now >= app.ackAt

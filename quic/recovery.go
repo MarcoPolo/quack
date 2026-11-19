@@ -513,6 +513,10 @@ func (c *Conn) deadline() (Time, int, bool) {
 	}
 	loss, pto := Never, Never
 	lossSpace, ptoSpace := 0, 0
+	// RFC 9002 §6.2.2.1 and Appendices A.6 and A.8. An unvalidated
+	// server needs credit for a probe datagram. Recompute on each call so
+	// new receive credit can restore the PTO, even if it is already due.
+	ptoBlocked := c.amplificationBlocked(c.MaxUDPPayloadSize())
 	for i := range c.spaces {
 		s := &c.spaces[i]
 		if s.discarded {
@@ -526,7 +530,7 @@ func (c *Conn) deadline() (Time, int, bool) {
 				lossSpace = i
 			}
 		}
-		if !c.hasRecoveryPackets(i) || (i == 2 && !c.confirmed) {
+		if ptoBlocked || !c.hasRecoveryPackets(i) || (i == 2 && !c.confirmed) {
 			continue
 		}
 		if t := s.lastEliciting + (c.ptoPeriod(i) << min(c.ptoCount, 16)); t < pto {
@@ -571,7 +575,7 @@ func (c *Conn) NextTimeout() Time {
 		// An ACK blocked by amplification must wait for receive credit or
 		// path validation. An expired ACK deadline would prevent UDP reads.
 		if !s.discarded && s.tx.aead != nil && s.ackCount != 0 && !s.ack &&
-			(c.validated || !c.server || c.sentBytes+c.MaxUDPPayloadSize() <= 3*c.receivedBytes) {
+			!c.amplificationBlocked(c.MaxUDPPayloadSize()) {
 			deadline = min(deadline, s.ackAt)
 		}
 	}
