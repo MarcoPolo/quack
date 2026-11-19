@@ -213,7 +213,8 @@ func (c *Conn) receivePacket(b []byte, ecn ECN, receivedAt Time) (int, error) {
 	if c.path.source != c.path.peer && (i != 2 || early || !c.confirmed) {
 		return end, nil
 	}
-	if i != 2 && c.gotRemote && !equalCID(src, c.remote[:c.remoteLen]) {
+	initial := &c.peerCIDs.initial
+	if i != 2 && c.gotRemote && !equalCID(src, initial.id[:initial.length]) {
 		return end, nil
 	}
 	if !c.server && i == 0 && version != c.versions.current {
@@ -224,8 +225,7 @@ func (c *Conn) receivePacket(b []byte, ecn ECN, receivedAt Time) (int, error) {
 		c.versions.alternateRX = packetKey{}
 	}
 	if !c.gotRemote && i == 0 {
-		c.remoteLen = copy(c.remote[:], src)
-		c.gotRemote = true
+		c.setInitialPeerCID(src)
 	}
 	if c.server && i == 1 {
 		c.validated = true
@@ -517,6 +517,10 @@ func (c *Conn) sendPacket(i int, b []byte, mtuProbe bool, pathFrames []byte, pro
 		if body.kind == 4 {
 			history.resetStream = body.stream + 1
 		}
+		if body.kind == retireConnectionIDFrame {
+			history.retirePeerCID = body.stream + 1
+			c.peerCIDs.sentRetirement(body.stream, pn)
+		}
 		if body.kind == 6 {
 			if c.server && probing && i < 2 {
 				for {
@@ -714,10 +718,15 @@ func (c *Conn) nextSegment(i int, probing bool, budget uint64) segment {
 		}
 	}
 	if i == 2 {
-		if pending := c.clientCIDs.pending; pending != 0 && s.tx.aead != nil && budget >= 42 {
+		if s.tx.aead != nil {
+			if p := c.peerCIDs.nextRetirement(budget); p.kind != 0 {
+				return p
+			}
+		}
+		if pending := c.clientCIDs.pending; pending != 0 && s.tx.aead != nil && budget >= maxNewClientCIDFrameSize {
 			index := bits.TrailingZeros8(pending)
 			c.clientCIDs.pending &^= 1 << index
-			return segment{kind: 0x18, offset: c.clientCIDs.entries[index].sequence}
+			return segment{kind: newConnectionIDFrame, offset: c.clientCIDs.entries[index].sequence}
 		}
 		if c.keyUpdatePing && !probing {
 			c.keyUpdatePing = false
@@ -796,7 +805,7 @@ func (c *Conn) nextOutstandingProbe(s *space, budget uint64) segment {
 				}
 			}
 		}
-		if p.kind == 0 || p.kind == 0x18 && budget < 34 {
+		if p.kind == 0 || p.kind == newConnectionIDFrame && budget < maxNewClientCIDFrameSize {
 			continue
 		}
 		if packet.pn >= s.probeCursor {
@@ -844,8 +853,12 @@ func (c *Conn) pendingSegment(p segment) segment {
 		if p.offset != c.peerBidi {
 			return segment{}
 		}
-	case 0x18:
+	case newConnectionIDFrame:
 		if c.clientCID(p.offset) == nil {
+			return segment{}
+		}
+	case retireConnectionIDFrame:
+		if !c.peerCIDs.retirementPending(p) {
 			return segment{}
 		}
 	case 8:
@@ -906,13 +919,13 @@ func (c *Conn) appendSegment(i int, b []byte, p segment) []byte {
 		b = b[:start+int(p.length)]
 		ringRead(b[start:], s.out, p.offset)
 		return b
-	case 0x18:
+	case newConnectionIDFrame:
 		entry := c.clientCID(p.offset)
 		b = varint(append(b, p.kind), p.offset)
 		b = append(varint(b, entry.retirePrior), byte(len(entry.id)))
 		b = append(b, entry.id[:]...)
 		return append(b, entry.token[:]...)
-	case 0x10, 0x12, 0x16:
+	case 0x10, 0x12, 0x16, retireConnectionIDFrame:
 		return varint(append(b, p.kind), p.offset)
 	case 0x11:
 		b = varint(append(b, p.kind), c.streams[p.stream].id)

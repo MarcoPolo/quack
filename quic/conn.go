@@ -152,6 +152,7 @@ type packetHistory struct {
 	rttKnown, eliciting bool
 	timeThresholdLoss   bool
 	resetStream         uint8 // Stream slot plus one, or zero.
+	retirePeerCID       uint8 // Retirement slot plus one, or zero.
 	crypto              cryptoSpan
 }
 
@@ -221,6 +222,7 @@ type Conn struct {
 	close                                                    closeState
 	path                                                     pathState
 	clientCIDs                                               clientCIDs
+	peerCIDs                                                 peerCIDState
 	keyUpdatePing                                            bool
 	sessions, allowEarly, earlyRejected                      bool
 	early                                                    packetKey
@@ -377,8 +379,11 @@ func newConn(cfg Config, dst, src []byte, server bool, slot int, original []byte
 	} else {
 		c.originalLen = copy(c.original[:], dst)
 	}
-	c.remoteLen = copy(c.remote[:], src)
-	c.gotRemote = server
+	if server {
+		c.setInitialPeerCID(src)
+	} else {
+		c.remoteLen = copy(c.remote[:], src)
+	}
 	if err := c.setInitialKeys(version); err != nil {
 		return nil, err
 	}
@@ -429,7 +434,8 @@ func (c *Conn) parameters() []byte {
 	p = append(p, c.local[:c.localLen]...)
 	for _, param := range [...]struct{ id, value uint64 }{
 		{1, 30000}, {3, uint64(c.udpPayload)}, {4, c.connWindow}, {5, c.streamWindow}, {6, c.streamWindow},
-		{8, c.localBidi}, {9, 0}, {10, 3}, {11, uint64(localMaxAckDelay / Time(time.Millisecond))}, {14, 2},
+		{8, c.localBidi}, {9, 0}, {10, 3}, {11, uint64(localMaxAckDelay / Time(time.Millisecond))},
+		{activeConnectionIDLimitParam, activeConnectionIDLimit},
 	} {
 		var buf [8]byte
 		v := varint(buf[:0], param.value)
@@ -445,13 +451,16 @@ func (c *Conn) parameters() []byte {
 func (c *Conn) peerParameters(p []byte) error {
 	r := reader{b: p}
 	var seen uint64
-	activeCIDLimit := uint64(2)
+	peerCIDLimit := uint64(defaultActiveConnectionIDLimit)
 	for len(r.b) > 0 && !r.bad {
 		id := r.v()
 		data := r.take(r.v())
 		if id < 64 {
 			bit := uint64(1) << id
 			if seen&bit != 0 {
+				if id == activeConnectionIDLimitParam {
+					return errTransportParameter
+				}
 				return ErrProtocol
 			}
 			seen |= bit
@@ -472,10 +481,18 @@ func (c *Conn) peerParameters(p []byte) error {
 				return ErrProtocol
 			}
 		case 15:
-			if !bytes.Equal(data, c.remote[:c.remoteLen]) {
+			initial := &c.peerCIDs.initial
+			if !bytes.Equal(data, initial.id[:initial.length]) {
 				return ErrProtocol
 			}
-		case 1, 3, 4, 5, 6, 8, 10, 11, 14:
+		case activeConnectionIDLimitParam:
+			v := reader{b: data}
+			n := v.v()
+			if v.bad || len(v.b) != 0 || n < 2 {
+				return errTransportParameter
+			}
+			peerCIDLimit = n
+		case 1, 3, 4, 5, 6, 8, 10, 11:
 			v := reader{b: data}
 			n := v.v()
 			if v.bad || len(v.b) != 0 {
@@ -516,11 +533,6 @@ func (c *Conn) peerParameters(p []byte) error {
 					return ErrProtocol
 				}
 				c.maxAckDelay = Time(n) * 1e6
-			case 14:
-				if n < 2 {
-					return ErrProtocol
-				}
-				activeCIDLimit = n
 			}
 		}
 	}
@@ -530,8 +542,8 @@ func (c *Conn) peerParameters(p []byte) error {
 	if r.bad || seen&(1<<15) == 0 || (!c.server && (seen&1 == 0 || (seen&(1<<16) != 0) != (c.retryLen != 0))) {
 		return ErrProtocol
 	}
+	c.peerCIDs.limit = peerCIDLimit
 	if !c.server {
-		c.clientCIDs.limit = uint8(min(activeCIDLimit, maxClientCIDs))
 		return c.supplyClientCIDs(0)
 	}
 	return nil
@@ -900,7 +912,7 @@ func (c *Conn) Pending() bool {
 		return c.close.state == Closing && c.close.pending != 0
 	}
 
-	if len(c.path.responses) != 0 {
+	if len(c.path.responses) != 0 || c.peerCIDs.queuedRetirements != 0 {
 		return true
 	}
 	if c.inFlight != 0 || c.pmtuReady() || c.keyUpdatePing || c.handshakeDone || c.spaces[2].tx.aead != nil && c.clientCIDs.pending != 0 || c.advertiseData || c.advertiseBidi || c.advertiseBlocked {

@@ -87,6 +87,9 @@ func (c *Conn) acknowledge(i int, r *reader, ecn bool) error {
 				if i == 2 && p.resetStream != 0 {
 					c.acknowledgeReset(p.resetStream-1, pn)
 				}
+				if i == 2 && p.retirePeerCID != 0 {
+					c.peerCIDs.ackRetirement(p.retirePeerCID-1, pn)
+				}
 			}
 			if p.status == packetLost {
 				c.recoveryStats.SpuriousLosses++
@@ -125,6 +128,9 @@ func (c *Conn) acknowledge(i int, r *reader, ecn bool) error {
 			if p.body.kind == 4 {
 				// An outstanding packet can outlive its history entry.
 				c.acknowledgeReset(p.body.stream, p.pn)
+			}
+			if p.body.kind == retireConnectionIDFrame {
+				c.peerCIDs.ackRetirement(p.body.stream, p.pn)
 			}
 			if s.earlyStreams != nil {
 				for _, b := range s.takeEarlyStreams(p.pn) {
@@ -391,7 +397,9 @@ func (c *Conn) detectLoss(i int) {
 			c.undo.event = 0
 		}
 		c.inFlight -= p.size
-		if !s.queuePacketRetries(p) {
+		if p.body.kind == retireConnectionIDFrame {
+			c.peerCIDs.lostRetirement(p.body, p.pn)
+		} else if !s.queuePacketRetries(p) {
 			c.err = ErrProtocol
 			c.startClose(0x1, false, "retransmission queue full")
 			return

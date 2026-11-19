@@ -15,11 +15,13 @@ const maxCloseReason = 256
 type transportError uint64
 
 const (
-	errFlowControl   transportError = 0x3
-	errStreamLimit   transportError = 0x4
-	errStreamState   transportError = 0x5
-	errFinalSize     transportError = 0x6
-	errFrameEncoding transportError = 0x7
+	errFlowControl        transportError = 0x3
+	errStreamLimit        transportError = 0x4
+	errStreamState        transportError = 0x5
+	errFinalSize          transportError = 0x6
+	errFrameEncoding      transportError = 0x7
+	errTransportParameter transportError = 0x8
+	errConnectionIDLimit  transportError = 0x9
 )
 
 func (e transportError) Error() string {
@@ -34,6 +36,10 @@ func (e transportError) Error() string {
 		return "quic: final size error"
 	case errFrameEncoding:
 		return "quic: frame encoding error"
+	case errTransportParameter:
+		return "quic: transport parameter error"
+	case errConnectionIDLimit:
+		return "quic: connection ID limit error"
 	}
 	return ErrProtocol.Error()
 }

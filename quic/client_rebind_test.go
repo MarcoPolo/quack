@@ -92,7 +92,7 @@ func TestClientAnswersRebindingChallengeOnSpareCID(t *testing.T) {
 				}
 				// The simulated peer records the advertised spare CID for use
 				// as the destination on its first packet to the rebound path.
-				data := openClientShortPacket(t, p, d)
+				data := openShortTestPacket(t, &p.client.spaces[2].tx, p.server.localLen, d)
 				if len(data) >= 28 && bytes.Equal(data[:4], []byte{0x18, 1, 0, 8}) {
 					spare = bytes.Clone(data[4:12])
 				}
@@ -144,11 +144,17 @@ func TestClientSuppliesCIDForSecondRebind(t *testing.T) {
 		retirePrior uint64
 	}
 	ids := map[uint64]advertisedCID{0: {id: bytes.Clone(p.client.local[:p.client.localLen])}}
+	holdRetirement := true
+	retirementSent := false
 	p.drop = func(fromClient bool, d Datagram) bool {
-		if !fromClient || p.server == nil || d.Data[0]&0x80 != 0 {
+		if p.server == nil || d.Data[0]&0x80 != 0 || !fromClient && !holdRetirement {
 			return false
 		}
-		r := reader{b: openClientShortPacket(t, p, d)}
+		sender, receiver := p.client, p.server
+		if !fromClient {
+			sender, receiver = receiver, sender
+		}
+		r := reader{b: openShortTestPacket(t, &sender.spaces[2].tx, receiver.localLen, d)}
 		typ := r.v()
 		if typ == 2 || typ == 3 {
 			r.v()
@@ -166,7 +172,11 @@ func TestClientSuppliesCIDForSecondRebind(t *testing.T) {
 			}
 			typ = r.v()
 		}
-		if typ == 0x18 {
+		if !fromClient && typ == retireConnectionIDFrame && r.v() == 0 {
+			retirementSent = true
+			return true
+		}
+		if fromClient && typ == newConnectionIDFrame {
 			seq, prior := r.v(), r.v()
 			id := bytes.Clone(r.take(uint64(r.take(1)[0])))
 			r.take(16)
@@ -229,22 +239,36 @@ func TestClientSuppliesCIDForSecondRebind(t *testing.T) {
 			t.Fatalf("CID %d requests retirement through %d, want %d (exclusive)", seq, spare.retirePrior, seq-1)
 		}
 		if spare.retirePrior != 0 {
-			// Explicit retirement follows the request, after an in-flight
-			// packet on the old CID has been accepted.
+			// The old CID still accepts packets while retirement is in flight.
 			cid := ids[0].id
 			p.server.remoteLen = copy(p.server.remote[:], cid)
 			pn := sendServerTestFrames(p, []byte{1})
 			if !p.client.spaces[2].recv.contains(pn) {
 				t.Fatal("discarded an in-flight packet before its CID was retired")
 			}
+			if !retirementSent {
+				t.Fatal("peer did not send RETIRE_CONNECTION_ID for the old CID")
+			}
+			// Allow recovery to deliver a fresh copy of the retirement.
+			holdRetirement = false
 			p.server.remoteLen = copy(p.server.remote[:], ids[1].id)
-			sendServerTestFrames(p, []byte{0x19, 0})
+			for attempts := 0; attempts < 4 && p.client.clientCID(0) != nil; attempts++ {
+				if at, _, _ := p.server.deadline(); at != Never {
+					p.now = max(p.now, at)
+					p.server.HandleTimeout(p.now)
+				}
+				p.exchange()
+			}
+			if p.client.clientCID(0) != nil {
+				t.Fatal("peer did not recover the lost retirement")
+			}
 			p.server.remoteLen = copy(p.server.remote[:], cid)
 			pn = sendServerTestFrames(p, []byte{1})
 			if p.client.spaces[2].recv.contains(pn) {
 				t.Fatal("accepted a packet after its CID was retired")
 			}
 		}
+		p.server.peerCIDs.current = seq
 		p.server.remoteLen = copy(p.server.remote[:], spare.id)
 		p.peer = netip.AddrPortFrom(p.peer.Addr(), port)
 		p.client.keyUpdatePing = true
@@ -270,10 +294,9 @@ func TestClientSuppliesCIDForSecondRebind(t *testing.T) {
 	}
 }
 
-func openClientShortPacket(t *testing.T, p *corePair, d Datagram) []byte {
+func openShortTestPacket(t *testing.T, key *packetKey, cidLen int, d Datagram) []byte {
 	t.Helper()
-	key := &p.client.spaces[2].tx
-	off := 1 + p.server.localLen
+	off := 1 + cidLen
 	header := bytes.Clone(d.Data[:off+4])
 	mask := key.headerMask(d.Data[off+4 : off+20])
 	header[0] ^= mask[0] & 0x1f

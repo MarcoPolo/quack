@@ -3,6 +3,7 @@ package quic
 import "io"
 
 const maxClientCIDs = 4
+const maxNewClientCIDFrameSize = 1 + 8 + 8 + 1 + 8 + 16
 
 // Servers route through the endpoint's fixed CID and do not issue spare IDs.
 type clientCIDs struct {
@@ -13,7 +14,6 @@ type clientCIDs struct {
 	latestUsed  uint64
 	retirePrior uint64
 	pending     uint8
-	limit       uint8
 }
 
 type clientCID struct {
@@ -26,6 +26,7 @@ type clientCID struct {
 
 func (c *Conn) supplyClientCIDs(received uint64) error {
 	ids := &c.clientCIDs
+	limit := int(min(c.peerActiveConnectionIDLimit(), maxClientCIDs))
 	ids.latestUsed = max(ids.latestUsed, received)
 
 	active := 0
@@ -39,7 +40,7 @@ func (c *Conn) supplyClientCIDs(received uint64) error {
 			}
 		}
 	}
-	if active == int(ids.limit) && ids.latestUsed == ids.next-1 &&
+	if active == limit && ids.latestUsed == ids.next-1 &&
 		ids.latestUsed > ids.retirePrior && !waitingForRetire {
 		// The peer has used the last spare. Request retirement of older
 		// IDs to make room for new ones (RFC 9000 §§5.1.1–5.1.2, 9.5).
@@ -48,7 +49,7 @@ func (c *Conn) supplyClientCIDs(received uint64) error {
 	}
 	for i := range ids.entries {
 		entry := &ids.entries[i]
-		if active >= int(ids.limit) {
+		if active >= limit {
 			break
 		}
 		if entry.valid {

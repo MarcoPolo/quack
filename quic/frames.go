@@ -24,7 +24,7 @@ func (c *Conn) framesAt(i int, data []byte, early bool, localSequence uint64) (u
 			continue
 		}
 		typ := r.v()
-		if typ != 0 && typ != 0x18 && typ != 0x1a && typ != 0x1b {
+		if typ != 0 && typ != newConnectionIDFrame && typ != 0x1a && typ != 0x1b {
 			c.path.nonProbing = true
 		}
 		if early && (typ == 2 || typ == 3 || typ == 6 || typ == 7 || typ == 0x1a || typ == 0x1b || typ == 0x1e) {
@@ -191,18 +191,14 @@ func (c *Conn) framesAt(i int, data []byte, early bool, localSequence uint64) (u
 			if s := c.streamFor(id); s != nil && !s.finReceived && !s.recvReset && limit == s.localLimit {
 				s.windowUpdate.blocked = true
 			}
-		case typ == 0x18:
-			r.v()
-			r.v()
-			n := r.take(1)
-			if n == nil || n[0] == 0 || n[0] > 20 {
-				return 0, ErrProtocol
+		case typ == newConnectionIDFrame:
+			if err := c.receiveNewConnectionID(&r); err != nil {
+				return 0, err
 			}
-			r.take(uint64(n[0]) + 16)
-		case typ == 0x19:
+		case typ == retireConnectionIDFrame:
 			sequence := r.v()
-			if i != 2 || r.bad {
-				return 0, ErrProtocol
+			if r.bad {
+				return 0, errFrameEncoding
 			}
 			if err := c.retireClientCID(sequence, localSequence); err != nil {
 				return 0, err
