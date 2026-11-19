@@ -18,6 +18,33 @@ func versionNegotiation(dst, src []byte, versions ...uint32) []byte {
 	return b
 }
 
+func TestVersionNegotiationLongConnectionIDs(t *testing.T) {
+	client, server := featureConfigs(t)
+	server.EnableVersion2 = true
+	p := newFeaturePair(t, client, server)
+	for _, ids := range [][2]int{{21, 8}, {8, 21}, {255, 255}} {
+		dst := bytes.Repeat([]byte{0x12}, ids[0])
+		src := bytes.Repeat([]byte{0x34}, ids[1])
+		b := binary.BigEndian.AppendUint32([]byte{0x80}, unknownVersion)
+		b = append(append(b, byte(len(dst))), dst...)
+		b = append(append(b, byte(len(src))), src...)
+		b = append(b, make([]byte, minInitialSize-len(b))...)
+		p.endpoint.Receive(p.now, []AddressedDatagram{{Datagram: Datagram{Data: b}, Addr: p.peer}})
+		p.prepare()
+		want := versionNegotiation(src, dst, Version1, Version2)
+		n := p.endpoint.Send(p.now, p.addressed[:1])
+		d := p.addressed[0]
+		if n != 1 || d.Addr != p.peer || d.Data[0]&0x80 == 0 || !bytes.Equal(d.Data[1:], want[1:]) {
+			t.Errorf("CID lengths %v: sent %d packets, want VN echoing both CIDs", ids, n)
+		}
+		b[0] = longFirst(0, 3, Version1)
+		binary.BigEndian.PutUint32(b[1:], Version1)
+		if _, _, initial := p.endpoint.destination(AddressedDatagram{Datagram: Datagram{Data: b}, Addr: p.peer}); initial {
+			t.Errorf("CID lengths %v: accepted oversized CIDs for v1", ids)
+		}
+	}
+}
+
 func TestClientVersionNegotiationAbandons(t *testing.T) {
 	for _, version := range []uint32{unknownVersion, Version2} {
 		client, server := featureConfigs(t)

@@ -933,21 +933,23 @@ func longHeader(b []byte) (int, []byte, []byte, bool) {
 	if len(b) < 7 || !supportsVersion(binary.BigEndian.Uint32(b[1:5]), true) {
 		return 0, nil, nil, false
 	}
-	return longHeaderIDs(b)
+	off, dst, src, ok := longHeaderIDs(b)
+	if !ok || len(dst) > 20 || len(src) > 20 {
+		return 0, nil, nil, false
+	}
+	return off, dst, src, true
 }
 
+// longHeaderIDs parses the version-independent portion of a long header.
 func longHeaderIDs(b []byte) (int, []byte, []byte, bool) {
 	if len(b) < 7 {
 		return 0, nil, nil, false
 	}
 	r := reader{b: b[5:]}
 	n := r.take(1)[0]
-	if n > 20 {
-		return 0, nil, nil, false
-	}
 	dst := r.take(uint64(n))
 	p := r.take(1)
-	if p == nil || p[0] > 20 {
+	if p == nil {
 		return 0, nil, nil, false
 	}
 	src := r.take(uint64(p[0]))

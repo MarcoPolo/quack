@@ -9,6 +9,7 @@ import (
 
 const endpointCIDLen = 12
 const endpointBatch = 32
+const maxVersionNegotiationSize = 7 + 2*255 + 2*4 // Long header with two maximum-length CIDs and two versions.
 
 type AddressedDatagram struct {
 	Datagram
@@ -36,7 +37,7 @@ type Endpoint struct {
 	cursor    int
 	retryKey  [32]byte
 	stateless [endpointBatch]struct {
-		data   [128]byte
+		data   [maxVersionNegotiationSize]byte
 		length int
 		addr   netip.AddrPort
 	}
@@ -118,7 +119,7 @@ func (e *Endpoint) destination(d AddressedDatagram) (*Conn, initialRoute, bool) 
 		}
 		return nil, initialRoute{}, false
 	}
-	_, dst, _, ok := longHeaderIDs(b)
+	_, dst, _, ok := longHeader(b)
 	if !ok || !supportsVersion(binary.BigEndian.Uint32(b[1:5]), e.config.EnableVersion2) {
 		return nil, initialRoute{}, false
 	}
