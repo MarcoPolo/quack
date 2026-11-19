@@ -480,9 +480,6 @@ func (c *Conn) sendPacket(i int, b []byte, mtuProbe bool, pathFrames []byte, pro
 	}
 	history := s.previous(pn)
 	*history = packetHistory{time: c.now, ackThrough: ackThrough, rttKnown: c.srtt != 0, eliciting: body.kind != 0}
-	if body.kind == 6 {
-		history.crypto = cryptoSpan{offset: uint16(body.offset), length: body.length}
-	}
 	// A probe can be lost because its path or size is still unvalidated.
 	// Keep the regular ACK scheduled so the probe cannot suppress it.
 	if ackThrough != 0 && !mtuProbe && len(pathFrames) == 0 {
@@ -503,6 +500,20 @@ func (c *Conn) sendPacket(i int, b []byte, mtuProbe bool, pathFrames []byte, pro
 		b = b[:cap(b)-16]
 	} else {
 		b = c.appendSegment(i, b, body)
+		if body.kind == 6 {
+			if c.server && probing && i < 2 {
+				for {
+					p := s.nextCrypto(true, cap(b)-len(b)-16)
+					if p.kind == 0 {
+						break
+					}
+					b = c.appendSegment(i, b, p)
+					// Recovery can use one span: any gaps were already ACKed.
+					body.length = uint16(p.offset-body.offset) + p.length
+				}
+			}
+			history.crypto = cryptoSpan{offset: uint16(body.offset), length: body.length}
+		}
 		if early && body.kind == 8 && !probing {
 			// Pack short early requests into the same datagram so more
 			// fit within the initial congestion window and path queue.
@@ -535,7 +546,13 @@ func (c *Conn) sendPacket(i int, b []byte, mtuProbe bool, pathFrames []byte, pro
 		handshake := &c.spaces[1]
 		const headerAndTag = 13 + 16 // Excludes the connection IDs.
 		if cap(b)-end >= headerAndTag+c.remoteLen+c.localLen+minProbeFrameSpace && handshake.active < len(handshake.sent) {
+			handshakePN := handshake.next
 			coalesced = c.sendPacket(1, b[end:end], false, nil, false, max(1, minInitialSize-end))
+			if coalesced != 0 && c.probes[0] == 2 && s.coversUnackedCrypto(history.crypto) &&
+				handshake.coversUnackedCrypto(handshake.previous(handshakePN).crypto) {
+				// Either datagram can deliver the complete outstanding flight.
+				s.cryptoProbeFrom, handshake.cryptoProbeFrom = 0, 0
+			}
 		}
 	}
 	padTo := minSize

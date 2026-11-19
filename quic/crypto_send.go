@@ -3,7 +3,8 @@ package quic
 import "math/bits"
 
 // Keep the CRYPTO offsets of packets that have already left the sent queue
-// so an ACK received after a loss can still retire their bytes.
+// so an ACK received after a loss can still retire their bytes. A span may
+// cover gaps between frames whose bytes were already acknowledged.
 type cryptoSpan struct {
 	offset, length uint16
 }
@@ -74,6 +75,13 @@ func (s *space) retryCrypto(offset, length uint64) {
 		s.cryptoPendingFrom = min(s.cryptoPendingFrom, start)
 		start = s.cryptoUnacked.next(stop, end, true)
 	}
+}
+
+func (s *space) coversUnackedCrypto(span cryptoSpan) bool {
+	start := uint64(span.offset)
+	end := start + uint64(span.length)
+	return span.length != 0 && s.cryptoUnacked.next(0, s.cryptoWrite, true) == start &&
+		s.cryptoUnacked.next(end, s.cryptoWrite, true) == s.cryptoWrite
 }
 
 func (s *space) nextCrypto(probing bool, budget int) segment {

@@ -1,7 +1,9 @@
 package quic
 
 import (
+	"bytes"
 	"crypto/tls"
+	"encoding/binary"
 	"testing"
 )
 
@@ -97,10 +99,11 @@ func TestServerPTOProbesInitialAndHandshake(t *testing.T) {
 			p.now = c.NextTimeout()
 			c.HandleTimeout(p.now)
 			p.prepare()
+			initialPN, handshakePN := initial.next, handshake.next
 			n := c.Send(p.now, p.packets[:])
 			if n != 2 || packetKind(p.packets[0].Data[0], Version1) != 0 ||
-				packetKind(p.packets[1].Data[0], Version1) != 2 {
-				t.Fatal("PTO did not send one Initial and one Handshake datagram")
+				initial.next == initialPN || handshake.next == handshakePN {
+				t.Fatal("PTO did not send probes in both Initial and Handshake")
 			}
 			if !c.validated && c.sentBytes > 3*c.receivedBytes {
 				t.Fatal("probes exceeded the amplification limit")
@@ -115,6 +118,153 @@ func TestServerPTOProbesInitialAndHandshake(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestServerPTORepeatsCoalescedHandshakeFlight(t *testing.T) {
+	for _, name := range []string{"lost first flight", "Initial ACK between probes"} {
+		t.Run(name, func(t *testing.T) {
+			client, server := featureConfigs(t)
+			client.TLS.CurvePreferences = []tls.CurveID{tls.X25519}
+			server.TLS.CurvePreferences = client.TLS.CurvePreferences
+			p := newFeaturePair(t, client, server)
+			p.sendClient()
+			p.receiveServer(1) // A duplicate padded Initial supplies amplification credit.
+			for p.server = range p.endpoint.Connections() {
+			}
+			c := p.server
+			p.prepare()
+			if n := c.Send(p.now, p.packets[:]); n != 2 {
+				t.Fatalf("first flight sent %d datagrams, want two", n)
+			}
+			if name == "Initial ACK between probes" {
+				if err := p.client.Receive(p.now, p.packets[:1]); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			// Drop the first probe. The second must deliver every byte the
+			// client is still missing, including ServerHello if outstanding.
+			p.now = c.NextTimeout()
+			c.HandleTimeout(p.now)
+			p.prepare()
+			if n := c.Send(p.now, p.packets[:1]); n != 1 {
+				t.Fatalf("first probe sent %d datagrams, want one", n)
+			}
+			initial := &c.spaces[0]
+			wantKind := byte(0)
+			if name == "Initial ACK between probes" {
+				p.sendClient()
+				if initial.cryptoUnacked.next(0, initial.cryptoWrite, true) != initial.cryptoWrite {
+					t.Fatal("server did not retire the original ServerHello")
+				}
+				wantKind = 2
+			}
+			p.prepare()
+			if n := c.Send(p.now, p.packets[:]); n != 1 || packetKind(p.packets[0].Data[0], Version1) != wantKind {
+				t.Fatalf("second probe sent %d datagrams, want one starting with packet type %d", n, wantKind)
+			}
+			if c.sentBytes > 3*c.receivedBytes {
+				t.Fatal("probes exceeded the amplification limit")
+			}
+			if err := p.client.Receive(p.now, p.packets[:1]); err != nil {
+				t.Fatal(err)
+			}
+			if !p.client.Ready() {
+				t.Fatal("the second probe alone did not deliver the outstanding handshake flight")
+			}
+			p.sendClient()
+			p.sendServer()
+			if !p.client.Confirmed() || !c.Confirmed() {
+				t.Fatal("handshake did not complete after receiving the second probe")
+			}
+		})
+	}
+}
+
+func TestServerPTOCoalescesAcrossAcknowledgedInitialGap(t *testing.T) {
+	client, server := featureConfigs(t)
+	client.TLS.CurvePreferences = []tls.CurveID{tls.X25519}
+	server.TLS.CurvePreferences = client.TLS.CurvePreferences
+	p := newFeaturePair(t, client, server)
+	p.sendClient()
+	for range 2 {
+		p.receiveServer(1) // Supply credit for three padded Initial fragments.
+	}
+	for p.server = range p.endpoint.Connections() {
+	}
+	c := p.server
+	initial := &c.spaces[0]
+	end := initial.cryptoWrite
+	gapStart, gapEnd := end/3, 2*end/3
+	for i, limit := range []uint64{gapStart, gapEnd, end} {
+		initial.cryptoWrite = limit
+		p.prepare()
+		if n := c.Send(p.now, p.packets[:1]); n != 1 || initial.active != i+1 {
+			t.Fatalf("could not send Initial fragment %d", i)
+		}
+		if i == 1 {
+			if err := p.client.Receive(p.now, p.packets[:1]); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	p.prepare()
+	if n := c.Send(p.now, p.packets[:]); n != 1 || c.spaces[1].active != 1 {
+		t.Fatal("did not send the original Handshake packet")
+	}
+	p.now += 5 * recoveryMS
+	p.sendClient()
+	if initial.previous(1).status != packetAcked || initial.cryptoUnacked.next(gapStart, end, true) != gapEnd {
+		t.Fatal("server did not retire the middle fragment")
+	}
+	// The ACK for the middle fragment also arms a loss timer for the first.
+	p.now = c.NextTimeout()
+	c.HandleTimeout(p.now)
+	p.now = c.NextTimeout()
+	c.HandleTimeout(p.now)
+	p.prepare()
+	firstProbe := initial.next
+	var want []byte
+	if initial.recv.n != 0 {
+		want = appendAck(want, &initial.recv, 0, initial.receivedECN)
+	}
+	want = c.appendSegment(0, want, segment{kind: 6, length: uint16(gapStart)})
+	want = c.appendSegment(0, want, segment{kind: 6, offset: gapEnd, length: uint16(end - gapEnd)})
+	if n := c.Send(p.now, p.packets[:]); n != 2 {
+		t.Fatalf("PTO sent %d datagrams, want two", n)
+	}
+	for i, d := range p.packets[:2] {
+		off, _, _, ok := longHeader(d.Data)
+		if !ok || packetKind(d.Data[0], Version1) != 0 {
+			t.Fatalf("probe %d is missing an Initial packet", i+1)
+		}
+		r := reader{b: d.Data[off:]}
+		r.take(r.v()) // Token.
+		length := int(r.v())
+		if r.bad || length < 20 || length > len(r.b) {
+			t.Fatalf("probe %d has an invalid Initial length", i+1)
+		}
+		off = len(d.Data) - len(r.b)
+		header := bytes.Clone(d.Data[:off+4])
+		key := &p.client.spaces[0].rx
+		mask := key.headerMask(d.Data[off+4 : off+20])
+		header[0] ^= mask[0] & 0xf
+		for j := range 4 {
+			header[off+j] ^= mask[j+1]
+		}
+		pn := uint64(binary.BigEndian.Uint32(header[off:]))
+		plain, err := key.aead.Open(nil, key.packetNonce(pn), d.Data[off+4:off+length], header)
+		if pn != firstProbe+uint64(i) || err != nil || !bytes.Equal(plain, want) {
+			t.Fatalf("probe %d did not carry both missing ranges without the acknowledged gap", i+1)
+		}
+	}
+	if err := p.client.Receive(p.now, p.packets[1:2]); err != nil {
+		t.Fatal(err)
+	}
+	if !p.client.Ready() {
+		t.Fatal("second probe did not complete the outstanding flight")
+	}
+	finishFeatureHandshake(p)
 }
 
 func TestServerPTORetransmitsFragmentedServerHello(t *testing.T) {
