@@ -305,6 +305,120 @@ func TestRequestRecoveryWithOnlyPMTUFeedback(t *testing.T) {
 	})
 }
 
+func TestResponseRecoveryAtFirstPTO(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clientTLS, serverTLS, data := workload(t, 1)
+		data = data[:128]
+		n := newNetwork(20 * time.Millisecond)
+		startNetwork(t, n)
+		clientSock := packetConn{endpoint(n, clientAddr(9000), fastLink, fastLink)}
+		serverSock := packetConn{endpoint(n, serverAddr, fastLink, fastLink)}
+		defer clientSock.Close()
+		defer serverSock.Close()
+		start := time.Now()
+		now := func() quic.Time { return quic.Time(time.Since(start)) }
+		clientPeer, serverPeer := net.UDPAddrFromAddrPort(clientAddr(9000)), net.UDPAddrFromAddrPort(serverAddr)
+		for _, sock := range []packetConn{clientSock, serverSock} {
+			if err := sock.SetReadDeadline(start.Add(time.Second)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		client, err := quic.NewClient(quic.Config{TLS: clientTLS, Random: cryptorand.Reader, MaxUDPPayloadSize: 1200})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer client.Close()
+		serverConfig := quic.Config{TLS: serverTLS, Random: cryptorand.Reader, MaxUDPPayloadSize: 1200}
+		var wire [8][quic.DatagramSize]byte
+		var packets [len(wire)]quic.Datagram
+		send := func(c *quic.Conn) []quic.Datagram {
+			for i := range packets {
+				packets[i].Data = wire[i][:0]
+			}
+			return packets[:c.Send(now(), packets[:])]
+		}
+		deliver := func(from, to packetConn, peer net.Addr, datagrams []quic.Datagram, dst *quic.Conn) {
+			t.Helper()
+			for _, d := range datagrams {
+				if _, err := from.WriteTo(d.Data, peer); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for range datagrams {
+				var buf [quic.DatagramSize]byte
+				n, _, err := to.ReadFrom(buf[:])
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := dst.Receive(now(), []quic.Datagram{{Data: buf[:n]}}); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		initials := send(client)
+		if len(initials) == 0 {
+			t.Fatal("missing client Initial")
+		}
+		server, err := quic.NewServer(serverConfig, initials[0].Data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer server.Close()
+		deliver(clientSock, serverSock, serverPeer, initials, server)
+		for range 10 {
+			deliver(serverSock, clientSock, clientPeer, send(server), client)
+			deliver(clientSock, serverSock, serverPeer, send(client), server)
+			if client.Confirmed() && server.Confirmed() && !client.Pending() && !server.Pending() {
+				break
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		if !client.Confirmed() || !server.Confirmed() || client.Pending() || server.Pending() {
+			t.Fatal("handshake did not settle")
+		}
+		id, err := hq.Request(client, "/file")
+		if err != nil {
+			t.Fatal(err)
+		}
+		deliver(clientSock, serverSock, serverPeer, send(client), server)
+
+		// Lose an older PING, the response, and the second PTO datagram.
+		if updated, err := server.UpdateKeys(); err != nil || !updated {
+			t.Fatalf("starting key update: updated=%t, err=%v", updated, err)
+		}
+		if got := len(send(server)); got != 1 {
+			t.Fatalf("sent %d datagrams, want one key update PING", got)
+		}
+		if _, err := server.Write(id, data, true); err != nil {
+			t.Fatal(err)
+		}
+		sentAt := now()
+		if got := len(send(server)); got != 1 {
+			t.Fatalf("sent %d datagrams, want one response", got)
+		}
+		at := server.NextTimeout()
+		pto := time.Duration(at - sentAt)
+		if pto <= 0 || pto >= 250*time.Millisecond {
+			t.Fatalf("unexpected response PTO %v", pto)
+		}
+		time.Sleep(pto)
+		server.HandleTimeout(now())
+		probes := send(server)
+		if len(probes) != 2 {
+			t.Fatalf("sent %d datagrams, want two PTO probes", len(probes))
+		}
+		deliver(serverSock, clientSock, clientPeer, probes[:1], client)
+		var got [128]byte
+		read, fin := client.Read(id, got[:])
+		if !fin || !bytes.Equal(got[:read], data) {
+			t.Fatalf("first surviving PTO probe delivered %d bytes, FIN=%t", read, fin)
+		}
+		if elapsed := time.Duration(now() - sentAt); elapsed >= 2*pto {
+			t.Fatalf("response recovered in %v, want less than twice the PTO (%v)", elapsed, pto)
+		}
+	})
+}
+
 func TestEarlyRequestWithClientFinishedLoss(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		clientTLS, serverTLS, data := workload(t, 1)

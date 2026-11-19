@@ -335,7 +335,8 @@ func (c *Conn) sendBatch(out []Datagram, limit int) int {
 		if c.sendPath(&out[j]) {
 			continue
 		}
-		if size := c.mtu.target; c.pmtuReady() && (!c.server || c.validated) && cap(out[j].Data) >= size &&
+		// Reserve send slots for recovery before attempting another PMTU probe.
+		if size := c.mtu.target; c.probes[2] == 0 && c.pmtuReady() && (!c.server || c.validated) && cap(out[j].Data) >= size &&
 			c.inFlight+size <= c.cwnd && c.spaces[2].active < len(c.spaces[2].sent)-2 {
 			if n := c.sendPacket(2, out[j].Data[:0:size], true, nil, false, 0); n != 0 {
 				out[j].Data = out[j].Data[:n]
@@ -608,7 +609,11 @@ func (c *Conn) sendPacket(i int, b []byte, mtuProbe bool, pathFrames []byte, pro
 			c.resetIdle()
 			c.sentSinceReceive = true
 		}
-		if probing && !mtuProbe && minSize == 0 {
+		if probing && !mtuProbe && len(pathFrames) == 0 && minSize == 0 {
+			if i == 2 && !early {
+				// Any ack-eliciting packet in the new phase can confirm the update.
+				c.keyUpdatePing = false
+			}
 			c.probes[i]--
 			if c.server && i < 2 && c.probes[1-i] != 0 {
 				// Both handshake spaces share the two-datagram PTO budget.
@@ -671,19 +676,22 @@ func (c *Conn) nextSegment(i int, probing bool, budget uint64) segment {
 	}
 	for s.retries > 0 {
 		s.retries--
-		p := c.trimStreamSegment(s.retry[s.retries])
-		if p.kind == 1 {
+		p := c.pendingSegment(s.retry[s.retries])
+		if p.kind == 0 {
 			continue
 		}
-		if p.kind != 0x16 || p.offset == c.peerBidi {
-			head := fitSegment(p, budget)
-			if head.length < p.length {
-				p.offset += uint64(head.length)
-				p.length -= head.length
-				s.retry[s.retries] = p
-				s.retries++
-			}
-			return head
+		head := fitSegment(p, budget)
+		if head.length < p.length {
+			p.offset += uint64(head.length)
+			p.length -= head.length
+			s.retry[s.retries] = p
+			s.retries++
+		}
+		return head
+	}
+	if probing {
+		if p := c.nextOutstandingProbe(s, budget); p.kind != 0 {
+			return p
 		}
 	}
 	if !probing && s.hasPendingCrypto() {
@@ -701,7 +709,7 @@ func (c *Conn) nextSegment(i int, probing bool, budget uint64) segment {
 			c.clientCIDs.pending &^= 1 << index
 			return segment{kind: 0x18, offset: c.clientCIDs.entries[index].sequence}
 		}
-		if c.keyUpdatePing {
+		if c.keyUpdatePing && !probing {
 			c.keyUpdatePing = false
 			return segment{kind: 1}
 		}
@@ -733,39 +741,6 @@ func (c *Conn) nextSegment(i int, probing bool, budget uint64) segment {
 		}
 	}
 	if probing {
-		var oldest, next *sentPacket
-		for j := range s.sent[:s.active] {
-			p := &s.sent[j]
-			if p.size == 0 || p.body.kind == pmtuPing || p.body.kind == 6 {
-				continue
-			}
-			if oldest == nil {
-				oldest = p
-			}
-			if p.pn >= s.probeCursor {
-				next = p
-				break
-			}
-		}
-		if next == nil {
-			next = oldest
-		}
-		if next != nil {
-			s.probeCursor = next.pn + 1
-			p := c.trimStreamSegment(next.body)
-			if p.kind == 1 && s.earlyStreams != nil {
-				for _, extra := range s.earlyStreams[next.pn] {
-					if extra.kind == 0 {
-						continue
-					}
-					if pending := c.trimStreamSegment(extra); pending.kind == 8 {
-						p = pending
-						break
-					}
-				}
-			}
-			return fitSegment(p, budget)
-		}
 		if s.cryptoProbeFrom != 0 && (i != 0 || !c.server || c.probes[1] == 0) {
 			// Both datagrams can recover a short flight when the second
 			// probe has no fresh data or other frames to carry.
@@ -777,6 +752,40 @@ func (c *Conn) nextSegment(i int, probing bool, budget uint64) segment {
 		return segment{kind: 1}
 	}
 	return segment{}
+}
+
+// Start each PTO round at the oldest outstanding retransmittable frame.
+// Advance to another packet for the second probe and wrap if necessary.
+func (c *Conn) nextOutstandingProbe(s *space, budget uint64) segment {
+	var oldest segment
+	var oldestPN uint64
+	for _, packet := range s.sent[:s.active] {
+		if packet.size == 0 || packet.body.kind == 6 {
+			continue
+		}
+		p := c.pendingSegment(packet.body)
+		if p.kind == 0 && s.earlyStreams != nil {
+			for _, extra := range s.earlyStreams[packet.pn] {
+				if p = c.pendingSegment(extra); p.kind != 0 {
+					break
+				}
+			}
+		}
+		if p.kind == 0 || p.kind == 0x18 && budget < 34 {
+			continue
+		}
+		if packet.pn >= s.probeCursor {
+			s.probeCursor = packet.pn + 1
+			return fitSegment(p, budget)
+		}
+		if oldest.kind == 0 {
+			oldest, oldestPN = p, packet.pn
+		}
+	}
+	if oldest.kind != 0 {
+		s.probeCursor = oldestPN + 1
+	}
+	return fitSegment(oldest, budget)
 }
 
 func (c *Conn) nextStreamSegment(budget uint64) segment {
@@ -802,20 +811,35 @@ func (c *Conn) nextStreamSegment(budget uint64) segment {
 	return segment{}
 }
 
-// A duplicate PTO transmission can still reference bytes already released
-// from the send ring. Only serialize the retained suffix, or a pending FIN.
-func (c *Conn) trimStreamSegment(p segment) segment {
-	if p.kind == 0x18 && c.clientCID(p.offset) == nil {
-		return segment{kind: 1}
-	}
-	if p.kind == 8 {
+func (c *Conn) pendingSegment(p segment) segment {
+	switch p.kind {
+	case 1, pmtuPing:
+		return segment{}
+	case 0x16:
+		if p.offset != c.peerBidi {
+			return segment{}
+		}
+	case 0x18:
+		if c.clientCID(p.offset) == nil {
+			return segment{}
+		}
+	case 8:
+		// A duplicate transmission can reference bytes already released
+		// from the send ring or acknowledged out of order.
 		s := &c.streams[p.stream]
 		end := p.offset + uint64(p.length)
-		p.offset = min(end, max(p.offset, s.acked.contiguous()))
+		for _, acked := range s.acked.a[:s.acked.n] {
+			if p.offset < acked.end {
+				if p.offset >= acked.start {
+					p.offset = min(end, acked.end)
+				}
+				break
+			}
+		}
 		p.length = uint16(end - p.offset)
 		p.fin = p.fin && !s.finAcked
 		if p.length == 0 && !p.fin {
-			return segment{kind: 1}
+			return segment{}
 		}
 	}
 	return p

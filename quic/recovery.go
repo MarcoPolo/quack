@@ -623,6 +623,7 @@ func (c *Conn) HandleTimeout(now Time) {
 	}
 	for i, count := range probes {
 		if count != 0 {
+			c.spaces[i].probeCursor = 0
 			c.spaces[i].cryptoProbeFrom = 0
 		}
 	}
