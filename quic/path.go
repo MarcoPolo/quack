@@ -2,9 +2,13 @@ package quic
 
 import (
 	"encoding/binary"
+	"errors"
 	"io"
 	"net/netip"
 )
+
+// ErrPathValidation is reported by Conn.Err when path validation fails without a usable fallback.
+var ErrPathValidation = errors.New("quic: path validation failed")
 
 type pathChallenge struct {
 	token  uint64
@@ -122,12 +126,16 @@ func (c *Conn) handlePathTimeout() {
 	}
 	if c.now >= p.expires {
 		p.probing = false
-		c.validated = p.previous.validated
-		if c.validated {
-			c.resetPathRecovery(p.peer, p.previous.addr)
-			p.peer = p.previous.addr
-		}
+		previous := p.previous
 		p.previous = previousPath{}
+		c.validated = previous.validated
+		if !c.validated {
+			c.err = ErrPathValidation
+			c.Close()
+			return
+		}
+		c.resetPathRecovery(p.peer, previous.addr)
+		p.peer = previous.addr
 		return
 	}
 	if c.now >= p.challengeAt && (c.spaces[2].active == len(c.spaces[2].sent) ||

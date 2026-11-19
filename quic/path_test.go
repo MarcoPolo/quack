@@ -1,6 +1,7 @@
 package quic
 
 import (
+	"errors"
 	"net/netip"
 	"testing"
 )
@@ -69,7 +70,7 @@ func TestPathValidationDropsUnresponsivePreviousPath(t *testing.T) {
 	if p.server.path.sentChallenges == 0 {
 		t.Fatal("no PATH_CHALLENGE sent to the new path")
 	}
-	p.endpoint.HandleTimeout(p.server.path.expires)
+	checkSilentPathFailure(p)
 	if got := p.endpoint.PeerAddress(p.server); p.server.PathValidated() || got == old {
 		t.Fatalf("used the unanswered previous path as fallback: peer=%v, validated=%t", got, p.server.PathValidated())
 	}
@@ -85,5 +86,43 @@ func TestPathValidationReturnsToRevalidatedPathOnNonProbingPacket(t *testing.T) 
 	answerPreviousPathChallenge(p, old, token, 1) // PING makes the response non-probing.
 	if got := p.endpoint.PeerAddress(p.server); got != old || !p.server.PathValidated() {
 		t.Fatalf("previous path did not resume after a non-probing response: peer=%v, validated=%t", got, p.server.PathValidated())
+	}
+}
+
+func TestFirstPathValidationFailureClosesSilently(t *testing.T) {
+	client, server := featureConfigs(t)
+	p := newFeaturePair(t, client, server)
+	p.sendClient()
+	for p.server = range p.endpoint.Connections() {
+	}
+	if p.server == nil || p.server.Ready() || p.server.PathValidated() {
+		t.Fatal("expected an incomplete handshake on an unvalidated first path")
+	}
+	// The first address normally gets validated by a Handshake packet. Arm
+	// the path timer before that happens to exercise expiry with no fallback.
+	p.server.startPathValidation()
+	checkSilentPathFailure(p)
+}
+
+func checkSilentPathFailure(p *corePair) {
+	p.t.Helper()
+	p.now = p.server.path.expires
+	p.endpoint.HandleTimeout(p.now)
+	if state, err := p.server.State(), p.server.Err(); state != Closed || !errors.Is(err, ErrPathValidation) {
+		p.t.Errorf("path failure left state %v and error %v, want Closed and ErrPathValidation", state, err)
+	}
+	if p.server.Pending() || p.server.NextTimeout() != Never {
+		p.t.Error("expired path left pending work or a deadline")
+	}
+	p.prepare()
+	if n := p.endpoint.Send(p.now, p.addressed[:]); n != 0 {
+		p.t.Errorf("endpoint sent %d datagrams at validation expiry, want 0", n)
+	}
+	for range p.endpoint.Connections() {
+		p.t.Error("endpoint retained the connection after validation expiry")
+	}
+	p.prepare()
+	if n := p.server.Send(p.now+1e9, p.packets[:]); n != 0 {
+		p.t.Errorf("connection sent %d datagrams after validation expiry, want 0", n)
 	}
 }
