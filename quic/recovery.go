@@ -117,6 +117,10 @@ func (c *Conn) acknowledge(i int, r *reader, ecn bool) error {
 				stream.finAcked = stream.finAcked || b.fin
 				c.retireStream(stream)
 			}
+			if c.server && i == 0 && p.body.kind == 6 {
+				b := p.body
+				c.initialCryptoAcked.add(b.offset, b.offset+uint64(b.length))
+			}
 			p.size = 0
 			acked = true
 		}
@@ -513,16 +517,35 @@ func (c *Conn) HandleTimeout(now Time) {
 		}
 	}
 	c.ptoCount++
-	c.probes = [3]uint8{}
-	c.probes[i] = 2
+	var probes [3]uint8
+	probes[i] = 2
 	if c.server && i < 2 {
-		other := 1 - i
-		s := &c.spaces[other]
-		// Until the client receives ServerHello it can only read Initials.
-		// Probe both spaces when possible, including lost CRYPTO queued
-		// behind a congestion window filled by the other space.
-		if !s.discarded && (s.active != 0 || s.retries != 0) {
-			c.probes[i], c.probes[other] = 1, 1
+		if !c.spaces[0].discarded && c.initialProbeRange(0).length != 0 {
+			// Continue through large flights across rounds. Restart after
+			// covering all the bytes or a round cut short by send limits.
+			if c.probes[0] != 0 || c.initialProbeRange(c.initialProbeOffset).length == 0 {
+				c.initialProbeOffset = 0
+			}
+			probes[0] = 2
+		}
+		handshake := &c.spaces[1]
+		if !handshake.discarded && (handshake.active != 0 || handshake.retries != 0 ||
+			handshake.cryptoSent < handshake.cryptoWrite) {
+			probes[1] = 2
 		}
 	}
+	c.probes = probes
+}
+
+// initialProbeRange returns the first gap in acknowledged server Initial CRYPTO.
+func (c *Conn) initialProbeRange(offset uint64) segment {
+	end := c.spaces[0].cryptoWrite
+	for _, acked := range c.initialCryptoAcked.a[:c.initialCryptoAcked.n] {
+		if offset < acked.start {
+			end = acked.start
+			break
+		}
+		offset = max(offset, acked.end)
+	}
+	return segment{kind: 6, offset: offset, length: uint16(end - offset)}
 }

@@ -115,6 +115,62 @@ func TestServerPTOProbesInitialAndHandshake(t *testing.T) {
 	}
 }
 
+func TestServerPTORetransmitsFragmentedServerHello(t *testing.T) {
+	client, server := featureConfigs(t)
+	client.TLS.CurvePreferences = []tls.CurveID{tls.X25519MLKEM768}
+	server.TLS.CurvePreferences = client.TLS.CurvePreferences
+	p := newFeaturePair(t, client, server)
+	p.prepare()
+	n := p.client.Send(p.now, p.packets[:])
+	if n != 2 {
+		t.Fatalf("client sent %d datagrams, want two Initials for ClientHello", n)
+	}
+	p.receiveServer(n)
+	for p.server = range p.endpoint.Connections() {
+	}
+	if p.server == nil {
+		t.Fatal("server did not accept ClientHello")
+	}
+	c := p.server
+	initial, handshake := &c.spaces[0], &c.spaces[1]
+	p.now += 5 * recoveryMS
+	p.prepare()
+	if n := c.Send(p.now, p.packets[:]); n != 3 || initial.active != 2 || handshake.active != 1 {
+		t.Fatalf("first flight had %d datagrams and %d Initial packets, want two Initials and one Handshake", n, initial.active)
+	}
+	// Drop the first flight and deliver only the next PTO round.
+	p.now = c.NextTimeout()
+	c.HandleTimeout(p.now)
+	p.prepare()
+	n = c.Send(p.now, p.packets[:])
+	if n != 2 {
+		t.Fatalf("PTO sent %d datagrams, want two", n)
+	}
+	for i, d := range p.packets[:n] {
+		if packetKind(d.Data[0], Version1) != 0 || len(d.Data) != minInitialSize {
+			t.Fatalf("PTO datagram %d starts with packet type %d and has %d bytes, want a padded Initial datagram",
+				i, packetKind(d.Data[0], Version1), len(d.Data))
+		}
+	}
+	if c.sentBytes > 3*c.receivedBytes {
+		t.Fatal("probes exceeded the amplification limit")
+	}
+	if err := p.client.Receive(p.now, p.packets[:n]); err != nil {
+		t.Fatal(err)
+	}
+	if p.client.spaces[1].rx.aead == nil {
+		t.Fatal("first PTO did not deliver the complete ServerHello")
+	}
+	if !p.client.Ready() {
+		t.Fatal("first PTO did not coalesce enough Handshake CRYPTO for the client to send Finished")
+	}
+	p.sendClient()
+	p.sendServer()
+	if !c.Confirmed() || !p.client.Confirmed() {
+		t.Fatal("handshake did not complete after the first PTO")
+	}
+}
+
 func TestAdaptivePacketThreshold(t *testing.T) {
 	c := recoveryConn()
 	s := &c.spaces[2]

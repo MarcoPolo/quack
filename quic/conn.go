@@ -251,6 +251,8 @@ type Conn struct {
 	ackExponent                     uint
 	maxAckDelay                     Time
 	probes                          [3]uint8
+	initialProbeOffset              uint64
+	initialCryptoAcked              ranges
 	now                             Time
 	err                             error
 	scratch                         []byte

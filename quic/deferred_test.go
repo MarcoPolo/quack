@@ -179,7 +179,7 @@ func TestClientReplaysEarlyResponseAndHandshake(t *testing.T) {
 	p.server.keyUpdatePing = true
 	overflowPN := p.server.spaces[2].next
 	var wire [DatagramSize]byte
-	size := p.server.sendPacket(2, wire[:0], false, 0, 0, false)
+	size := p.server.sendPacket(2, wire[:0], false, 0, 0, false, 0)
 	if size == 0 {
 		t.Fatal("missing PING to test queue overflow")
 	}

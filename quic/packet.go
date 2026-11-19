@@ -335,7 +335,7 @@ func (c *Conn) sendBatch(out []Datagram, limit int) int {
 		}
 		if size := c.mtu.target; c.pmtuReady() && (!c.server || c.validated) && cap(out[j].Data) >= size &&
 			c.inFlight+size <= c.cwnd && c.spaces[2].active < len(c.spaces[2].sent)-2 {
-			if n := c.sendPacket(2, out[j].Data[:0:size], true, 0, 0, false); n != 0 {
+			if n := c.sendPacket(2, out[j].Data[:0:size], true, 0, 0, false, 0); n != 0 {
 				out[j].Data = out[j].Data[:n]
 				out[j].probeOwner, out[j].probeNumber = c, c.mtu.probe
 				c.sentBytes += n
@@ -350,7 +350,7 @@ func (c *Conn) sendBatch(out []Datagram, limit int) int {
 		}
 		written := false
 		for i := firstSpace; i < len(c.spaces); i++ {
-			if n := c.sendPacket(i, out[j].Data[:0:limit], false, 0, 0, false); n > 0 {
+			if n := c.sendPacket(i, out[j].Data[:0:limit], false, 0, 0, false, 0); n > 0 {
 				out[j].Data = out[j].Data[:n]
 				c.sentBytes += n
 				written = true
@@ -369,7 +369,11 @@ func (c *Conn) sendBatch(out []Datagram, limit int) int {
 	}
 	return len(out)
 }
-func (c *Conn) sendPacket(i int, b []byte, mtuProbe bool, pathKind byte, pathToken uint64, probingOnly bool) int {
+
+const minProbeFrameSpace = 20
+
+// minSize is nonzero for a Handshake probe coalesced after a server Initial.
+func (c *Conn) sendPacket(i int, b []byte, mtuProbe bool, pathKind byte, pathToken uint64, probingOnly bool, minSize int) int {
 	s := &c.spaces[i]
 	key := &s.tx
 	early := i == 2 && key.aead == nil && c.EarlyReady()
@@ -422,11 +426,15 @@ func (c *Conn) sendPacket(i int, b []byte, mtuProbe bool, pathKind byte, pathTok
 		if i == 2 {
 			delay = uint64(max(0, c.now-s.largestReceivedAt)) / 8000
 		}
-		if pathKind != 0 && cap(b)-len(b)-16-9 < maxAckSize {
-			// Address validation can have a small amplification budget.
+		reserve := 9
+		if minSize != 0 {
+			reserve = minProbeFrameSpace
+		}
+		if (pathKind != 0 || minSize != 0) && cap(b)-len(b)-16-reserve < maxAckSize {
+			// Address validation and coalescing can have less space for ACKs.
 			var scratch [maxAckSize]byte
 			ack := appendAck(scratch[:0], &s.recv, delay, s.receivedECN)
-			if len(ack) <= cap(b)-len(b)-16-9 {
+			if len(ack) <= cap(b)-len(b)-16-reserve {
 				b = append(b, ack...)
 			}
 		} else {
@@ -449,7 +457,15 @@ func (c *Conn) sendPacket(i int, b []byte, mtuProbe bool, pathKind byte, pathTok
 		body.kind = pmtuPing
 	} else if !closing && (probing && s.active < len(s.sent) || c.inFlight+cap(b) <= c.cwnd && s.active < len(s.sent)-2) {
 		if canSend {
-			body = c.nextSegment(i, probing, uint64(cap(b)-len(b)-16))
+			budget := cap(b) - len(b) - 16
+			if i == 0 && c.server && probing {
+				body = c.nextInitialProbe(budget)
+				if body.kind == 0 && c.probes[1] == 0 {
+					body.kind = 1
+				}
+			} else {
+				body = c.nextSegment(i, probing, uint64(budget))
+			}
 		} else {
 			c.pacingBlocked = true
 		}
@@ -483,10 +499,23 @@ func (c *Conn) sendPacket(i int, b []byte, mtuProbe bool, pathKind byte, pathTok
 	} else {
 		b = c.appendSegment(i, b, body)
 	}
-	if i == 0 && (!c.server || body.kind != 0 || closing) {
-		for len(b) < minInitialSize-16 {
-			b = append(b, 0)
+	coalesced := 0
+	if i == 0 && c.server && probing && body.kind != 0 && c.probes[1] != 0 {
+		// Leave the Initial unpadded while trying Handshake in the tail.
+		// The Handshake packet pads the complete datagram if it fits.
+		end := len(b) + 16
+		handshake := &c.spaces[1]
+		const headerAndTag = 13 + 16 // Excludes the connection IDs.
+		if cap(b)-end >= headerAndTag+c.remoteLen+c.localLen+minProbeFrameSpace && handshake.active < len(handshake.sent) {
+			coalesced = c.sendPacket(1, b[end:end], false, 0, 0, false, max(1, minInitialSize-end))
 		}
+	}
+	padTo := minSize
+	if i == 0 && coalesced == 0 && (!c.server || body.kind != 0 || closing) {
+		padTo = minInitialSize
+	}
+	for len(b) < padTo-16 {
+		b = append(b, 0)
 	}
 	if i != 2 || early {
 		binary.BigEndian.PutUint16(b[off-2:off], 0x4000|uint16(len(b)-off+16))
@@ -526,8 +555,12 @@ func (c *Conn) sendPacket(i int, b []byte, mtuProbe bool, pathKind byte, pathTok
 			c.resetIdle()
 			c.sentSinceReceive = true
 		}
-		if probing && !mtuProbe {
+		if probing && !mtuProbe && minSize == 0 {
 			c.probes[i]--
+			if c.server && i < 2 && c.probes[1-i] != 0 {
+				// Both handshake spaces share the two-datagram PTO budget.
+				c.probes[1-i]--
+			}
 		}
 	}
 	if !c.server && i == 1 {
@@ -542,7 +575,7 @@ func (c *Conn) sendPacket(i int, b []byte, mtuProbe bool, pathKind byte, pathTok
 	if early {
 		c.session.EarlyData = true
 	}
-	return len(b)
+	return len(b) + coalesced
 }
 
 const (
@@ -576,6 +609,42 @@ func appendAck(b []byte, s *ranges, delay uint64, ecn [4]uint64) []byte {
 	}
 	return b
 }
+func (c *Conn) nextInitialProbe(budget int) segment {
+	p := c.initialProbeRange(c.initialProbeOffset)
+	if p.length == 0 {
+		return segment{}
+	}
+	// A CRYPTO frame carries the type, offset and length before its data.
+	// MaxDatagramSize limits the length field to one or two bytes.
+	var offset [8]byte
+	budget -= 1 + len(varint(offset[:0], p.offset))
+	if budget >= 66 {
+		budget -= 2
+	} else {
+		budget = min(budget-1, 63)
+	}
+	p.length = min(p.length, uint16(budget))
+	end := p.offset + uint64(p.length)
+	c.initialProbeOffset = end
+	s := &c.spaces[0]
+	s.cryptoSent = max(s.cryptoSent, end)
+	// Retire queued copies covered by this probe and keep their unsent tails.
+	n := 0
+	for _, retry := range s.retry[:s.retries] {
+		if retry.offset >= p.offset && retry.offset < end {
+			retryEnd := retry.offset + uint64(retry.length)
+			if retryEnd <= end {
+				continue
+			}
+			retry.offset, retry.length = end, uint16(retryEnd-end)
+		}
+		s.retry[n] = retry
+		n++
+	}
+	s.retries = n
+	return p
+}
+
 func (c *Conn) nextSegment(i int, probing bool, budget uint64) segment {
 	s := &c.spaces[i]
 	for s.retries > 0 {
