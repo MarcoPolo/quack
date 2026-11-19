@@ -132,12 +132,17 @@ func (p *corePair) sendServer() {
 	p.prepare()
 	n := 0
 	if p.endpoint != nil {
-		n = p.endpoint.Send(p.now, p.addressed[:])
-		for i, d := range p.addressed[:n] {
+		sent := p.endpoint.Send(p.now, p.addressed[:])
+		for _, d := range p.addressed[:sent] {
 			if d.Addr != p.peer {
+				if d.pathAddr.IsValid() {
+					// This client listens only on its current binding.
+					continue
+				}
 				p.t.Fatal("endpoint sent to the wrong peer")
 			}
-			p.packets[i] = d.Datagram
+			p.packets[n] = d.Datagram
+			n++
 		}
 	} else {
 		n = p.server.Send(p.now, p.packets[:])

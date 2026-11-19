@@ -23,18 +23,27 @@ type pathResponse struct {
 	budget int // Amplification credit from the datagram, stored on its first response.
 }
 
+type previousPath struct {
+	addr            netip.AddrPort
+	token           uint64
+	expires         Time
+	sent, validated bool
+}
+
 type pathState struct {
-	peer, previous, source netip.AddrPort
-	random                 io.Reader
-	received               int
-	nonProbing             bool
-	challenges             [3]pathChallenge
-	sentChallenges         int
-	challengeAt, expires   Time
-	probing                bool
-	responses              []pathResponse
-	inlineResponses        [8]pathResponse
-	recoveryPN             uint64
+	peer, source         netip.AddrPort
+	previous             previousPath
+	random               io.Reader
+	received             int
+	nonProbing           bool
+	challengeFrame       [pathFrameLen]byte
+	challenges           [3]pathChallenge
+	sentChallenges       int
+	challengeAt, expires Time
+	probing              bool
+	responses            []pathResponse
+	inlineResponses      [8]pathResponse
+	recoveryPN           uint64
 }
 
 // PathValidated reports whether the current peer path has been fully validated.
@@ -42,14 +51,25 @@ func (c *Conn) PathValidated() bool { return c.validated && !c.path.probing }
 
 func (c *Conn) changePeer() {
 	p := &c.path
-	if c.validated && !p.probing {
-		p.previous = p.peer
-	}
-	c.resetPathRecovery(p.peer, p.source)
+	old, wasValidated := p.peer, c.PathValidated()
+	c.resetPathRecovery(old, p.source)
 	p.peer = p.source
-	c.startPathValidation()
-	c.validated = false
 	c.receivedBytes, c.sentBytes = p.received, 0
+	if p.peer == p.previous.addr {
+		// A non-probing packet can move the connection back to the old path
+		// before the new path's validation expires.
+		c.validated = p.previous.validated
+		p.previous = previousPath{}
+		if c.validated {
+			p.probing = false
+			return
+		}
+	}
+	c.startPathValidation()
+	if wasValidated {
+		p.previous = previousPath{addr: old, expires: p.expires}
+	}
+	c.validated = false
 }
 
 func (c *Conn) startPathValidation() {
@@ -83,7 +103,11 @@ func (c *Conn) resetPathRecovery(old, peer netip.AddrPort) {
 func (c *Conn) pathTimeout() Time {
 	p := &c.path
 	if c.close.state == Active && p.probing {
-		return min(p.challengeAt, p.expires)
+		t := min(p.challengeAt, p.expires)
+		if p.previous.addr.IsValid() && !p.previous.validated {
+			t = min(t, p.previous.expires)
+		}
+		return t
 	}
 	return Never
 }
@@ -93,17 +117,21 @@ func (c *Conn) handlePathTimeout() {
 	if c.now < c.pathTimeout() {
 		return
 	}
+	if p.previous.addr.IsValid() && !p.previous.validated && c.now >= p.previous.expires {
+		p.previous = previousPath{}
+	}
 	if c.now >= p.expires {
 		p.probing = false
-		if p.previous.IsValid() {
-			c.resetPathRecovery(p.peer, p.previous)
-			p.peer, c.validated = p.previous, true
+		c.validated = p.previous.validated
+		if c.validated {
+			c.resetPathRecovery(p.peer, p.previous.addr)
+			p.peer = p.previous.addr
 		}
-		p.previous = netip.AddrPort{}
+		p.previous = previousPath{}
 		return
 	}
-	if c.spaces[2].active == len(c.spaces[2].sent) ||
-		!c.validated && 3*c.receivedBytes-c.sentBytes < c.pathPacketOverhead() {
+	if c.now >= p.challengeAt && (c.spaces[2].active == len(c.spaces[2].sent) ||
+		c.amplificationBlocked(c.pathPacketOverhead())) {
 		p.challengeAt = c.now + c.pathProbePeriod()
 	}
 }
@@ -131,6 +159,10 @@ func (c *Conn) receivePathResponse(data []byte) {
 		return
 	}
 	token := binary.BigEndian.Uint64(data)
+	if prev := &p.previous; prev.sent && c.now < prev.expires && token == prev.token {
+		prev.validated = true
+		return
+	}
 	for _, challenge := range p.challenges[:p.sentChallenges] {
 		if token != challenge.token {
 			continue
@@ -138,7 +170,7 @@ func (c *Conn) receivePathResponse(data []byte) {
 		c.validated = true
 		if challenge.padded {
 			p.probing = false
-			p.previous = netip.AddrPort{}
+			p.previous = previousPath{}
 		} else {
 			// An unpadded challenge establishes reachability. Verify that the
 			// path carries a full-sized datagram once amplification permits it.
@@ -156,33 +188,53 @@ func (c *Conn) sendPath(out *Datagram) bool {
 	if len(p.responses) != 0 && c.sendPathResponses(out) {
 		return true
 	}
+	if c.close.state != Active || !p.probing {
+		return false
+	}
+	// Probe the formerly validated path first, using its own amplification
+	// status and a probing-only packet so it cannot redirect the peer.
+	if prev := &p.previous; prev.addr.IsValid() && !prev.sent && c.now < prev.expires && cap(out.Data) >= minInitialSize {
+		token, n := c.sendPathChallenge(out, prev.addr, minInitialSize)
+		if n != 0 {
+			prev.token, prev.sent = token, true
+		}
+		return n != 0
+	}
 	budget := min(cap(out.Data), minInitialSize)
 	if c.server && !c.validated {
 		budget = min(budget, 3*c.receivedBytes-c.sentBytes)
 	}
-	if c.close.state != Active || !p.probing || c.now < p.challengeAt || budget < c.pathPacketOverhead() {
+	if c.now < p.challengeAt || budget < c.pathPacketOverhead() {
 		return false
 	}
-	var frame [pathFrameLen]byte
-	frame[0] = pathChallengeType
-	if _, err := io.ReadFull(p.random, frame[1:]); err != nil {
-		c.err = err
-		c.startClose(uint64(errInternal), 0, false, "")
-		return false
-	}
-	n := c.sendPacket(2, out.Data[:0:budget], false, frame[:], false, 0)
+	token, n := c.sendPathChallenge(out, p.peer, budget)
 	if n == 0 {
 		return false
 	}
-	p.challenges[p.sentChallenges] = pathChallenge{binary.BigEndian.Uint64(frame[1:]), n >= minInitialSize}
+	p.challenges[p.sentChallenges] = pathChallenge{token, n >= minInitialSize}
 	p.sentChallenges++
 	p.challengeAt = Never
 	if p.sentChallenges < len(p.challenges) {
 		p.challengeAt = c.now + c.pathProbePeriod()
 	}
-	out.Data, out.pathAddr = out.Data[:n], p.peer
 	c.sentBytes += n
 	return true
+}
+
+func (c *Conn) sendPathChallenge(out *Datagram, addr netip.AddrPort, budget int) (uint64, int) {
+	p := &c.path
+	frame := &p.challengeFrame
+	frame[0] = pathChallengeType
+	if _, err := io.ReadFull(p.random, frame[1:]); err != nil {
+		c.err = err
+		c.startClose(uint64(errInternal), 0, false, "")
+		return 0, 0
+	}
+	n := c.sendPacket(2, out.Data[:0:budget], false, frame[:], addr != p.peer, 0)
+	if n != 0 {
+		out.Data, out.pathAddr = out.Data[:n], addr
+	}
+	return binary.BigEndian.Uint64(frame[1:]), n
 }
 
 func (c *Conn) sendPathResponses(out *Datagram) bool {

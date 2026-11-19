@@ -101,7 +101,7 @@ func TestEarlyRequestSurvivesDroppedClientFinished(t *testing.T) {
 			}
 			if rebind {
 				if p.endpoint.PeerAddress(p.server) != appPeer || !p.server.path.probing ||
-					p.server.path.previous != p.peer || p.server.receivedBytes != appSize ||
+					p.server.path.previous.addr != p.peer || p.server.receivedBytes != appSize ||
 					p.server.path.source != p.peer {
 					t.Fatal("replayed request did not start validation with its own datagram metadata")
 				}
