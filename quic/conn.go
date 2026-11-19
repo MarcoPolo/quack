@@ -424,7 +424,7 @@ func (c *Conn) parameters() []byte {
 	p = append(p, c.local[:c.localLen]...)
 	for _, param := range [...]struct{ id, value uint64 }{
 		{1, 30000}, {3, uint64(c.udpPayload)}, {4, c.connWindow}, {5, c.streamWindow}, {6, c.streamWindow},
-		{8, c.localBidi}, {9, 0}, {10, 3}, {11, 0}, {14, 2},
+		{8, c.localBidi}, {9, 0}, {10, 3}, {11, uint64(localMaxAckDelay / Time(time.Millisecond))}, {14, 2},
 	} {
 		var buf [8]byte
 		v := varint(buf[:0], param.value)

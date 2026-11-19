@@ -271,7 +271,7 @@ func (c *Conn) receivePacket(b []byte, ecn ECN, receivedAt Time) (int, error) {
 		if eliciting != 0 && pn >= s.oldestPN && err == nil {
 			s.largestEliciting = max(s.largestEliciting, pn+1)
 			s.ackHasNonPing = s.ackHasNonPing || eliciting > 1
-			s.scheduleACK(c.now, i != 2 || !confirmed || pn != expected || ecn == CE)
+			s.scheduleACK(receivedAt, i != 2 || !confirmed || pn != expected || ecn == CE)
 		}
 	}
 	return end, err
@@ -328,15 +328,20 @@ func (c *Conn) sendBatch(out []Datagram, limit int) int {
 	for firstSpace < 2 && c.spaces[firstSpace].discarded {
 		firstSpace++
 	}
+	app := &c.spaces[2]
 	for j := range out {
 		out[j].ECN = NotECT
 		out[j].probeOwner = nil
 		out[j].pathAddr = netip.AddrPort{}
-		if c.sendPath(&out[j]) {
+		canSendDatagram := cap(out[j].Data) >= limit && (!c.server || c.validated || c.sentBytes+limit <= 3*c.receivedBytes)
+		// Give an expired delayed ACK the regular send slot. Path and PMTU
+		// probes can carry an ACK but leave it pending for a regular packet.
+		ackDue := canSendDatagram && c.close.state == Active && app.ackCount != 0 && c.now >= app.ackAt
+		if !ackDue && c.sendPath(&out[j]) {
 			continue
 		}
 		// Reserve send slots for recovery before attempting another PMTU probe.
-		if size := c.mtu.target; c.probes[2] == 0 && c.pmtuReady() && (!c.server || c.validated) && cap(out[j].Data) >= size &&
+		if size := c.mtu.target; !ackDue && c.probes[2] == 0 && c.pmtuReady() && (!c.server || c.validated) && cap(out[j].Data) >= size &&
 			c.inFlight+size <= c.cwnd && c.spaces[2].active < len(c.spaces[2].sent)-2 {
 			if n := c.sendPacket(2, out[j].Data[:0:size], true, nil, false, 0); n != 0 {
 				out[j].Data = out[j].Data[:n]
@@ -345,10 +350,7 @@ func (c *Conn) sendBatch(out []Datagram, limit int) int {
 				continue
 			}
 		}
-		if cap(out[j].Data) < limit {
-			return j
-		}
-		if c.server && !c.validated && c.sentBytes+limit > 3*c.receivedBytes {
+		if !canSendDatagram {
 			return j
 		}
 		written := false

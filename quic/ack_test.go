@@ -7,6 +7,77 @@ import (
 	"testing"
 )
 
+func TestMaxACKDelayTransportParameter(t *testing.T) {
+	for _, server := range []bool{false, true} {
+		c := &Conn{server: server}
+		r := reader{b: c.parameters()}
+		delay := uint64(25) // RFC 9000 §18.2 default, in milliseconds.
+		for len(r.b) != 0 && !r.bad {
+			id := r.v()
+			value := reader{b: r.take(r.v())}
+			if id == 11 {
+				delay = value.v()
+				if value.bad || len(value.b) != 0 {
+					t.Fatal("malformed max_ack_delay")
+				}
+			}
+		}
+		if r.bad || delay != 25 {
+			t.Errorf("server=%v advertised max_ack_delay = %d ms, want 25 ms", server, delay)
+		}
+	}
+}
+
+func TestDelayedACKDeadline(t *testing.T) {
+	for _, name := range []string{"pacing", "congestion window", "PMTU probe"} {
+		t.Run(name, func(t *testing.T) {
+			p := newCorePair(t, false, DatagramSize, DatagramSize)
+			client, server := p.client, p.server
+			const rtt = 2 * recoveryMS
+			client.srtt, client.minRTT = rtt, rtt
+			if delay := client.ptoPeriod(2) - client.ptoPeriod(1); delay != 25*recoveryMS {
+				t.Errorf("client PTO added %v ns for peer ACK delay, want 25 ms", delay)
+			}
+			client.keyUpdatePing = true
+			p.prepare()
+			ping := client.spaces[2].next
+			if n := client.Send(p.now, p.packets[:1]); n != 1 {
+				t.Fatal("missing client PING")
+			}
+			p.now += rtt / 2
+			p.receiveServer(1)
+			p.prepare()
+			at := server.NextTimeout()
+			if delay := at - p.now; delay > client.maxAckDelay {
+				t.Errorf("ACK timer waits %v ns, peer was promised at most %v ns", delay, client.maxAckDelay)
+			}
+			if at <= p.now || server.Send(at-1, p.packets[:1]) != 0 {
+				t.Fatal("expected a delayed ACK")
+			}
+			switch name {
+			case "pacing":
+				server.srtt = 100 * recoveryMS
+				server.pacing = pacer{started: true, next: at + recoveryMS}
+			case "congestion window":
+				server.inFlight = server.cwnd
+			case "PMTU probe":
+				server.changePMTU(minInitialSize)
+				server.beginPMTUSearch()
+			}
+			server.HandleTimeout(at)
+			if n := server.Send(at, p.packets[:1]); n != 1 || p.packets[0].probeOwner != nil {
+				t.Fatal("expected a regular ACK in the first datagram at the deadline")
+			}
+			if err := client.Receive(at+rtt/2, p.packets[:1]); err != nil {
+				t.Fatal(err)
+			}
+			if client.spaces[2].previous(ping).status != packetAcked || client.srtt != rtt {
+				t.Fatalf("PING was not acknowledged with RTT corrected to %v ns (got %v ns)", rtt, client.srtt)
+			}
+		})
+	}
+}
+
 func TestACKOnlyStreamReceiverPingsOncePerRTT(t *testing.T) {
 	const step, rtt = 5 * recoveryMS, 20 * recoveryMS
 	p := newCorePair(t, false, DatagramSize, DatagramSize)
