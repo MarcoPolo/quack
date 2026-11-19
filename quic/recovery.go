@@ -362,11 +362,14 @@ func (c *Conn) detectLoss(i int) {
 		if p.body.kind != 1 {
 			if s.retries == len(s.retry) {
 				c.err = ErrProtocol
-				c.startClose(0x1, false, "")
+				c.startClose(0x1, false, "retransmission queue full")
 				return
 			}
 			s.retry[s.retries] = p.body
 			s.retries++
+			if stats := c.senderStats; stats != nil {
+				stats.PeakRetransmissionQueue = max(stats.PeakRetransmissionQueue, s.retries)
+			}
 		}
 		p.size = 0
 	}

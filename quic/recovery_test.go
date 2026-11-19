@@ -38,6 +38,32 @@ func ackRecoveryECN(t *testing.T, c *Conn, space int, ce uint64, pns ...uint64) 
 	}
 }
 
+func TestLossQueuesAnotherFlightWhileRetransmissionsArePending(t *testing.T) {
+	c := recoveryConn()
+	c.senderStats = new(senderStats)
+	s := &c.spaces[2]
+	for range sentPacketLimit {
+		s.retry[s.retries] = segment{kind: 8, length: 1, offset: uint64(s.retries)}
+		s.retries++
+	}
+	const flight = sentPacketLimit - 2
+	for pn := range uint64(flight) {
+		recordRecoveryPacket(c, 2, pn, 0)
+		s.sent[pn].body = segment{kind: 8, length: 1, offset: sentPacketLimit + pn}
+	}
+	s.next++
+	s.largestAck = s.next
+	c.now = c.lossDelay(s)
+	c.detectLoss(2)
+	if c.Err() != nil || s.active != 0 || c.inFlight != 0 || s.retries != sentPacketLimit+flight {
+		t.Fatalf("after losing a flight with pending retries: err=%v, active=%d, flight bytes=%d, retries=%d",
+			c.Err(), s.active, c.inFlight, s.retries)
+	}
+	if stats, _ := c.SenderStats(); stats.PeakRetransmissionQueue != s.retries {
+		t.Fatalf("peak retransmission queue %d, want %d", stats.PeakRetransmissionQueue, s.retries)
+	}
+}
+
 func TestAdaptivePacketThreshold(t *testing.T) {
 	c := recoveryConn()
 	s := &c.spaces[2]

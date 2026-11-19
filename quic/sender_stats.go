@@ -12,6 +12,7 @@ type SenderStats struct {
 	PacketTrackingLimitedNS Time   `json:"packet_tracking_limited_ns"`
 	PeakCwnd                int    `json:"peak_cwnd_bytes"`
 	PeakBytesInFlight       int    `json:"peak_bytes_in_flight"`
+	PeakRetransmissionQueue int    `json:"peak_retransmission_queue"`
 	SmoothedRTTNS           Time   `json:"smoothed_rtt_ns"`
 	PacketsLost             uint64 `json:"packets_lost"` // Excludes PMTU probes.
 	TimeThresholdLosses     uint64 `json:"time_threshold_losses"`

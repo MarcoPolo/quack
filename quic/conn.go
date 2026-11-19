@@ -156,6 +156,8 @@ type reorderingThresholds struct {
 	packets, time uint8
 }
 
+const sentPacketLimit = 512
+
 type space struct {
 	history                                             [1024]packetHistory
 	historyFloor, ackedThrough, persistentEnd, oldestPN uint64
@@ -174,14 +176,16 @@ type space struct {
 	reportedCE                                          uint64 // Highest cumulative CE count reported by the peer.
 	next, largestAck                                    uint64 // largest acknowledged plus one
 	reordering                                          reorderingThresholds
-	sent                                                [512]sentPacket
-	retry                                               [512]segment
-	retries                                             int
-	probeCursor                                         uint64
-	cryptoIn, cryptoOut                                 [cryptoLimit]byte
-	cryptoRanges                                        ranges
-	cryptoRead, cryptoWrite, cryptoSent                 uint64
-	discarded                                           bool
+	sent                                                [sentPacketLimit]sentPacket
+	// A new flight can be lost while earlier retransmissions are still
+	// queued, particularly when fitting a retry into a packet splits it.
+	retry                               [2 * sentPacketLimit]segment
+	retries                             int
+	probeCursor                         uint64
+	cryptoIn, cryptoOut                 [cryptoLimit]byte
+	cryptoRanges                        ranges
+	cryptoRead, cryptoWrite, cryptoSent uint64
+	discarded                           bool
 }
 type stream struct {
 	recvHigh, localLimit                 uint64
