@@ -825,16 +825,8 @@ func (c *Conn) Read(id uint64, p []byte) (int, bool) {
 	s.read += uint64(n)
 	if n > 0 {
 		c.consumed += uint64(n)
-		if s.localLimit < maxOffset && s.read+s.window/2 >= s.localLimit {
-			s.window = s.windowUpdate.grow(c.now, c.srtt, s.window, c.maxStreamWindow)
-			s.localLimit = min(maxOffset, s.read+s.window)
-			s.advertiseLimit = true
-		}
-		if c.localData < maxOffset && c.consumed+c.currentConnWindow/2 >= c.localData {
-			c.currentConnWindow = c.connWindowUpdate.grow(c.now, c.srtt, c.currentConnWindow, c.maxConnWindow)
-			c.localData = min(maxOffset, c.consumed+c.currentConnWindow)
-			c.advertiseData = true
-		}
+		c.refreshStreamLimit(s)
+		c.refreshDataLimit()
 	}
 	fin := s.finReceived && s.read == s.final
 	if fin {

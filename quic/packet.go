@@ -730,12 +730,18 @@ func (c *Conn) nextSegment(i int, probing bool, budget uint64) segment {
 			c.advertiseBlocked = false
 			return segment{kind: 0x16, offset: c.peerBidi}
 		}
+		if c.connWindowUpdate.blocked {
+			c.refreshDataLimit()
+		}
 		if c.advertiseData {
 			c.advertiseData = false
 			return segment{kind: 0x10, offset: c.localData}
 		}
 		for j := range c.streams {
 			t := &c.streams[j]
+			if t.windowUpdate.blocked && !t.finReceived {
+				c.refreshStreamLimit(t)
+			}
 			if t.advertiseLimit {
 				t.advertiseLimit = false
 				return segment{kind: 0x11, stream: uint8(j), offset: t.localLimit}
