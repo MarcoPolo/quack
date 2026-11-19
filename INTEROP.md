@@ -59,7 +59,7 @@ Test abbreviations: M multiplexing, Z zerortt, R resumption, S retry, A amplific
 
 M / nofile: on our VMs every container got `ulimit -n` = 1024 (docker default). Clients and servers that keep one fd per file fail at about 1016 streams: the ngtcp2 server returns 404 from stream 4060, the mvfst client can't create output files, and the quiche client panics with EMFILE. This is an environment issue. Reruns with daemon `default-ulimits nofile=1048576`: see "M reruns".
 
-### Fix status (2026-11-19, 14:38 PST, origin/main fa7851d; origin/main pending stage6 546403c)
+### Fix status (2026-11-19, 14:38 PST, origin/main fa7851d; origin/main ef14e94)
 
 | Bug | Commit | Status |
 |---|---|---|
@@ -83,8 +83,8 @@ M / nofile: on our VMs every container got `ulimit -n` = 1024 (docker default). 
 | AEAD usage limits / auto key update | f108e55 | fixed, on origin/main 597e3be: update with 2^16 headroom; else AEAD_LIMIT_REACHED 0x0f |
 | #107 revalidate previous path | 4269d00 | fixed, on origin/main 597e3be: PATH_CHALLENGE on old path; fallback only after a response |
 | #106 failed path validation, no fallback | a33c692 | fixed, on origin/main 597e3be: silent discard, ErrPathValidation |
-| 0-RTT ticket replay cache | 50c77ff | fixed, pending push of stage6: rejects 0-RTT replays of a used ticket, 1-RTT resume still allowed; residual: cache eviction/restart |
-| low MUST validation (0-RTT PATH_CHALLENGE, fixed bit, empty packet, VN long CIDs, server Initial token, empty NEW_TOKEN, MAX_STREAM_DATA, KEY_UPDATE_ERROR) | e91a39a (tip) | fixed, pending push of stage6 |
+| 0-RTT ticket replay cache | 50c77ff | fixed, on origin/main ef14e94: rejects 0-RTT replays of a used ticket, 1-RTT resume still allowed; residual: cache eviction/restart |
+| low MUST validation (0-RTT PATH_CHALLENGE, fixed bit, empty packet, VN long CIDs, server Initial token, empty NEW_TOKEN, MAX_STREAM_DATA, KEY_UPDATE_ERROR) | e91a39a (tip) | fixed, on origin/main ef14e94 |
 
 
 Short regression with image 8444572 (relands + BUG#1 + BUG#2): the m-quic client against quic-go, quinn and quicly servers passes everything (V2/Z unsupported). The m-quic server against m-quic, quic-go, quinn and quicly clients shows no new failures. The quinn client L1 failure is a known flake that also failed 2/3 at 3f2d754, and quinn V2 is a known artifact.
