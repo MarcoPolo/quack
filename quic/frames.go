@@ -68,6 +68,27 @@ func (c *Conn) framesAt(i int, data []byte, early bool, localSequence uint64) (u
 			}
 		case i != 2:
 			return 0, ErrProtocol
+		case typ == 4 || typ == 5:
+			id, code := r.v(), r.v()
+			var final uint64
+			if typ == 4 {
+				final = r.v()
+			}
+			if r.bad {
+				return 0, errFrameEncoding
+			}
+			s, err := c.streamForControl(id, typ == 5)
+			if err != nil {
+				return 0, err
+			}
+			if s == nil {
+				break // Retired streams no longer keep their final size.
+			}
+			if typ == 5 {
+				c.resetSend(s, code)
+			} else if err := c.resetReceive(s, code, final); err != nil {
+				return 0, err
+			}
 		case typ >= 8 && typ <= 15:
 			id := r.v()
 			var offset uint64
@@ -88,7 +109,7 @@ func (c *Conn) framesAt(i int, data []byte, early bool, localSequence uint64) (u
 				if c.retired.contains(id / 4) {
 					break
 				}
-				if !c.server || id/4 >= c.localBidi || end > c.streamWindow {
+				if !c.server || id/4 >= c.maxBidiSent || end > c.streamWindow {
 					return 0, ErrProtocol
 				}
 				s = c.initStream(id)
@@ -96,19 +117,21 @@ func (c *Conn) framesAt(i int, data []byte, early bool, localSequence uint64) (u
 					return 0, ErrProtocol
 				}
 			}
+			fin := typ&1 != 0
+			if (s.finReceived || s.recvReset) && (end > s.final || fin && end != s.final) ||
+				fin && end < s.recvHigh {
+				return 0, errFinalSize
+			}
+			if s.recvReset {
+				break
+			}
 			delta := max(end, s.recvHigh) - s.recvHigh
-			if end > s.localLimit || delta > c.localData-c.recvTotal {
+			if end > s.maxStreamDataSent || delta > c.maxDataSent-c.recvTotal {
 				return 0, ErrProtocol
 			}
 			c.recvTotal += delta
 			s.recvHigh += delta
-			if s.finReceived && (end > s.final || typ&1 != 0 && end != s.final) {
-				return 0, ErrProtocol
-			}
-			if typ&1 != 0 {
-				if s.recvHigh > end {
-					return 0, ErrProtocol
-				}
+			if fin {
 				s.finReceived = true
 				s.final = end
 			}
@@ -165,7 +188,7 @@ func (c *Conn) framesAt(i int, data []byte, early bool, localSequence uint64) (u
 			if stats := c.senderStats; stats != nil {
 				stats.StreamDataBlockedReceived++
 			}
-			if s := c.streamFor(id); s != nil && !s.finReceived && limit == s.localLimit {
+			if s := c.streamFor(id); s != nil && !s.finReceived && !s.recvReset && limit == s.localLimit {
 				s.windowUpdate.blocked = true
 			}
 		case typ == 0x18:

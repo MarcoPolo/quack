@@ -66,7 +66,7 @@ func (c *Conn) senderLimit(payload int) sendLimit {
 		sendable := false
 		for i := range c.streams {
 			t := &c.streams[i]
-			if !t.opened || t.finSent || t.sent == t.write && !t.finish {
+			if !t.opened || t.finSent || t.sendReset != resetNone || t.sent == t.write && !t.finish {
 				continue
 			}
 			if (!c.server && t.id/4 >= c.peerBidi) ||

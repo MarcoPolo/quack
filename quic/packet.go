@@ -32,7 +32,9 @@ func (c *Conn) receiveFrom(now Time, batch []Datagram, source netip.AddrPort) er
 			if err != nil {
 				c.err = err
 				code := uint64(0xa)
-				if err == errVersionNegotiation {
+				if transport, ok := err.(transportError); ok {
+					code = uint64(transport)
+				} else if err == errVersionNegotiation {
 					code = 0x11
 				}
 				c.startClose(code, false, "")
@@ -512,6 +514,9 @@ func (c *Conn) sendPacket(i int, b []byte, mtuProbe bool, pathFrames []byte, pro
 		b = b[:cap(b)-16]
 	} else {
 		b = c.appendSegment(i, b, body)
+		if body.kind == 4 {
+			history.resetStream = body.stream + 1
+		}
 		if body.kind == 6 {
 			if c.server && probing && i < 2 {
 				for {
@@ -724,6 +729,7 @@ func (c *Conn) nextSegment(i int, probing bool, budget uint64) segment {
 		}
 		if c.advertiseBidi {
 			c.advertiseBidi = false
+			c.maxBidiSent = c.localBidi
 			return segment{kind: 0x12, offset: c.localBidi}
 		}
 		if c.advertiseBlocked {
@@ -735,15 +741,23 @@ func (c *Conn) nextSegment(i int, probing bool, budget uint64) segment {
 		}
 		if c.advertiseData {
 			c.advertiseData = false
+			// Credit becomes usable once advertised, including when a
+			// RESET_STREAM frees space while a packet is being parsed.
+			c.maxDataSent = c.localData
 			return segment{kind: 0x10, offset: c.localData}
 		}
 		for j := range c.streams {
 			t := &c.streams[j]
-			if t.windowUpdate.blocked && !t.finReceived {
+			if t.sendReset == resetQueued && budget >= maxResetFrameSize {
+				t.sendReset, t.firstResetPN = resetSent, s.next
+				return segment{kind: 4, stream: uint8(j), offset: t.sent}
+			}
+			if t.windowUpdate.blocked && !t.finReceived && !t.recvReset {
 				c.refreshStreamLimit(t)
 			}
 			if t.advertiseLimit {
 				t.advertiseLimit = false
+				t.maxStreamDataSent = t.localLimit
 				return segment{kind: 0x11, stream: uint8(j), offset: t.localLimit}
 			}
 		}
@@ -803,7 +817,7 @@ func (c *Conn) nextStreamSegment(budget uint64) segment {
 	for k := range c.streams {
 		j := (c.streamCursor + k) % len(c.streams)
 		t := &c.streams[j]
-		if !t.opened || t.finSent || (!c.server && t.id/4 >= c.peerBidi) {
+		if !t.opened || t.finSent || t.sendReset != resetNone || (!c.server && t.id/4 >= c.peerBidi) {
 			continue
 		}
 		limit := min(t.write, max(c.peerStream, t.peerLimit))
@@ -868,6 +882,11 @@ func (c *Conn) appendSegment(i int, b []byte, p segment) []byte {
 	switch p.kind {
 	case 0:
 		return b
+	case 4:
+		s := &c.streams[p.stream]
+		b = varint(append(b, p.kind), s.id)
+		b = varint(b, s.sendResetCode)
+		return varint(b, p.offset)
 	case 6:
 		b = append(b, 6)
 		b = varint(b, p.offset)

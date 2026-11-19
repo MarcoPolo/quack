@@ -77,6 +77,26 @@ func (r *Responder) Step(c *quic.Conn) error {
 			state = free
 			state.id, state.active = id, true
 		}
+		if code, received, sending := c.StreamReset(id); received {
+			state.close()
+			state.done = true
+			if !sending && c.StreamOpen(id) {
+				if err := c.ResetStream(id, code); err != nil {
+					return err
+				}
+			}
+			continue
+		} else if sending && !state.done {
+			state.close()
+			for {
+				n, fin := c.Read(id, r.chunk[:])
+				state.done = fin
+				if fin || n < len(r.chunk) {
+					break
+				}
+			}
+			continue
+		}
 		if state.done {
 			continue
 		}

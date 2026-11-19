@@ -151,6 +151,7 @@ type packetHistory struct {
 	status              lossStatus
 	rttKnown, eliciting bool
 	timeThresholdLoss   bool
+	resetStream         uint8 // Stream slot plus one, or zero.
 	crypto              cryptoSpan
 }
 
@@ -198,6 +199,7 @@ type space struct {
 }
 type stream struct {
 	recvHigh, localLimit                 uint64
+	maxStreamDataSent                    uint64
 	window                               uint64
 	windowUpdate                         receiveWindowUpdate
 	advertiseLimit                       bool
@@ -209,6 +211,10 @@ type stream struct {
 	peerLimit                            uint64
 	opened, finish, finSent, finReceived bool
 	finAcked, finRead                    bool
+	recvReset, resetRead                 bool
+	recvResetCode, sendResetCode         uint64
+	firstResetPN                         uint64
+	sendReset                            streamSendReset
 }
 type Conn struct {
 	versions                                                 versionState
@@ -222,10 +228,11 @@ type Conn struct {
 	earlyUntil                                               Time
 	session                                                  SessionInfo
 	streamCursor                                             int
-	nextBidi, localBidi, blockedAt                           uint64
+	nextBidi, localBidi, maxBidiSent, blockedAt              uint64
 	advertiseBidi, advertiseBlocked                          bool
 	retired                                                  ranges
 	recvTotal, consumed, localData, streamWindow, connWindow uint64
+	maxDataSent                                              uint64
 	streamCapacity                                           uint64
 	maxConnWindow, maxStreamWindow, currentConnWindow        uint64
 	connWindowUpdate                                         receiveWindowUpdate
@@ -336,9 +343,10 @@ func newConn(cfg Config, dst, src []byte, server bool, slot int, original []byte
 		c.connWindow = c.maxConnWindow
 	}
 	c.currentConnWindow = c.connWindow
-	c.localData = c.connWindow
+	c.localData, c.maxDataSent = c.connWindow, c.connWindow
 	if server {
 		c.localBidi = uint64(len(c.streams))
+		c.maxBidiSent = c.localBidi
 	}
 
 	var prefix int
@@ -705,6 +713,7 @@ func (c *Conn) initStream(id uint64) *stream {
 			s.out = make([]byte, c.streamCapacity)
 		}
 		s.id, s.opened, s.localLimit, s.window = id, true, c.streamWindow, c.streamWindow
+		s.maxStreamDataSent = c.streamWindow
 		return s
 	}
 	return nil
@@ -738,7 +747,7 @@ func (c *Conn) Streams() iter.Seq[uint64] {
 }
 
 func (c *Conn) retireStream(s *stream) {
-	if !s.finRead || !s.finAcked || s.acked.contiguous() != s.write {
+	if (!s.finRead && !s.resetRead) || !s.sendDone() {
 		return
 	}
 	c.retired.add(s.id/4, s.id/4+1)
@@ -746,42 +755,48 @@ func (c *Conn) retireStream(s *stream) {
 		c.localBidi++
 		c.advertiseBidi = true
 	}
-	// A PTO can leave duplicate sends or queued retransmissions behind.
-	// Remove their references before making the slot available again.
+	c.clearStreamSegments(s, 0)
+	*s = stream{in: s.in, out: s.out}
+}
+
+// Clear outstanding and queued references of a frame type, or all references
+// when kind is zero. Outstanding packets still count for loss and congestion.
+func (c *Conn) clearStreamSegments(s *stream, kind byte) {
 	space := &c.spaces[2]
 	for i := range space.sent[:space.active] {
 		p := &space.sent[i]
-		if c.refersTo(&p.body, s) {
+		if c.refersTo(p.body, s, kind) {
 			p.body = segment{kind: 1}
 		}
 	}
-	for pn, extra := range space.earlyStreams {
-		for j := range extra {
-			if c.refersTo(&extra[j], s) {
-				extra[j] = segment{}
+	if kind == 0 || kind == 8 {
+		for pn, extra := range space.earlyStreams {
+			for j := range extra {
+				if c.refersTo(extra[j], s, kind) {
+					extra[j] = segment{}
+				}
 			}
+			space.earlyStreams[pn] = extra
 		}
-		space.earlyStreams[pn] = extra
 	}
 	n := 0
 	for _, p := range space.retry[:space.retries] {
-		if !c.refersTo(&p, s) {
+		if !c.refersTo(p, s, kind) {
 			space.retry[n] = p
 			n++
 		}
 	}
 	space.retries = n
-	*s = stream{in: s.in, out: s.out}
 }
 
-func (c *Conn) refersTo(p *segment, s *stream) bool {
-	return (p.kind == 8 || p.kind == 0x11) && &c.streams[p.stream] == s
+func (c *Conn) refersTo(p segment, s *stream, kind byte) bool {
+	return (kind == 0 || p.kind == kind) && (p.kind == 4 || p.kind == 8 || p.kind == 0x11) && &c.streams[p.stream] == s
 }
 
 // WriteCapacity reports how many bytes Write can currently buffer on id.
 func (c *Conn) WriteCapacity(id uint64) int {
 	s := c.streamFor(id)
-	if c.close.state != Active || s == nil || s.finish {
+	if c.close.state != Active || s == nil || s.finish || s.sendReset != resetNone {
 		return 0
 	}
 	return s.writeCapacity()
@@ -805,7 +820,7 @@ func ringRead(dst, ring []byte, offset uint64) {
 
 func (c *Conn) Write(id uint64, p []byte, fin bool) (int, error) {
 	s := c.streamFor(id)
-	if c.close.state != Active || s == nil || !s.opened || s.finish || len(p) > s.writeCapacity() {
+	if c.close.state != Active || s == nil || s.finish || s.sendReset != resetNone || len(p) > s.writeCapacity() {
 		return 0, ErrStream
 	}
 	n := len(p)
@@ -814,9 +829,13 @@ func (c *Conn) Write(id uint64, p []byte, fin bool) (int, error) {
 	s.finish = fin
 	return n, nil
 }
+
+// Read reads available contiguous data and reports whether the peer's FIN has
+// been read. After a peer reset it returns (0, false). Use StreamReset to
+// receive the application error code and acknowledge the reset locally.
 func (c *Conn) Read(id uint64, p []byte) (int, bool) {
 	s := c.streamFor(id)
-	if c.close.state != Active || s == nil || !s.opened {
+	if c.close.state != Active || s == nil || s.recvReset {
 		return 0, false
 	}
 	end := s.recv.contiguous()
@@ -824,9 +843,8 @@ func (c *Conn) Read(id uint64, p []byte) (int, bool) {
 	ringRead(p[:n], s.in, s.read)
 	s.read += uint64(n)
 	if n > 0 {
-		c.consumed += uint64(n)
+		c.consumeData(uint64(n))
 		c.refreshStreamLimit(s)
-		c.refreshDataLimit()
 	}
 	fin := s.finReceived && s.read == s.final
 	if fin {
@@ -834,6 +852,11 @@ func (c *Conn) Read(id uint64, p []byte) (int, bool) {
 		c.retireStream(s)
 	}
 	return n, fin
+}
+
+func (c *Conn) consumeData(n uint64) {
+	c.consumed += n
+	c.refreshDataLimit()
 }
 
 func longHeader(b []byte) (int, []byte, []byte, bool) {
@@ -891,7 +914,8 @@ func (c *Conn) Pending() bool {
 	}
 	for i := range c.streams {
 		s := &c.streams[i]
-		if s.opened && (s.advertiseLimit || s.sent < s.write || s.finish && !s.finSent) {
+		if s.opened && (s.advertiseLimit || s.sendReset == resetQueued ||
+			s.sendReset == resetNone && (s.sent < s.write || s.finish && !s.finSent)) {
 			return true
 		}
 	}

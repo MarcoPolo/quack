@@ -84,6 +84,9 @@ func (c *Conn) acknowledge(i int, r *reader, ecn bool) error {
 				if p.crypto.length != 0 {
 					s.acknowledgeCrypto(uint64(p.crypto.offset), uint64(p.crypto.length))
 				}
+				if i == 2 && p.resetStream != 0 {
+					c.acknowledgeReset(p.resetStream-1, pn)
+				}
 			}
 			if p.status == packetLost {
 				c.recoveryStats.SpuriousLosses++
@@ -118,6 +121,10 @@ func (c *Conn) acknowledge(i int, r *reader, ecn bool) error {
 			}
 			if p.body.kind == 8 && !c.acknowledgeStream(p.body) {
 				return ErrProtocol
+			}
+			if p.body.kind == 4 {
+				// An outstanding packet can outlive its history entry.
+				c.acknowledgeReset(p.body.stream, p.pn)
 			}
 			if s.earlyStreams != nil {
 				for _, b := range s.takeEarlyStreams(p.pn) {
@@ -493,7 +500,8 @@ func (c *Conn) livenessTimeout() Time {
 	// outstanding packets to arm recovery if the server stops reaching it.
 	for i := range c.streams {
 		s := &c.streams[i]
-		if s.opened && (s.sent != 0 || s.finSent) && (!s.finReceived || s.recv.contiguous() < s.final) {
+		if s.opened && !s.recvReset && (s.sent != 0 || s.finSent || s.sendReset != resetNone) &&
+			(!s.finReceived || s.recv.contiguous() < s.final) {
 			return max(c.lastReceive, c.spaces[2].lastEliciting) + c.ptoPeriod(2)
 		}
 	}

@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/netip"
@@ -67,6 +68,7 @@ type Request struct {
 	Path        string
 	Destination io.Writer
 	// Complete runs once after FIN, including for an empty response.
+	// A reset response skips Complete.
 	Complete func() error
 }
 
@@ -115,6 +117,7 @@ type FetchOptions struct {
 }
 
 // FetchMany opens one bidirectional stream per request on the same connection.
+// A reset response is reported as an error after the other requests finish.
 func FetchMany(ctx context.Context, sock net.PacketConn, peer netip.AddrPort, cfg quic.Config, requests []Request, obs Observer) error {
 	return FetchManyWithOptions(ctx, sock, peer, cfg, requests, obs, FetchOptions{})
 }
@@ -142,6 +145,8 @@ func FetchManyWithOptions(ctx context.Context, sock net.PacketConn, peer netip.A
 	var buf [32 << 10]byte
 	requested, first := 0, 0
 	remaining := len(requests)
+	aborted := 0
+	var resetErr error
 	updateKeys := options.UpdateKeys
 	var capabilities *SocketCapabilities
 	var socketSend *SocketSendStats
@@ -152,7 +157,7 @@ func FetchManyWithOptions(ctx context.Context, sock net.PacketConn, peer netip.A
 		}
 		defer func() {
 			sender, _ := c.SenderStats()
-			event := ClientEvent{Socket: *capabilities, ID: string(c.LocalID()), Version: c.Version(), PLPMTU: c.PLPMTU(), Streams: requested - remaining,
+			event := ClientEvent{Socket: *capabilities, ID: string(c.LocalID()), Version: c.Version(), PLPMTU: c.PLPMTU(), Streams: requested - remaining - aborted,
 				Session: c.SessionInfo(), Recovery: c.RecoveryStats(), Confirmed: c.Confirmed(), Retry: c.RetryReceived(),
 				KeyUpdateInitiated: options.UpdateKeys && !updateKeys, KeyUpdateConfirmed: c.KeyUpdateConfirmed(), Sender: sender}
 			if socketSend != nil {
@@ -166,7 +171,7 @@ func FetchManyWithOptions(ctx context.Context, sock net.PacketConn, peer netip.A
 			return err
 		}
 	}
-	return run(ctx, sock, peer, c, func() (bool, error) {
+	err = run(ctx, sock, peer, c, func() (bool, error) {
 		if !c.Confirmed() && !c.EarlyReady() {
 			return false, nil
 		}
@@ -186,6 +191,15 @@ func FetchManyWithOptions(ctx context.Context, sock net.PacketConn, peer netip.A
 		for i := first; i < requested; i++ {
 			r := &responses[i]
 			if r.finished {
+				continue
+			}
+			if code, reset, _ := c.StreamReset(r.id); reset {
+				if resetErr == nil {
+					resetErr = fmt.Errorf("hq: response for %q reset by peer (application error %#x)", requests[i].Path, code)
+				}
+				r.finished = true
+				remaining--
+				aborted++
 				continue
 			}
 			for {
@@ -234,6 +248,10 @@ func FetchManyWithOptions(ctx context.Context, sock net.PacketConn, peer netip.A
 		}
 		return remaining == 0, nil
 	}, obs, options, capabilities, socketSend)
+	if err != nil {
+		return err
+	}
+	return resetErr
 }
 
 func unmap(p netip.AddrPort) netip.AddrPort { return netip.AddrPortFrom(p.Addr().Unmap(), p.Port()) }

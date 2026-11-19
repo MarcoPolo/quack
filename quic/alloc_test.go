@@ -21,6 +21,7 @@ func testSteadyStateAllocs(t *testing.T, stats bool) {
 					scratch:  make([]byte, DatagramSize),
 					peerBidi: 1, cubicState: cubicState{cwnd: 10 * DatagramSize, ssthresh: 1 << 30, recoveryStart: -1, cubicEpoch: -1},
 					idlePeriod: 30e9, idleAt: 30e9, streamCapacity: ringSize, streamWindow: ringSize, connWindow: streamLimit, localData: streamLimit,
+					maxDataSent: streamLimit,
 				}
 				if stats {
 					c.senderStats = new(senderStats)

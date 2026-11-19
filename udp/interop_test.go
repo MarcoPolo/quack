@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"strings"
 	"testing"
 	"testing/fstest"
 	"time"
@@ -115,6 +116,128 @@ func TestQuicGo(t *testing.T) {
 		}
 		if err := c.CloseWithError(0, ""); err != nil {
 			t.Fatal(err)
+		}
+		cancel()
+		if err := <-served; !errors.Is(err, context.Canceled) {
+			t.Fatal(err)
+		}
+	})
+}
+
+func TestQuicGoStreamResets(t *testing.T) {
+	clientTLS, serverTLS, err := testutil.TLS()
+	if err != nil {
+		t.Fatal(err)
+	}
+	const code = 0x145
+	const payload = "complete response"
+	t.Run("client", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		listener, err := qgo.ListenAddr("127.0.0.1:0", serverTLS, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer listener.Close()
+		served := make(chan error, 1)
+		go func() {
+			serve := func() error {
+				c, err := listener.Accept(ctx)
+				if err != nil {
+					return err
+				}
+				for range 2 {
+					s, err := c.AcceptStream(ctx)
+					if err != nil {
+						return err
+					}
+					request, err := io.ReadAll(s)
+					if err != nil {
+						return err
+					}
+					switch string(request) {
+					case "GET /reset\r\n":
+						s.CancelWrite(code)
+					case "GET /good\r\n":
+						if _, err := io.WriteString(s, payload); err != nil {
+							return err
+						}
+						if err := s.Close(); err != nil {
+							return err
+						}
+					default:
+						return fmt.Errorf("unexpected request %q", request)
+					}
+				}
+				return nil
+			}
+			served <- serve()
+		}()
+		var result bytes.Buffer
+		completed := 0
+		requests := []udp.Request{
+			{Path: "/reset", Destination: io.Discard, Complete: func() error { return errors.New("completed a reset response") }},
+			{Path: "/good", Destination: &result, Complete: func() error { completed++; return nil }},
+		}
+		cfg := quic.Config{TLS: clientTLS, Random: rand.Reader}
+		err = udp.FetchManyWithOptions(ctx, loopback(t), listener.Addr().(*net.UDPAddr).AddrPort(), cfg, requests, nil, udp.FetchOptions{ReturnAfterClose: true})
+		if err == nil || !strings.Contains(err.Error(), `"/reset" reset by peer (application error 0x145)`) {
+			t.Fatalf("fetch error = %v, want the reset response error", err)
+		}
+		if err := <-served; err != nil {
+			t.Fatal(err)
+		}
+		if completed != 1 || result.String() != payload {
+			t.Fatalf("other response = %q with %d completions", result.String(), completed)
+		}
+	})
+	t.Run("server", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		sock := loopback(t)
+		served := make(chan error, 1)
+		go func() {
+			cfg := quic.Config{TLS: serverTLS, Random: rand.Reader}
+			served <- udp.Serve(ctx, sock, cfg, fstest.MapFS{"good": &fstest.MapFile{Data: []byte(payload)}})
+		}()
+		c, err := qgo.DialAddr(ctx, sock.LocalAddr().String(), clientTLS, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.CloseWithError(0, "")
+		open := func(request string) *qgo.Stream {
+			t.Helper()
+			s, err := c.OpenStreamSync(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			deadline, _ := ctx.Deadline()
+			if err := s.SetDeadline(deadline); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := io.WriteString(s, request); err != nil {
+				t.Fatal(err)
+			}
+			return s
+		}
+		reset := open("GET /")
+		reset.CancelWrite(code)
+		stopped := open("GET /good")
+		stopped.CancelRead(code)
+		// The responder must discard this incomplete request after STOP_SENDING.
+		if err := stopped.Close(); err != nil {
+			t.Fatal(err)
+		}
+		good := open("GET /good\r\n")
+		if err := good.Close(); err != nil {
+			t.Fatal(err)
+		}
+		var streamErr *qgo.StreamError
+		if _, err := io.ReadAll(reset); !errors.As(err, &streamErr) || !streamErr.Remote || streamErr.ErrorCode != code {
+			t.Fatalf("response to aborted request = %v, want peer reset with code %#x", err, code)
+		}
+		if body, err := io.ReadAll(good); err != nil || string(body) != payload {
+			t.Fatalf("other response = (%q, %v)", body, err)
 		}
 		cancel()
 		if err := <-served; !errors.Is(err, context.Canceled) {

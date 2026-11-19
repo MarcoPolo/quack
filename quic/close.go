@@ -12,6 +12,34 @@ const (
 
 const maxCloseReason = 256
 
+type transportError uint64
+
+const (
+	errFlowControl   transportError = 0x3
+	errStreamLimit   transportError = 0x4
+	errStreamState   transportError = 0x5
+	errFinalSize     transportError = 0x6
+	errFrameEncoding transportError = 0x7
+)
+
+func (e transportError) Error() string {
+	switch e {
+	case errFlowControl:
+		return "quic: flow control error"
+	case errStreamLimit:
+		return "quic: stream limit error"
+	case errStreamState:
+		return "quic: stream state error"
+	case errFinalSize:
+		return "quic: final size error"
+	case errFrameEncoding:
+		return "quic: frame encoding error"
+	}
+	return ErrProtocol.Error()
+}
+
+func (e transportError) Unwrap() error { return ErrProtocol }
+
 type closeState struct {
 	state        State
 	until, again Time
