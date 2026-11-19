@@ -35,6 +35,42 @@ kernel PMTUD mode, and the implementation's UDP payload ceiling. m-quic also
 reports the connection's observed PLPMTU. quic-go's PLPMTU is available through
 qlog tracing, which the benchmark leaves disabled.
 
+### Sender bottleneck (cross-VM)
+
+Measured on 2026-11-19 with 1 GiB HQ downloads from `10.138.0.6:4433`
+to `10.138.0.2` over IPv4 with a 1,460-byte link MTU. CPU seconds below
+are per GiB, with user and system medians shown separately.
+
+| Pair and socket setup | Runs | Median Gbit/s | Client CPU | Server CPU |
+| --- | ---: | ---: | ---: | ---: |
+| m-quic, old OS defaults | — | 1.94 | ~46–47% utilization | ~46–47% utilization |
+| m-quic, library buffer change alone | 5 | 4.50 | 0.97 + 0.76 s | 1.01 + 0.98 s |
+| m-quic, library defaults with diagnostics and recovery fix | 10 | 4.07 | 1.05 + 0.87 s | 1.04 + 0.99 s |
+| quic-go v0.65.0, library defaults | 5 | 2.90 | 2.90 + 2.86 s | 2.88 + 1.78 s |
+
+The old ~208 KiB UDP buffers left the sender waiting on `EAGAIN` and
+dropped packets at the receiver. A baseline transfer logged 5,274 send-buffer
+errors and 95 receive-buffer errors. With the library's 7 MiB requests, Linux
+reported 14 MiB for both buffers on both VMs. The two final five-run batches
+used the library defaults and had zero new
+`UdpSndbufErrors`, `UdpRcvbufErrors`, and `IpOutDiscards` on either VM.
+
+The final server medians were 27.5 datagrams per successful GSO batch, zero
+send `EAGAIN` waits, 17,138 declared losses, 11,014 losses later ACKed,
+94 congestion events, and 54.5 congestion undos. The sender spent 1.69 s
+cwnd-limited, 308 ms packet-tracking-limited, 192 ms flow-control-limited,
+11 ms app-limited, and 0 ms pacer-limited, using the send loop's timestamps.
+Median peaks were 19.6 MiB cwnd and 710 KiB in flight. Both endpoints recorded
+zero `DATA_BLOCKED` and `STREAM_DATA_BLOCKED` frames. The client's sender
+was app-limited after sending the request.
+
+An early batch hit a transport internal error. Final runs reached 685 queued
+retransmissions, exceeding the former 512-entry limit. The queue now holds
+1,024 entries and all ten final transfers completed. The congestion window
+was the dominant recorded limit amid frequent late ACKs. A trial raising the
+adaptive packet reordering cap from 12 to 32 yielded 4.39 Gbit/s versus
+4.50 Gbit/s in its reference batch, so the cap remains 12.
+
 ## Official runner goodput
 
 Image `932b6ba`. G is goodput and C is goodput with competing TCP CUBIC traffic. Each value is the mean ± sample standard deviation of five runs, in kbps.
