@@ -28,6 +28,93 @@ The reruns verified the 0-RTT 1-RTT payload fixes (`8ebd408` and `a0fd2d5`), the
 
 Logs are under `/workspace/quic-logs/qir` in `head-932b6ba-srv.txt`, `head-932b6ba-cli.txt`, `rerun-baebf37-srv.txt`, and `rerun-baebf37-cli.txt`. See [BENCHMARKS.md](BENCHMARKS.md#official-runner-goodput) for the runner measurements.
 
+## Expanded runner interop (2026-11-19)
+
+Measured with image 60e5e2b = 08ae927 + 65731bd (v2 before HRR) + 0c673e1 (queue all PATH_RESPONSEs) + 908a61d (complete flights across PTO probes) + 58affca (0-RTT STREAM packing) + 60e5e2b (quicclient exits after sending close). **Main carries only 0c673e1, 58affca and 60e5e2b.** 65731bd and 908a61d are held back (see "Held-back commits"), so the cells they fixed are expected to fail again on main: ngtcp2 client V2 and xquic client L1.
+Runs: quic-interop-runner on m-quic-bench (VM1) / m-quic-bench-2 (VM2), 2026-11-19 04:45-07:00 PST. Previously failing cells were run twice (results agree unless noted). Logs: VM ~/work/logs/fx-60e5e2b-vm{1,2}.txt, ~/work/logs/mfix-vm{1,2}.txt, ~/work/qir/fx-*/ and mf-*/.
+
+Legend: **PASS**. **peer** = peer behaviour / runner false positive. **env** = our test host. **BUG#n** = open m-quic bug (list below). **unimpl** = feature not implemented in m-quic. **unsupp** = the peer doesn't support it (runner "?").
+Test abbreviations: M multiplexing, Z zerortt, R resumption, S retry, A amplificationlimit, L1/L2 handshake/transfer loss, C1/C2 handshake/transfer corruption, BP/BA rebind-port/addr, CM connectionmigration, U keyupdate, C20 chacha20.
+
+### Per implementation
+
+| Peer | m-quic **client** -> peer server | peer client -> m-quic **server** |
+|---|---|---|
+| aioquic | PASS all (3f2d754, not rerun) | PASS all (3f2d754, not rerun) |
+| picoquic | PASS except A **peer** (runner false positive: server validated our address via its own CID, RFC 9000 §8.1), CM **unimpl**. BP now PASS (0c673e1) | PASS all (3f2d754) |
+| ngtcp2 | BP/BA now PASS (0c673e1); M PASS with nofile raised (was env); CM **unimpl** | V2 PASS with 65731bd (held back, so expected to FAIL on main); rest PASS |
+| msquic | Z now PASS (58affca). A/L1/C1 **peer**: msquic's first ACK-only Initial has SCID ≠ ServerHello SCID; we must discard the later ones (RFC 9000 §7.2), then msquic closes with FRAME_ENCODING_ERROR | Z **peer/runner**: all 40 requests are in 0-RTT; client 1-RTT bytes are msquic PMTU probes (PING+PADDING 1228/1260 B) + ACK/MAX_DATA, over threshold 0.5×FILENAMELEN×NUM_FILES (2/2 runs) |
+| lsquic | A **BUG#3**; L1/C1 **peer (likely)**: 1 conn/run loses or corrupts lsquic's Retry, our tokenless Initial retransmits (same DCID, PTO-backed-off) never get a 2nd Retry or any reply → idle timeout (4/4 failing conns); CM **unimpl** | C1 now PASS; rest PASS |
+| kwik | A, C1 now PASS (60e5e2b); L1 **BUG#1** (failed 1/2 runs) | PASS all |
+| xquic | C1 now PASS (2/2); A **peer** (same runner false positive as picoquic) | L1 PASS with 908a61d (held back, so expected to FAIL on main); M **peer** (STREAMS_BLOCKED in Initial), R **peer** (xquic client offers no PSK) |
+| mvfst | A **peer** (runner: server exceeded 3× amplification limit); BA **peer** (mvfst's first packet on new path lacks PATH_CHALLENGE) | Pass H,DC,LR,B,A,L2,C2,BP,BA. M PASS with nofile raised (was env: EMFILE at ~1016 streams); Z **peer** (mvfst writes no keylog, so the runner counts 0 handshakes); L1/C1 **peer** (mvfst uses one connection for all 50 requests, "Got: 1") |
+| quiche | BP/BA **BUG#2** (2/2 runs) | PASS (M passes with nofile raised; with nofile=1024 the quiche client panics with EMFILE) |
+| haproxy (server only) | PASS except BP/BA **BUG#2**; CM unsupp | n/a |
+| nginx (server only) | PASS except BP/BA **BUG#2**; V2/CM unsupp | n/a |
+| go-x-net | PASS except BP/BA **BUG#2** (C20,S,R,Z,L1,C1,V2,CM unsupp) | PASS (same unsupp set) |
+| neqo | PASS except CM **unimpl** | PASS all (CM unsupp) |
+| s2n-quic | PASS except CM **unimpl** (Z,V2 unsupp) | PASS all (C20,Z,U,V2,CM unsupp) |
+| rama | PASS except CM **unimpl** | PASS all (CM unsupp) |
+| chrome (client only) | n/a | not evaluable: the runner reports every test unsupported for the chrome image here |
+
+M / nofile: on our VMs every container got `ulimit -n` = 1024 (docker default). Clients and servers that keep one fd per file fail at about 1016 streams: the ngtcp2 server returns 404 from stream 4060, the mvfst client can't create output files, and the quiche client panics with EMFILE. This is an environment issue. Reruns with daemon `default-ulimits nofile=1048576`: see "M reruns".
+
+### Open m-quic bugs (need Codex), in priority order
+
+1. **BUG#1: client stops probing during the handshake when the server's first flight is lost (RFC 9002 §6.2.2.1, Appendix A.8 `SetLossDetectionTimer`).**
+   - Repro: kwik server vs m-quic client, `handshakeloss`. It failed in 1 of 2 runs (VM2 `~/work/qir/fx-cli-kwik-2/kwik_m-quic/handshakeloss`, client port 60444).
+   - The ClientHello (1522 B) spans 2 Initials. The server ACKs them (its Initial pn0 ACKs 1 and pn2 ACKs 5), but every ServerHello-bearing Initial is lost, so the client has no Handshake keys.
+   - The client then re-sends CRYPTO that was already ACKed: offset 0+1125 twice (pn6 and pn7), then 1125+397 (pn8 at 49.41 s). After that it sends nothing until the idle timeout.
+   - Expected behaviour: until the handshake is confirmed or a Handshake packet is ACKed, the client must keep the PTO armed even with no ack-eliciting packets in flight. It should send an Initial probe (PING/CRYPTO) on each PTO.
+   - It should also not retransmit CRYPTO ranges that were already ACKed (RFC 9002 §6.2.4 allows only unacknowledged data in probes).
+   - Regression test: simnet, client role. Drop every server Initial after the server has ACKed the full ClientHello. Assert that the client keeps sending Initial probes with exponential backoff and completes once a ServerHello gets through.
+2. **BUG#2: a client that sends only ACKs never sends an ack-eliciting packet, so some servers never see the rebinding (RFC 9000 §13.2.4 ack-eliciting at least about once per RTT; §9.3).**
+   - Repro: m-quic client vs haproxy, nginx, quiche and go-x-net servers, `rebind-port` and `rebind-addr`. Failed in every run.
+   - During a download the client sends only ACK-only packets. After the NAT rebind (1.0 s; nginx's second rebind at 6.0 s), these servers see only ACK-only packets from the new port. They keep sending to the old port and never send PATH_CHALLENGE.
+   - The client then receives nothing. With nothing in flight it never transmits again, ending in an idle timeout. The quiche server keeps retransmitting to the stale port from 7.6 s to 27 s.
+   - neqo, s2n-quic, ngtcp2, picoquic and rama servers migrate on ACK-only packets, and those cells pass.
+   - Fix: when a run of ACK-only packets has been sent, bundle a PING about once per RTT, as quic-go and quiche do. Optionally also treat "awaiting response data, nothing received for PTO" as a reason to send a PING.
+   - Regression test: simnet. Rebind the client's port mid-transfer, using a server that only migrates on ack-eliciting packets. Assert that the transfer completes.
+3. **BUG#3: after a Retry, the client sends a burst that re-sends ClientHello CRYPTO ranges already ACKed, and lsquic closes the connection (RFC 9000 §17.2.5.2; RFC 9002 §6.3).**
+   - Repro: m-quic client vs lsquic server, `amplificationlimit`. Failed in 2 of 2 runs.
+   - After lsquic's Retry, the client sends a burst of about 1 ms (pn8–15) that repeats ClientHello CRYPTO ranges. lsquic replies with CONNECTION_CLOSE INTERNAL_ERROR(1) in Initial.
+   - Expected behaviour: after a Retry, the client sends the ClientHello once, in new Initial packets carrying the token. It resets recovery state and does not duplicate the ranges.
+   - Probably shares a root cause with BUG#1's spurious CRYPTO retransmission.
+   - VM1 `~/work/quic` has an uncommitted diff (quic/packet.go, quic/recovery_test.go) from the aborted Codex run34 on this issue. It was left untouched.
+   - Related, lower confidence: lsquic L1/C1 (lsquic silent after a lost Retry). Compare it with a passing client. m-quic's 2-Initial ClientHello (PQ key share) is the main difference from other clients.
+4. **BUG#4: the server's PTO probes re-send CRYPTO data the peer already ACKed, ahead of the missing data (RFC 9002 §6.2.4).**
+   - Repro: quic-go client vs m-quic server, `handshakeloss`/`handshakecorruption`. Fails in about 3% of cells on main and about 12% with 65731bd.
+   - The client ACKs the Initial carrying ServerHello CRYPTO offset 0..1125. Each server probe still repeats offset 0 in the first datagram. The missing tail (offset 1125+ plus the Handshake flight) goes in the 2nd datagram, and when that keeps being lost the quic-go client's 10 s handshake timer fires.
+   - Fix: build probes from unacknowledged CRYPTO ranges only, missing data first. This is the server-side twin of BUG#1/#3's spurious CRYPTO retransmission and probably the same retransmission-bookkeeping code.
+   - Then reland 908a61d and 65731bd (see below).
+5. **Feature, not a bug: client migration to the server's preferred_address (RFC 9000 §9.6) is unimplemented.** CM fails vs ngtcp2, picoquic, lsquic, neqo, s2n-quic and rama. Estimated at 2–4 days.
+
+### M reruns (daemon default-ulimits nofile=1048576, both VMs)
+- PASS: ngtcp2 server (2/2), mvfst client (2/2), quiche client (2/2).
+- Regression M also passes against:
+  - quic-go, quinn, quicly, mvfst, msquic and lsquic servers;
+  - quic-go, quinn, quicly, ngtcp2 and picoquic clients.
+- xquic client M still fails (peer STREAMS_BLOCKED, known). The ngtcp2, mvfst and quiche M rows above are now **PASS** (they were env).
+
+### Held-back commits and bisect
+
+Regression check: quic-go client vs m-quic server, `handshakeloss` + `handshakecorruption` (L1+C1 cells), interleaved runs on both VMs.
+
+| Build | Commits on 08ae927 | Failed cells |
+|---|---|---|
+| 3f2d754 (code = main 08ae927) | none | 2/40 (this batch); 3/92 overall |
+| fe1d255 | 0c673e1 | 2/40 (2 C1) |
+| 356c98e | 65731bd | 4/40 (4 L1) |
+| 89c11fe | 65731bd 0c673e1 58affca 60e5e2b | 3/28 |
+| 60e5e2b | all five, incl. 908a61d | 6/40 |
+
+Every build that contains 65731bd fails 13/108 (12%). Builds without it fail 5/132 (4%), which matches main.
+
+- **65731bd** (negotiate v2 before the HelloRetryRequest) raises the quic-go L1 failure rate. It is held on the side branch `side/65731bd-v2-hrr`.
+- **908a61d** (complete flights across PTO probes) was not tested in isolation and is held on `side/908a61d-pto-flights` (that branch stacks it on all five fixes).
+- Both failures share BUG#4's mechanism: the server's handshake retransmissions lead with CRYPTO data the client already ACKed. Fix BUG#4 first, then reland both commits and rerun this check.
+- Other regression cells with the fixes image are unchanged vs verify6 (client vs quic-go/quinn/quicly servers; server vs m-quic/quicly/quinn clients), apart from known artifacts (quic-go server 51 handshakes; quinn C1/V2).
+
 ## Known failures
 
 ### verify6 at `3f2d754`
