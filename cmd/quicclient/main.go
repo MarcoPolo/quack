@@ -18,6 +18,7 @@ import (
 	"strings"
 	"time"
 
+	"origin.cursor.com/marcopolo/m-quic/h3"
 	"origin.cursor.com/marcopolo/m-quic/hq"
 	"origin.cursor.com/marcopolo/m-quic/internal/tlsinterop"
 	"origin.cursor.com/marcopolo/m-quic/quic"
@@ -25,6 +26,7 @@ import (
 )
 
 func main() {
+	http3 := flag.Bool("h3", false, "use HTTP/3 instead of hq-interop")
 	output := flag.String("out", "-", "output file, or - for stdout")
 	outDir := flag.String("out-dir", "", "write responses under this directory using their URL paths")
 	smallWindow := flag.Bool("small-window", false, "start with 64 KiB connection and 32 KiB stream receive windows")
@@ -61,7 +63,11 @@ func main() {
 		flag.Usage()
 		os.Exit(2)
 	}
-	if err := fetch(flag.Args(), *output, *outDir, *root, *insecure, *smallWindow, *multiconnect, *session, *timeout, transport, options); err != nil {
+	alpn := hq.ALPN
+	if *http3 {
+		alpn = h3.ALPN
+	}
+	if err := fetch(flag.Args(), alpn, *output, *outDir, *root, *insecure, *smallWindow, *multiconnect, *session, *timeout, transport, options); err != nil {
 		log.Fatal(err)
 	}
 }
@@ -121,12 +127,13 @@ func (f *outputFile) finish() error {
 	return f.close()
 }
 
-func fetch(targets []string, output, outDir, root string, insecure, smallWindow, multiconnect bool, session string, timeout time.Duration, transport quic.Config, options udp.FetchOptions) error {
+func fetch(targets []string, alpn, output, outDir, root string, insecure, smallWindow, multiconnect bool, session string, timeout time.Duration, transport quic.Config, options udp.FetchOptions) error {
 	u, authority, err := targetURL(targets[0])
 	if err != nil {
 		return err
 	}
 	paths := make([]string, len(targets))
+	requestPaths := make([]string, len(targets))
 	for i, target := range targets {
 		v, other, err := targetURL(target)
 		if err != nil {
@@ -135,13 +142,16 @@ func fetch(targets []string, output, outDir, root string, insecure, smallWindow,
 		if !strings.EqualFold(authority, other) {
 			return fmt.Errorf("all URLs must use the same origin")
 		}
-		paths[i] = v.Path
+		paths[i], requestPaths[i] = v.Path, v.Path
+		if alpn == h3.ALPN {
+			requestPaths[i] = v.RequestURI()
+		}
 	}
 	peer, err := net.ResolveUDPAddr("udp", authority)
 	if err != nil {
 		return err
 	}
-	cfg := &tls.Config{ServerName: u.Hostname(), NextProtos: []string{hq.ALPN}, InsecureSkipVerify: insecure}
+	cfg := &tls.Config{ServerName: u.Hostname(), NextProtos: []string{alpn}, InsecureSkipVerify: insecure}
 	keyLog, err := tlsinterop.KeyLog()
 	if err != nil {
 		return err
@@ -204,7 +214,7 @@ func fetch(targets []string, output, outDir, root string, insecure, smallWindow,
 			defer f.Close()
 			dst = f
 		}
-		requests[i] = udp.Request{Path: p, Destination: dst, Complete: complete}
+		requests[i] = udp.Request{Path: requestPaths[i], Destination: dst, Complete: complete}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
@@ -232,6 +242,9 @@ func fetch(targets []string, output, outDir, root string, insecure, smallWindow,
 		return err
 	}
 	defer sock.Close()
+	if alpn == h3.ALPN {
+		options.Authority = u.Host
+	}
 	if session != "" {
 		if (session != "resumption" && session != "zerortt") || len(requests) < 2 {
 			return fmt.Errorf("session scenarios require resumption or zerortt and at least two URLs")
@@ -243,7 +256,7 @@ func fetch(targets []string, output, outDir, root string, insecure, smallWindow,
 			transport.StreamSlots = 40
 			transport.PathUDPPayloadLimit = earlyRequestPathLimit(transport.PathUDPPayloadLimit, paths)
 		}
-		if err := udp.FetchManyWithOptions(ctx, sock, addr, transport, requests[:1], nil, udp.FetchOptions{Report: options.Report}); err != nil {
+		if err := udp.FetchManyWithOptions(ctx, sock, addr, transport, requests[:1], nil, udp.FetchOptions{Report: options.Report, Authority: options.Authority}); err != nil {
 			return err
 		}
 		requests = requests[1:]

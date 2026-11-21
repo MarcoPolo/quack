@@ -10,6 +10,7 @@ import (
 	"net/netip"
 	"time"
 
+	"origin.cursor.com/marcopolo/m-quic/h3"
 	"origin.cursor.com/marcopolo/m-quic/hq"
 	"origin.cursor.com/marcopolo/m-quic/quic"
 )
@@ -67,11 +68,19 @@ func serve(ctx context.Context, sock net.PacketConn, cfg quic.Config, files fs.F
 	}
 	defer wire.close()
 	sends, _ := obs.(SendObserver)
+	type responder interface {
+		Step(*quic.Conn) error
+		Close()
+		Served() int
+		ServedBytes() uint64
+		Complete() bool
+	}
 	type connection struct {
-		responder *hq.Responder
-		id        string
-		event     ServerEvent
-		sendStats *SocketSendStats
+		responder    responder
+		goawayQueued bool
+		id           string
+		event        ServerEvent
+		sendStats    *SocketSendStats
 	}
 	collectSocketStats := report != nil && cfg.EnableSenderStats
 	apps := make(map[*quic.Conn]connection, capacity)
@@ -119,6 +128,7 @@ func serve(ctx context.Context, sock net.PacketConn, cfg quic.Config, files fs.F
 			return nil
 		}
 		confirmed := false
+		var appErr error
 		for c := range endpoint.Connections() {
 			confirmed = confirmed || c.Confirmed()
 			entry, seen := apps[c]
@@ -136,15 +146,26 @@ func serve(ctx context.Context, sock net.PacketConn, cfg quic.Config, files fs.F
 			r := entry.responder
 			if c.State() == quic.Active && c.Ready() {
 				if r == nil {
-					r = &hq.Responder{Files: files}
+					if c.NegotiatedProtocol() == h3.ALPN {
+						r = &h3.Responder{Files: files}
+					} else {
+						r = &hq.Responder{Files: files}
+					}
 					entry.responder = r
 				}
 				if err := r.Step(c); err != nil {
 					r.Close()
-					if once {
-						return err
+					if c.NegotiatedProtocol() == h3.ALPN {
+						c.CloseWithError(now, h3.ErrorCode(err), err.Error())
+						if once {
+							appErr = err
+						}
+					} else {
+						if once {
+							return err
+						}
+						c.CloseWithError(now, 1, "hq request failed")
 					}
-					c.CloseWithError(now, 1, "hq request failed")
 				}
 			}
 			if report != nil {
@@ -170,17 +191,28 @@ func serve(ctx context.Context, sock net.PacketConn, cfg quic.Config, files fs.F
 					report(event)
 				}
 			}
-			apps[c] = entry
-			if once && r != nil && r.Complete() && !c.Pending() {
-				if err := c.Err(); err != nil {
-					var peer *quic.PeerClose
-					if !errors.As(err, &peer) || peer.Code != 0 {
+			if once && r != nil && r.Complete() && appErr == nil {
+				if err := c.Err(); err != nil && !cleanPeerClose(c, err) {
+					return err
+				}
+				http3, useH3 := r.(*h3.Responder)
+				switch {
+				case c.State() != quic.Active:
+					closing = !c.Pending()
+				case !useH3 && !c.Pending():
+					c.CloseWithError(now, 0, "")
+					closing = true
+				case useH3 && entry.goawayQueued && http3.GoawayAcknowledged(c):
+					c.CloseWithError(now, h3.NoError, "")
+					closing = true
+				case useH3 && !entry.goawayQueued && !c.Pending():
+					entry.goawayQueued, err = http3.StartClose(c)
+					if err != nil {
 						return err
 					}
 				}
-				c.CloseWithError(now, 0, "")
-				closing = true
 			}
+			apps[c] = entry
 		}
 		for {
 			out.reset()
@@ -224,6 +256,9 @@ func serve(ctx context.Context, sock net.PacketConn, cfg quic.Config, files fs.F
 			if n < batchSize {
 				break
 			}
+		}
+		if appErr != nil {
+			return appErr
 		}
 		if obs != nil && !established && confirmed {
 			obs.Established()

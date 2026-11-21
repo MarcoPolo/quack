@@ -12,6 +12,7 @@ import (
 	"syscall"
 	"time"
 
+	"origin.cursor.com/marcopolo/m-quic/h3"
 	"origin.cursor.com/marcopolo/m-quic/hq"
 	"origin.cursor.com/marcopolo/m-quic/internal/tlsinterop"
 	"origin.cursor.com/marcopolo/m-quic/quic"
@@ -56,7 +57,7 @@ func main() {
 	defer sock.Close()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	cfg := &tls.Config{Certificates: []tls.Certificate{cert}, NextProtos: []string{hq.ALPN}}
+	cfg := &tls.Config{Certificates: []tls.Certificate{cert}, NextProtos: []string{h3.ALPN, hq.ALPN}}
 	if *sessions || *early {
 		var key [32]byte
 		if _, err := rand.Read(key[:]); err != nil {

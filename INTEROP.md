@@ -18,7 +18,7 @@ The full matrix used m-quic image `932b6ba`. Targeted reruns at `baebf37` covere
 
 The test abbreviations are H (handshake), DC (data transfer and clean close), LR (long RTT), C20 (ChaCha20), M (multiplexing), S (Retry), R (resumption), Z (0-RTT), 3 (HTTP/3), B (blackhole), U (key update), E (ECN), A (anti-amplification), L1 (handshake loss), L2 (transfer loss), C1 (handshake corruption), C2 (transfer corruption), 6 (IPv6), V2 (compatible v2 negotiation), BP (port rebinding), BA (address rebinding), and CM (active migration).
 
-m-quic marks HTTP/3 (3), ECN (E), and connection migration (CM) unsupported. V2 and Z are unsupported where the peer image declares them unsupported.
+The historical runs in this section used images that marked HTTP/3 (3), ECN (E), and connection migration (CM) unsupported. V2 and Z are unsupported where the peer image declares them unsupported.
 
 - **PEER · Quinn client → m-quic, V2.** The pinned Quinn client omits `version_information`, so the connection stays on v1. The local Quinn row also marks v2 peer-unsupported.
 - **PEER · quicly ↔ m-quic, IPv6.** The quicly image binds and resolves IPv4 only. Its client resolved `server6` to `198.18.0.1`.
@@ -207,7 +207,7 @@ interop/run-local.sh
 INTEROP_PAIR=quinn:ours INTEROP_CASE=zerortt interop/run-local.sh
 ```
 
-Run from a clean checkout to associate the result with its reported commit. The temporary directory printed on the first line holds certificates, random inputs, downloads, and per-case logs. A supported test fails on an unexpected process exit, timeout, differing file bytes, or missing required evidence. `ours unsupported` means the project's endpoint declines the HTTP/3 workload with exit 127 in both roles. `peer unsupported` identifies the pinned Quinn and quicly builds, which lack RFC 9369 v2 support.
+Run from a clean checkout to associate the result with its reported commit. The temporary directory printed on the first line holds certificates, random inputs, downloads, and per-case logs. A supported test fails on an unexpected process exit, timeout, differing file bytes, or missing required evidence. The local HTTP/3 case runs between m-quic endpoints. The pinned local peer fixtures use HQ, so their HTTP/3 cells are marked `peer unsupported`. The pinned Quinn and quicly builds also lack RFC 9369 v2 support.
 
 ## Evidence and workloads
 

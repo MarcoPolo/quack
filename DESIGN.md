@@ -179,4 +179,4 @@ RFC vectors exercise protected Initial packets, ChaCha20 headers and payloads, k
 
 ## Interop coverage
 
-The loopback runner exercises the HQ workloads with quicly, Quinn and quic-go in both directions. [INTEROP.md](INTEROP.md) records the exact results, peer patches and differences from the Docker and ns-3 runner. NAT rebinding has separate simulator and loopback relay coverage. ECN path handling, active migration and HTTP/3 remain outside the verified feature set.
+The loopback runner exercises HQ with quicly, Quinn and quic-go in both directions, and HTTP/3 between m-quic endpoints. [INTEROP.md](INTEROP.md) records the exact results, peer patches and differences from the Docker and ns-3 runner. NAT rebinding has separate simulator and loopback relay coverage. ECN path handling and active migration remain outside the verified feature set.

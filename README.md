@@ -22,6 +22,8 @@ go run ./cmd/quicclient -ca cert.pem -out hello.txt https://127.0.0.1:4433/hello
 cmp www/hello.txt hello.txt
 ```
 
+The server negotiates HTTP/3 or HQ. The client defaults to HQ. Pass `-h3` to download over HTTP/3.
+
 Use `-out-dir` with several URLs at the same origin to download on separate streams of one connection. `-small-window` exercises receive-credit replenishment during the transfer. Path MTU discovery starts at a 1,200-byte UDP payload after handshake confirmation. Use `-max-udp-payload` to change the local cap or `-path-udp-payload` to override the route ceiling.
 
 ## Verify

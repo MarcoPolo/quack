@@ -944,6 +944,13 @@ func (c *Conn) refersTo(p segment, s *stream, kind byte) bool {
 	return (kind == 0 || p.kind == kind) && (p.kind == 4 || p.kind == 8 || p.kind == 0x11) && &c.streams[p.stream] == s
 }
 
+// StreamWritePending reports whether the stream has buffered bytes that the
+// peer has not yet acknowledged.
+func (c *Conn) StreamWritePending(id uint64) bool {
+	s := c.streamFor(id)
+	return s != nil && s.acked.contiguous() < s.write
+}
+
 // WriteCapacity reports how many bytes Write can currently buffer on id.
 func (c *Conn) WriteCapacity(id uint64) int {
 	s := c.streamFor(id)

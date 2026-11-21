@@ -241,3 +241,7 @@ func (s *session) startClose(c *quic.Conn, id uint64) (bool, error) {
 	s.sentGoaway = true
 	return true, nil
 }
+
+func (s *session) goawayAcknowledged(c *quic.Conn) bool {
+	return s.sentGoaway && !c.StreamWritePending(s.local[0])
+}

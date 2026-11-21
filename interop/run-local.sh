@@ -55,7 +55,7 @@ wait_for_bind() {
 
 run_case() {
     local client=$1 server=$2 test=$3 dir=$scratch/$1-$2-$3
-    local addr port client_port file role rc server_rc=0 count=1 length=12 size i
+    local addr port client_port file rc server_rc=0 count=1 length=12 size i
     local -a sizes paths urls client_cmd server_cmd priming_cmd
     priming_cmd=()
     paths=() urls=()
@@ -77,13 +77,9 @@ run_case() {
         -keyout "$dir/certs/priv.key" -out "$dir/certs/cert.pem" -subj /CN=localhost \
         -addext subjectAltName=IP:127.0.0.1 >"$dir/cert.log" 2>&1 || return 1
 
-    if [[ $test == http3 ]]; then
-        for role in client server; do
-            rc=0
-            TESTCASE=$test ROLE=$role ./run_endpoint.sh >"$dir/$role.log" 2>&1 || rc=$?
-            [[ $rc == 127 ]] || return 1
-        done
-        return 127
+    # The local peer binaries and quic-go fixture only run HQ workloads.
+    if [[ $test == http3 && ( $client != ours || $server != ours ) ]]; then
+        return 126
     fi
 
     if [[ $test == v2 && ( $client == quinn || $server == quinn || $client == quicly || $server == quicly ) ]]; then
@@ -148,6 +144,7 @@ run_case() {
         ours)
             client_cmd=("$scratch/client" -trace -timeout 20s -ca "$cert" -out-dir "$INTEROP_DOWNLOADS")
             [[ $test != keyupdate ]] || client_cmd+=(-key-update)
+            [[ $test != http3 ]] || client_cmd+=(-h3)
             [[ $test != chacha20 ]] || client_cmd+=(-chacha20)
             [[ $test != transfer && $test != transfer-lossy ]] || client_cmd+=(-small-window)
             [[ $test != close || $server != ours ]] || client_cmd+=(-wait-close)

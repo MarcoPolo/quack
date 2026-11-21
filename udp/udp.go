@@ -10,8 +10,10 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"slices"
 	"time"
 
+	"origin.cursor.com/marcopolo/m-quic/h3"
 	"origin.cursor.com/marcopolo/m-quic/hq"
 	"origin.cursor.com/marcopolo/m-quic/quic"
 )
@@ -63,12 +65,12 @@ type SendObserver interface {
 	ObserveSend([]quic.Datagram)
 }
 
-// Request binds an hq request path to its response writer.
+// Request binds a request path to its response writer.
 type Request struct {
 	Path        string
 	Destination io.Writer
 	// Complete runs once after FIN, including for an empty response.
-	// A reset response skips Complete.
+	// A reset or non-200 HTTP/3 response skips Complete.
 	Complete func() error
 }
 
@@ -105,8 +107,11 @@ type ClientEvent struct {
 	Confirmed, Retry, KeyUpdateInitiated, KeyUpdateConfirmed bool
 }
 
-// FetchOptions configure behaviors specific to an hq client invocation.
+// FetchOptions configure a client invocation.
 type FetchOptions struct {
+	// Authority overrides the HTTP/3 :authority. It defaults to the TLS server
+	// name, or the peer address when no TLS server name was configured.
+	Authority        string
 	Report           func(ClientEvent)
 	WaitForPeerClose bool
 	// ReturnAfterClose skips the closing period after transmitting a local
@@ -129,6 +134,18 @@ func FetchManyWithOptions(ctx context.Context, sock net.PacketConn, peer netip.A
 	if obs != nil {
 		obs.Begin(Send)
 	}
+	var http3 *h3.Client
+	if cfg.TLS != nil && slices.Contains(cfg.TLS.NextProtos, h3.ALPN) {
+		cfg.AllowEarlyData = false
+		authority := options.Authority
+		if authority == "" {
+			authority = cfg.TLS.ServerName
+		}
+		if authority == "" {
+			authority = peer.String()
+		}
+		http3 = &h3.Client{Authority: authority}
+	}
 	c, err := quic.NewClient(cfg)
 	if obs != nil {
 		obs.End(Send)
@@ -142,11 +159,12 @@ func FetchManyWithOptions(ctx context.Context, sock net.PacketConn, peer netip.A
 		finished bool
 	}
 	responses := make([]response, len(requests))
+	var h3Responses []h3.Response
 	var buf [32 << 10]byte
 	requested, first := 0, 0
 	remaining := len(requests)
 	aborted := 0
-	var resetErr error
+	var responseErr error
 	updateKeys := options.UpdateKeys
 	var capabilities *SocketCapabilities
 	var socketSend *SocketSendStats
@@ -181,6 +199,15 @@ func FetchManyWithOptions(ctx context.Context, sock net.PacketConn, peer netip.A
 		if c.Ready() && options.RequireEarlyData && !c.SessionInfo().EarlyData {
 			return false, errors.New("QUIC 0-RTT data was not sent and accepted")
 		}
+		useH3 := c.NegotiatedProtocol() == h3.ALPN
+		if useH3 {
+			if h3Responses == nil {
+				h3Responses = make([]h3.Response, len(requests))
+			}
+			if err := http3.Step(c); err != nil {
+				return false, err
+			}
+		}
 		if updateKeys && requested > 0 {
 			updated, err := c.UpdateKeys()
 			if err != nil {
@@ -194,12 +221,40 @@ func FetchManyWithOptions(ctx context.Context, sock net.PacketConn, peer netip.A
 				continue
 			}
 			if code, reset, _ := c.StreamReset(r.id); reset {
-				if resetErr == nil {
-					resetErr = fmt.Errorf("hq: response for %q reset by peer (application error %#x)", requests[i].Path, code)
+				if responseErr == nil {
+					protocol := "hq"
+					if useH3 {
+						protocol = h3.ALPN
+					}
+					responseErr = fmt.Errorf("%s: response for %q reset by peer (application error %#x)", protocol, requests[i].Path, code)
 				}
 				r.finished = true
 				remaining--
 				aborted++
+				continue
+			}
+			if useH3 {
+				resp := &h3Responses[i]
+				fin, err := resp.Read(c, r.id, buf[:], requests[i].Destination)
+				if err != nil {
+					return false, err
+				}
+				if !fin {
+					continue
+				}
+				if status := resp.Status(); status != 200 {
+					if responseErr == nil {
+						responseErr = &h3.StatusError{Path: requests[i].Path, Status: status}
+					}
+					aborted++
+				} else if complete := requests[i].Complete; complete != nil {
+					if err := complete(); err != nil {
+						return false, err
+					}
+				}
+				*resp = h3.Response{}
+				r.finished = true
+				remaining--
 				continue
 			}
 			for {
@@ -230,7 +285,13 @@ func FetchManyWithOptions(ctx context.Context, sock net.PacketConn, peer netip.A
 			first++
 		}
 		for requested < len(requests) {
-			id, err := hq.Request(c, requests[requested].Path)
+			var id uint64
+			var err error
+			if useH3 {
+				id, err = http3.Request(c, requests[requested].Path)
+			} else {
+				id, err = hq.Request(c, requests[requested].Path)
+			}
 			if errors.Is(err, quic.ErrStream) {
 				break
 			}
@@ -247,11 +308,11 @@ func FetchManyWithOptions(ctx context.Context, sock net.PacketConn, peer netip.A
 			return false, nil
 		}
 		return remaining == 0, nil
-	}, obs, options, capabilities, socketSend)
+	}, http3, obs, options, capabilities, socketSend)
 	if err != nil {
 		return err
 	}
-	return resetErr
+	return responseErr
 }
 
 func unmap(p netip.AddrPort) netip.AddrPort { return netip.AddrPortFrom(p.Addr().Unmap(), p.Port()) }
@@ -269,10 +330,10 @@ func isTimeout(err error) bool {
 	return err != nil && errors.As(err, &e) && e.Timeout()
 }
 
-func run(ctx context.Context, sock net.PacketConn, peer netip.AddrPort, c *quic.Conn, app func() (bool, error), obs Observer, options FetchOptions, capabilities *SocketCapabilities, socketSend *SocketSendStats) error {
+func run(ctx context.Context, sock net.PacketConn, peer netip.AddrPort, c *quic.Conn, app func() (bool, error), http3 *h3.Client, obs Observer, options FetchOptions, capabilities *SocketCapabilities, socketSend *SocketSendStats) error {
 	start := time.Now()
 	var in, out batch
-	established, completed := false, false
+	established, completed, goawayQueued := false, false, false
 	peer = unmap(peer)
 	wire, err := newPacketSocket(sock, peer)
 	if err != nil {
@@ -295,13 +356,26 @@ func run(ctx context.Context, sock net.PacketConn, peer netip.AddrPort, c *quic.
 			obs.Established()
 			established = true
 		}
+		useH3 := c.NegotiatedProtocol() == h3.ALPN
+		var appErr error
 		if !completed && (c.State() != quic.Closing || c.Err() == nil) {
-			completed, err = app()
+			completed, appErr = app()
+		} else if completed && useH3 {
+			appErr = http3.Step(c)
+		}
+		now := quic.Time(time.Since(start))
+		if appErr != nil {
+			if !useH3 || c.State() != quic.Active {
+				return appErr
+			}
+			c.CloseWithError(now, h3.ErrorCode(appErr), appErr.Error())
+		}
+		if completed && useH3 && !goawayQueued && c.State() == quic.Active {
+			goawayQueued, err = http3.StartClose(c)
 			if err != nil {
 				return err
 			}
 		}
-		now := quic.Time(time.Since(start))
 		if obs != nil {
 			obs.Begin(Timeout)
 		}
@@ -331,8 +405,11 @@ func run(ctx context.Context, sock net.PacketConn, peer netip.AddrPort, c *quic.
 				break
 			}
 		}
+		if appErr != nil {
+			return appErr
+		}
 		if c.State() == quic.Closed {
-			if completed && (!options.WaitForPeerClose || cleanPeerClose(c.Err())) {
+			if completed && (!options.WaitForPeerClose || cleanPeerClose(c, c.Err())) {
 				return nil
 			}
 			return c.Err()
@@ -340,8 +417,14 @@ func run(ctx context.Context, sock net.PacketConn, peer netip.AddrPort, c *quic.
 		if completed && !options.WaitForPeerClose {
 			switch c.State() {
 			case quic.Active:
-				c.CloseWithError(now, 0, "")
-				continue
+				if !useH3 {
+					c.CloseWithError(now, 0, "")
+					continue
+				}
+				if goawayQueued && http3.GoawayAcknowledged(c) {
+					c.CloseWithError(now, h3.NoError, "")
+					continue
+				}
 			case quic.Closing:
 				if options.ReturnAfterClose && !c.Pending() {
 					return nil
@@ -349,7 +432,7 @@ func run(ctx context.Context, sock net.PacketConn, peer netip.AddrPort, c *quic.
 			}
 		}
 		if err := c.Err(); err != nil {
-			if !completed || !cleanPeerClose(err) {
+			if !completed || !cleanPeerClose(c, err) {
 				return err
 			}
 		}
@@ -392,7 +475,7 @@ func run(ctx context.Context, sock net.PacketConn, peer netip.AddrPort, c *quic.
 	}
 }
 
-func cleanPeerClose(err error) bool {
+func cleanPeerClose(c *quic.Conn, err error) bool {
 	var close *quic.PeerClose
-	return errors.As(err, &close) && close.Code == 0
+	return errors.As(err, &close) && (close.Code == 0 || c.NegotiatedProtocol() == h3.ALPN && close.Application && close.Code == h3.NoError)
 }

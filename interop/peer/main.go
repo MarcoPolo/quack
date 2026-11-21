@@ -16,9 +16,9 @@ import (
 	"strings"
 	"sync"
 
-	"origin.cursor.com/marcopolo/m-quic/internal/tlsinterop"
 	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/qlog"
+	"origin.cursor.com/marcopolo/m-quic/internal/tlsinterop"
 )
 
 func main() {

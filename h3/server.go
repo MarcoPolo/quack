@@ -207,3 +207,8 @@ func (r *Responder) Complete() bool {
 func (r *Responder) StartClose(c *quic.Conn) (bool, error) {
 	return r.session.startClose(c, r.nextUnaccepted)
 }
+
+// GoawayAcknowledged reports whether the peer acknowledged the GOAWAY bytes.
+func (r *Responder) GoawayAcknowledged(c *quic.Conn) bool {
+	return r.session.goawayAcknowledged(c)
+}

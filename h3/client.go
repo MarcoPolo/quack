@@ -72,3 +72,8 @@ func (e *StatusError) Error() string {
 // StartClose queues GOAWAY with push ID zero. Drive QUIC until the frame is
 // sent before starting the connection close.
 func (cl *Client) StartClose(c *quic.Conn) (bool, error) { return cl.session.startClose(c, 0) }
+
+// GoawayAcknowledged reports whether the peer acknowledged the GOAWAY bytes.
+func (cl *Client) GoawayAcknowledged(c *quic.Conn) bool {
+	return cl.session.goawayAcknowledged(c)
+}

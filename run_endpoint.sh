@@ -3,7 +3,7 @@ set -euo pipefail
 
 testcase=${TESTCASE:-handshake}
 case "$testcase" in
-    handshake|transfer|multiplexing|multiconnect|retry|chacha20|resumption|zerortt|keyupdate|v2) ;;
+    handshake|transfer|multiplexing|multiconnect|retry|chacha20|resumption|zerortt|keyupdate|v2|http3) ;;
     *)
         printf 'Unsupported TESTCASE %s\n' "$testcase" >&2
         exit 127
@@ -37,6 +37,7 @@ case "${ROLE:-}" in
             chacha20) flags+=(-chacha20);;
             resumption|zerortt) flags+=(-session "$testcase");;
             keyupdate) flags+=(-key-update);;
+            http3) flags+=(-h3);;
             v2) flags+=(-v2);;
         esac
         exec quicclient "${flags[@]}" "${urls[@]}"

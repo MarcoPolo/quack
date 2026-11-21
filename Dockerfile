@@ -4,6 +4,7 @@ COPY go.mod go.sum ./
 RUN go mod download
 COPY quic ./quic
 COPY hq ./hq
+COPY h3 ./h3
 COPY udp ./udp
 COPY internal/tlsinterop ./internal/tlsinterop
 COPY cmd/quicclient ./cmd/quicclient

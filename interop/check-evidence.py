@@ -25,7 +25,7 @@ def trace(role):
 def require_tls(connections, role):
     require(connections and all(c["confirmed"] == "true" for c in connections),
             f"{role} missing confirmed connection evidence")
-    if test in ("handshake", "transfer", "multiplexing", "v2"):
+    if test in ("handshake", "transfer", "multiplexing", "v2", "http3"):
         require(len(connections) == 1 and int(connections[0]["streams"]) == streams,
                 f"{role} expected one connection with {streams} completed streams")
     if test in ("resumption", "zerortt"):
