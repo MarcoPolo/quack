@@ -161,6 +161,42 @@ Every build that contains 65731bd fails 13/108 (12%). Builds without it fail 5/1
 - Update: after BUG#4 (da63d58) both commits were relanded as 6696bf6 and 1143e01. The rerun of this check (20 runs per VM, 40 cells per build) failed 2/40 on 1143e01 and 1/40 on main 37e227f. That is no regression. One of the 1143e01 failures is BUG#5.
 - Other regression cells with the fixes image are unchanged vs verify6 (client vs quic-go/quinn/quicly servers; server vs m-quic/quicly/quinn clients), apart from known artifacts (quic-go server 51 handshakes; quinn C1/V2).
 
+## HTTP/3 official runner results at 8716409 (2026-11-21)
+
+Image `m-quic:rel-8716409` (also tagged `m-quic:local`). VM1 (client) finished at 11:36:55 PST and VM2 (server) at 11:38:46 PST (America/Los_Angeles, UTC-8).
+
+m-quic offers `h3` alongside `hq-interop`. The official runner's `http3` testcase selects `h3`. HTTP/3 (RFC 9114) uses stateless QPACK (RFC 9204), with `SETTINGS_QPACK_MAX_TABLE_CAPACITY` and `SETTINGS_QPACK_BLOCKED_STREAMS` both set to 0. Field sections use Required Insert Count 0, static-table references, and raw literals. Huffman is decode-only. The QPACK encoder and decoder streams carry only their type bytes, and the peer may omit them. Dynamic-table references are rejected with `QPACK_DECOMPRESSION_FAILED` (`0x200`). Push, CONNECT, priority, datagrams, and HTTP/3 0-RTT are out of scope.
+
+| Client → server | Result |
+| --- | --- |
+| m-quic → m-quic | pass |
+| m-quic → quic-go | pass |
+| m-quic → quinn | pass |
+| m-quic → quicly | peer unsupported |
+| m-quic → neqo | pass |
+| m-quic → ngtcp2 | pass |
+| m-quic → aioquic | pass |
+| quic-go → m-quic | pass |
+| quinn → m-quic | pass |
+| quicly → m-quic | peer unsupported |
+| neqo → m-quic | pass |
+| ngtcp2 → m-quic | pass |
+| aioquic → m-quic | pass |
+
+The quicly interop image does not run `http3`. The runner marked both directions unsupported and created no log directory for either cell.
+
+Short core regression (same as stage6): `handshake`, `transfer`, `multiplexing`, `retry`, `resumption`, `zerortt`, `blackhole`, `keyupdate`, `amplificationlimit`, `handshakeloss`, `transferloss`, `handshakecorruption`, `transfercorruption`, `v2`, `rebind-port`, `rebind-addr`.
+
+- m-quic client vs quic-go, quinn, and quicly: all supported cells passed. V2 was unsupported on all three peers, and Z was unsupported vs quicly.
+- m-quic server vs m-quic: all cells passed, including V2.
+- m-quic server vs quic-go: all supported cells passed. V2 was unsupported.
+- m-quic server vs quicly: all supported cells passed. Z, U, and V2 were unsupported.
+- m-quic server vs quinn: all supported cells passed except C1 and V2. In V2, the Quinn client omitted `version_information`, the server stayed on v1, and the runner reported `Wrong version in server Initial. Expected 0x6b3343cf, got {'0x1'}`. In C1, the Quinn client timed out (`connection lost`) on one of 50 files under 30% handshake corruption (`upbeat-extreme-bag`, 0 bytes downloaded). A one-cell `handshakecorruption` rerun on the same image passed. Both results match the previously recorded Quinn C1/V2 artifacts.
+
+Logs are on the VMs and under `/workspace/quic-logs/h3-8716409/`: `h3-8716409-h3-cli.json` and `h3-8716409-reg-cli.json` (VM1), `h3-8716409-h3-srv.json` and `h3-8716409-reg-srv.json` (VM2), and `h3-8716409-c1rerun.json` (C1 rerun).
+
+Box verification at `8716409` passed: gofmt, `go vet ./...`, `go test ./...`, `go test -race ./quic ./udp ./hq ./h3`, allocation tests, and uncached `go test -count=1 ./quic ./udp ./h3 ./hq ./internal/simtest`.
+
 ## Known failures
 
 ### verify6 at `3f2d754`
