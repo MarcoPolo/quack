@@ -6,7 +6,6 @@ type errorCode uint64
 
 const (
 	NoError                            = 0x100
-	generalProtocolError     errorCode = 0x101
 	internalError            errorCode = 0x102
 	streamCreationError      errorCode = 0x103
 	closedCriticalStream     errorCode = 0x104
