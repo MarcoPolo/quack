@@ -62,6 +62,9 @@ func (r *Responder) Step(c *quic.Conn) error {
 		}
 	}
 	for id := range c.Streams() {
+		if id&2 != 0 {
+			continue
+		}
 		var state, free *requestState
 		for i := range r.requests {
 			s := &r.requests[i]

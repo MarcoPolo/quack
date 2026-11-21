@@ -70,7 +70,7 @@ func (c *Conn) senderLimit(payload int) sendLimit {
 				continue
 			}
 			if (!c.server && t.id/4 >= c.peerBidi) ||
-				t.sent < t.write && (c.dataSent >= c.peerData || t.sent >= max(c.peerStream, t.peerLimit)) {
+				t.sent < t.write && (c.dataSent >= c.peerData || t.sent >= c.streamSendLimit(t)) {
 				reason = sendFlowControlLimited
 				continue
 			}

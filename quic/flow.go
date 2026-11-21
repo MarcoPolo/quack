@@ -41,8 +41,16 @@ func (c *Conn) refreshDataLimit() {
 	}
 }
 
+func (c *Conn) streamSendLimit(s *stream) uint64 {
+	initial := c.peerStream
+	if s.id&2 != 0 {
+		initial = c.peerUniData
+	}
+	return max(initial, s.peerLimit)
+}
+
 func (c *Conn) refreshStreamLimit(s *stream) {
-	if s.windowUpdate.advance(c.now, c.srtt, s.read, c.maxStreamWindow, &s.window, &s.localLimit) {
+	if s.windowUpdate.advance(c.now, c.srtt, s.read, min(c.maxStreamWindow, uint64(len(s.in))), &s.window, &s.localLimit) {
 		s.advertiseLimit = true
 	}
 }

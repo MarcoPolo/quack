@@ -79,7 +79,7 @@ func (c *Conn) restartVersion(version uint32) error {
 	cfg.PathUDPPayloadLimit = c.mtu.route
 	// Keep queued application writes and replay them after the new handshake.
 	cfg.AllowEarlyData = false
-	streams := c.streams
+	streams := c.streams[:c.StreamSlots()]
 	var inline [MaxConcurrentStreams]stream
 	if len(streams) <= len(inline) {
 		copy(inline[:], streams)

@@ -35,7 +35,7 @@ func (c *Conn) StreamReset(id uint64) (code uint64, received, sending bool) {
 // A reset already queued or a fully acknowledged send side is left alone.
 func (c *Conn) ResetStream(id, code uint64) error {
 	s := c.streamFor(id)
-	if c.close.state != Active || !c.ready || s == nil || code > maxOffset {
+	if c.close.state != Active || !c.ready || s == nil || !c.canWrite(id) || code > maxOffset {
 		return ErrStream
 	}
 	c.resetSend(s, code)
@@ -67,13 +67,8 @@ func (c *Conn) acknowledgeReset(slot uint8, pn uint64) {
 }
 
 func (c *Conn) streamForFrame(id, end uint64, stop bool) (*stream, error) {
-	local := (id&1 != 0) == c.server
-	if id&2 != 0 {
-		// This connection grants no unidirectional stream credit.
-		if local || stop {
-			return nil, errStreamState
-		}
-		return nil, errStreamLimit
+	if (stop && !c.canWrite(id)) || (!stop && !c.canRead(id)) {
+		return nil, errStreamState
 	}
 	if s := c.streamFor(id); s != nil {
 		return s, nil
@@ -81,13 +76,23 @@ func (c *Conn) streamForFrame(id, end uint64, stop bool) (*stream, error) {
 	if id%4 == 0 && c.retired.contains(id/4) {
 		return nil, nil
 	}
-	if local {
+	if c.localStream(id) {
+		if id&2 != 0 && id/4 < c.nextUni {
+			return nil, nil
+		}
 		return nil, errStreamState
 	}
-	if id/4 >= c.maxBidiSent {
+	limit, window := c.maxBidiSent, c.streamWindow
+	if id&2 != 0 {
+		if c.retiredUni.contains(id / 4) {
+			return nil, nil
+		}
+		limit, window = c.maxUniSent, c.uniWindow()
+	}
+	if id/4 >= limit {
 		return nil, errStreamLimit
 	}
-	if end > c.streamWindow {
+	if end > window {
 		return nil, errFlowControl
 	}
 	s := c.initStream(id)

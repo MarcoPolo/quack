@@ -168,7 +168,11 @@ func (c *Conn) framesAt(i int, data []byte, early bool, localSequence uint64) (u
 			if r.bad {
 				return 0, typ, errFrameEncoding
 			}
-			if (id&1 != 0) == c.server && (id&2 != 0 || id/4 >= c.nextBidi) {
+			next := c.nextBidi
+			if id&2 != 0 {
+				next = c.nextUni
+			}
+			if !c.canWrite(id) || c.localStream(id) && id/4 >= next {
 				return 0, typ, errStreamState
 			}
 			if s := c.streamFor(id); s != nil {
@@ -182,19 +186,24 @@ func (c *Conn) framesAt(i int, data []byte, early bool, localSequence uint64) (u
 			if typ == 0x12 && !c.server && n > c.peerBidi {
 				c.peerBidi = n
 				c.advertiseBlocked = false
+			} else if typ == 0x13 && n > c.peerUni {
+				c.peerUni = n
+				c.advertiseUniBlocked = false
 			}
 		case typ == 0x16 || typ == 0x17:
 			n := r.v()
 			if n > maxStreamCount {
 				return 0, typ, errFrameEncoding
 			}
-			if typ == 0x16 {
-				if n > c.localBidi {
-					return 0, typ, ErrProtocol
-				}
-				if n < c.localBidi {
-					c.advertiseBidi = true
-				}
+			limit, advertise := c.localBidi, &c.advertiseBidi
+			if typ == 0x17 {
+				limit, advertise = c.localUni, &c.advertiseUni
+			}
+			if n > limit {
+				return 0, typ, ErrProtocol
+			}
+			if n < limit {
+				*advertise = true
 			}
 		case typ == 0x14:
 			limit := r.v()
@@ -211,6 +220,9 @@ func (c *Conn) framesAt(i int, data []byte, early bool, localSequence uint64) (u
 			id, limit := r.v(), r.v()
 			if r.bad {
 				return 0, typ, errFrameEncoding
+			}
+			if !c.canRead(id) {
+				return 0, typ, errStreamState
 			}
 			if stats := c.senderStats; stats != nil {
 				stats.StreamDataBlockedReceived++

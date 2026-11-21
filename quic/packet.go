@@ -837,6 +837,15 @@ func (c *Conn) nextSegment(i int, probing bool, budget uint64) segment {
 			c.advertiseBlocked = false
 			return segment{kind: 0x16, offset: c.peerBidi}
 		}
+		if c.advertiseUni {
+			c.advertiseUni = false
+			c.maxUniSent = c.localUni
+			return segment{kind: 0x13, offset: c.localUni}
+		}
+		if c.advertiseUniBlocked {
+			c.advertiseUniBlocked = false
+			return segment{kind: 0x17, offset: c.peerUni}
+		}
 		if c.connWindowUpdate.blocked {
 			c.refreshDataLimit()
 		}
@@ -918,10 +927,10 @@ func (c *Conn) nextStreamSegment(budget uint64) segment {
 	for k := range c.streams {
 		j := (c.streamCursor + k) % len(c.streams)
 		t := &c.streams[j]
-		if !t.opened || t.finSent || t.sendReset != resetNone || (!c.server && t.id/4 >= c.peerBidi) {
+		if !t.opened || t.finSent || t.sendReset != resetNone || (t.id&2 == 0 && !c.server && t.id/4 >= c.peerBidi) {
 			continue
 		}
-		limit := min(t.write, max(c.peerStream, t.peerLimit))
+		limit := min(t.write, c.streamSendLimit(t))
 		n := min(budget-19, limit-t.sent, c.peerData-c.dataSent)
 		fin := t.finish && t.sent+n == t.write
 		if n == 0 && !fin {
@@ -941,6 +950,10 @@ func (c *Conn) pendingSegment(p segment) segment {
 	switch p.kind {
 	case 1, pmtuPing:
 		return segment{}
+	case 0x17:
+		if p.offset != c.peerUni {
+			return segment{}
+		}
 	case 0x16:
 		if p.offset != c.peerBidi {
 			return segment{}
@@ -1017,7 +1030,7 @@ func (c *Conn) appendSegment(i int, b []byte, p segment) []byte {
 		b = append(varint(b, entry.retirePrior), byte(len(entry.id)))
 		b = append(b, entry.id[:]...)
 		return append(b, entry.token[:]...)
-	case 0x10, 0x12, 0x16, retireConnectionIDFrame:
+	case 0x10, 0x12, 0x13, 0x16, 0x17, retireConnectionIDFrame:
 		return varint(append(b, p.kind), p.offset)
 	case 0x11:
 		b = varint(append(b, p.kind), c.streams[p.stream].id)

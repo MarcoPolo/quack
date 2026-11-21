@@ -28,6 +28,8 @@ const streamLimit = 1 << 20
 // MaxConcurrentStreams is the connection's bounded number of active bidirectional streams.
 const MaxConcurrentStreams = 8
 const maxStreamSlots = 64
+const uniStreamSlots = 8
+const uniStreamBuffer = 16 << 10
 const maxStreamCount = 1 << 60
 const maxOffset = 1<<62 - 1
 const cryptoLimit = 32 << 10
@@ -241,7 +243,12 @@ type Conn struct {
 	streamCursor                                             int
 	nextBidi, localBidi, maxBidiSent, blockedAt              uint64
 	advertiseBidi, advertiseBlocked                          bool
-	retired                                                  ranges
+	retired, retiredUni                                      ranges
+	nextUni, localUni, maxUniSent, uniBlockedAt              uint64
+	advertiseUni, advertiseUniBlocked                        bool
+	peerUni, peerUniData                                     uint64
+	bidiSlots                                                int
+	protocol                                                 string
 	recvTotal, consumed, localData, streamWindow, connWindow uint64
 	maxDataSent                                              uint64
 	streamCapacity                                           uint64
@@ -263,7 +270,7 @@ type Conn struct {
 	retryToken                                               [512]byte
 	spaces                                                   [3]space
 	streams                                                  []stream
-	inlineStreams                                            [MaxConcurrentStreams]stream
+	inlineStreams                                            [MaxConcurrentStreams + 2*uniStreamSlots]stream
 	peerData, peerStream, peerBidi, dataSent                 uint64
 	receivedBytes, sentBytes                                 int
 	inFlight                                                 int
@@ -359,7 +366,9 @@ func (c *Conn) initConn(cfg Config, dst, src []byte, server bool, slot int, orig
 			c.earlyReplay = &standaloneEarlyDataReplayCache
 		}
 	}
-	if slots := cfg.streamSlots(); slots <= len(c.inlineStreams) {
+	c.bidiSlots = cfg.streamSlots()
+	c.localUni, c.maxUniSent = uniStreamSlots, uniStreamSlots
+	if slots := c.bidiSlots + 2*uniStreamSlots; slots <= len(c.inlineStreams) {
 		c.streams = c.inlineStreams[:slots]
 	} else {
 		c.streams = make([]stream, slots)
@@ -376,7 +385,7 @@ func (c *Conn) initConn(cfg Config, dst, src []byte, server bool, slot int, orig
 	c.currentConnWindow = c.connWindow
 	c.localData, c.maxDataSent = c.connWindow, c.connWindow
 	if server {
-		c.localBidi = uint64(len(c.streams))
+		c.localBidi = uint64(c.bidiSlots)
 		c.maxBidiSent = c.localBidi
 	}
 
@@ -463,7 +472,7 @@ func (c *Conn) parameters() []byte {
 	p = append(p, c.local[:c.localLen]...)
 	for _, param := range [...]struct{ id, value uint64 }{
 		{1, 30000}, {3, uint64(c.udpPayload)}, {4, c.connWindow}, {5, c.streamWindow}, {6, c.streamWindow},
-		{8, c.localBidi}, {9, 0}, {10, 3}, {11, uint64(localMaxAckDelay / Time(time.Millisecond))},
+		{7, c.uniWindow()}, {8, c.localBidi}, {9, c.localUni}, {10, 3}, {11, uint64(localMaxAckDelay / Time(time.Millisecond))},
 		{activeConnectionIDLimitParam, activeConnectionIDLimit},
 	} {
 		var buf [8]byte
@@ -524,7 +533,7 @@ func (c *Conn) peerParameters(p []byte) error {
 			if !bytes.Equal(data, initial.id[:initial.length]) {
 				return errTransportParameter
 			}
-		case 1, 3, 4, 5, 6, 8, 9, 10, 11, activeConnectionIDLimitParam:
+		case 1, 3, 4, 5, 6, 7, 8, 9, 10, 11, activeConnectionIDLimitParam:
 			v := reader{b: data}
 			n := v.v()
 			if v.bad || len(v.b) != 0 {
@@ -550,12 +559,16 @@ func (c *Conn) peerParameters(p []byte) error {
 				if !c.server {
 					c.peerStream = n
 				}
+			case 7:
+				c.peerUniData = n
 			case 8, 9:
 				if n > maxStreamCount {
 					return errTransportParameter
 				}
 				if id == 8 {
 					c.peerBidi = n
+				} else {
+					c.peerUni = n
 				}
 			case 10:
 				if n > 20 {
@@ -698,6 +711,7 @@ func (c *Conn) tlsEvents() error {
 			if !c.server && !c.earlyRejected && c.early.aead != nil && !c.remoteLimits().permits(c.earlyLimits) {
 				return ErrProtocol
 			}
+			c.protocol = state.NegotiatedProtocol
 			c.ready = true
 			c.session.Resumed, c.session.CipherSuite = state.DidResume, state.CipherSuite
 			if c.server {
@@ -740,7 +754,12 @@ func (c *Conn) MaxUDPPayloadSize() int {
 }
 
 // StreamSlots reports the number of local stream slots.
-func (c *Conn) StreamSlots() int { return len(c.streams) }
+func (c *Conn) StreamSlots() int {
+	if c.bidiSlots == 0 {
+		return len(c.streams)
+	}
+	return min(c.bidiSlots, len(c.streams))
+}
 
 func (cfg Config) streamSlots() int {
 	if cfg.StreamSlots == 0 {
@@ -774,26 +793,78 @@ func (c *Conn) OpenStream() (uint64, error) {
 	return id, nil
 }
 
+// NegotiatedProtocol returns the TLS ALPN once the handshake is ready.
+func (c *Conn) NegotiatedProtocol() string { return c.protocol }
+
+// OpenUniStream opens the next locally initiated unidirectional stream.
+func (c *Conn) OpenUniStream() (uint64, error) {
+	if !c.ready || c.close.state != Active {
+		return 0, ErrStream
+	}
+	if c.nextUni >= c.peerUni {
+		if c.uniBlockedAt != c.peerUni+1 {
+			c.uniBlockedAt, c.advertiseUniBlocked = c.peerUni+1, true
+		}
+		return 0, ErrStream
+	}
+	id := c.nextUni*4 + 2
+	if c.server {
+		id++
+	}
+	if c.initStream(id) == nil {
+		return 0, ErrStream
+	}
+	c.nextUni++
+	return id, nil
+}
+
+func (c *Conn) localStream(id uint64) bool { return (id&1 != 0) == c.server }
+func (c *Conn) uniWindow() uint64          { return min(c.streamWindow, uniStreamBuffer) }
+func (c *Conn) canRead(id uint64) bool     { return id&2 == 0 || !c.localStream(id) }
+func (c *Conn) canWrite(id uint64) bool    { return id&2 == 0 || c.localStream(id) }
+
+func (c *Conn) streamSlotsFor(id uint64) []stream {
+	if id&2 == 0 {
+		return c.streams[:c.StreamSlots()]
+	}
+	if c.bidiSlots == 0 {
+		return nil
+	}
+	start := c.bidiSlots
+	if !c.localStream(id) {
+		start += uniStreamSlots
+	}
+	return c.streams[start : start+uniStreamSlots]
+}
+
 func (c *Conn) initStream(id uint64) *stream {
-	for i := range c.streams {
-		s := &c.streams[i]
+	slots := c.streamSlotsFor(id)
+	for i := range slots {
+		s := &slots[i]
 		if s.opened {
 			continue
 		}
-		if s.in == nil {
-			s.in = make([]byte, c.streamCapacity)
-			s.out = make([]byte, c.streamCapacity)
+		capacity, window := c.streamCapacity, c.streamWindow
+		if id&2 != 0 {
+			capacity, window = min(capacity, uniStreamBuffer), c.uniWindow()
 		}
-		s.id, s.opened, s.localLimit, s.window = id, true, c.streamWindow, c.streamWindow
-		s.maxStreamDataSent = c.streamWindow
+		if c.canRead(id) && s.in == nil {
+			s.in = make([]byte, capacity)
+		}
+		if c.canWrite(id) && s.out == nil {
+			s.out = make([]byte, capacity)
+		}
+		s.id, s.opened, s.localLimit, s.window = id, true, window, window
+		s.maxStreamDataSent = window
 		return s
 	}
 	return nil
 }
 
 func (c *Conn) streamFor(id uint64) *stream {
-	for i := range c.streams {
-		s := &c.streams[i]
+	slots := c.streamSlotsFor(id)
+	for i := range slots {
+		s := &slots[i]
 		if s.opened && s.id == id {
 			return s
 		}
@@ -819,13 +890,21 @@ func (c *Conn) Streams() iter.Seq[uint64] {
 }
 
 func (c *Conn) retireStream(s *stream) {
-	if (!s.finRead && !s.resetRead) || !s.sendDone() {
+	if (c.canRead(s.id) && !s.finRead && !s.resetRead) || (c.canWrite(s.id) && !s.sendDone()) {
 		return
 	}
-	c.retired.add(s.id/4, s.id/4+1)
-	if c.server && c.localBidi < maxStreamCount {
-		c.localBidi++
-		c.advertiseBidi = true
+	if s.id&2 == 0 {
+		c.retired.add(s.id/4, s.id/4+1)
+		if c.server && c.localBidi < maxStreamCount {
+			c.localBidi++
+			c.advertiseBidi = true
+		}
+	} else if !c.localStream(s.id) {
+		c.retiredUni.add(s.id/4, s.id/4+1)
+		if c.localUni < maxStreamCount {
+			c.localUni++
+			c.advertiseUni = true
+		}
 	}
 	c.clearStreamSegments(s, 0)
 	*s = stream{in: s.in, out: s.out}
@@ -868,7 +947,7 @@ func (c *Conn) refersTo(p segment, s *stream, kind byte) bool {
 // WriteCapacity reports how many bytes Write can currently buffer on id.
 func (c *Conn) WriteCapacity(id uint64) int {
 	s := c.streamFor(id)
-	if c.close.state != Active || s == nil || s.finish || s.sendReset != resetNone {
+	if c.close.state != Active || s == nil || !c.canWrite(id) || s.finish || s.sendReset != resetNone {
 		return 0
 	}
 	return s.writeCapacity()
@@ -892,7 +971,7 @@ func ringRead(dst, ring []byte, offset uint64) {
 
 func (c *Conn) Write(id uint64, p []byte, fin bool) (int, error) {
 	s := c.streamFor(id)
-	if c.close.state != Active || s == nil || s.finish || s.sendReset != resetNone || len(p) > s.writeCapacity() {
+	if c.close.state != Active || s == nil || !c.canWrite(id) || s.finish || s.sendReset != resetNone || len(p) > s.writeCapacity() {
 		return 0, ErrStream
 	}
 	n := len(p)
@@ -907,7 +986,7 @@ func (c *Conn) Write(id uint64, p []byte, fin bool) (int, error) {
 // receive the application error code and acknowledge the reset locally.
 func (c *Conn) Read(id uint64, p []byte) (int, bool) {
 	s := c.streamFor(id)
-	if c.close.state != Active || s == nil || s.recvReset {
+	if c.close.state != Active || s == nil || !c.canRead(id) || s.recvReset {
 		return 0, false
 	}
 	end := s.recv.contiguous()
@@ -978,7 +1057,7 @@ func (c *Conn) Pending() bool {
 	if len(c.path.responses) != 0 || c.peerCIDs.queuedRetirements != 0 {
 		return true
 	}
-	if c.inFlight != 0 || c.pmtuReady() || c.keyUpdatePing || c.handshakeDone || c.spaces[2].tx.aead != nil && c.clientCIDs.pending != 0 || c.advertiseData || c.advertiseBidi || c.advertiseBlocked {
+	if c.inFlight != 0 || c.pmtuReady() || c.keyUpdatePing || c.handshakeDone || c.spaces[2].tx.aead != nil && c.clientCIDs.pending != 0 || c.advertiseData || c.advertiseBidi || c.advertiseBlocked || c.advertiseUni || c.advertiseUniBlocked {
 		return true
 	}
 	for i := range c.spaces {
