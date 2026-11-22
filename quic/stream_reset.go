@@ -11,8 +11,8 @@ const (
 	resetAcked
 )
 
-// StreamReset reports whether the peer reset the receive side and its
-// application error code. A receive reset is reported once. Observing it
+// StreamReset reports a peer reset or local StopStream on the receive side
+// and its application error code. It reports the receive error once. Observing it
 // allows the stream to retire once the send side is also finished. The
 // sending result reports whether the local send side is being reset or
 // has already been reset, while the stream is still active.
@@ -22,7 +22,12 @@ func (c *Conn) StreamReset(id uint64) (code uint64, received, sending bool) {
 		return 0, false, false
 	}
 	sending = s.sendReset != resetNone
-	if s.recvReset && !s.resetRead {
+	if s.stopSending != resetNone && !s.stopReported {
+		code, received = s.stopCode, true
+		s.stopReported = true
+		s.resetRead = s.recvReset
+		c.retireStream(s)
+	} else if s.recvReset && !s.resetRead {
 		code, received = s.recvResetCode, true
 		s.resetRead = true
 		c.retireStream(s)
@@ -40,6 +45,35 @@ func (c *Conn) ResetStream(id, code uint64) error {
 	}
 	c.resetSend(s, code)
 	return nil
+}
+
+// StopStream discards the receive side of id and asks the peer to stop
+// transmitting with STOP_SENDING. The stream still accounts for flow control
+// until the peer sends a FIN or RESET_STREAM.
+func (c *Conn) StopStream(id, code uint64) error {
+	s := c.streamFor(id)
+	if c.close.state != Active || !c.ready || s == nil || !c.canRead(id) || code > maxOffset {
+		return ErrStream
+	}
+	if s.stopSending != resetNone || s.recvReset || s.finRead {
+		return nil
+	}
+	s.stopSending, s.stopCode = resetQueued, code
+	s.advertiseLimit = false
+	c.clearStreamSegments(s, 0x11)
+	c.discardStoppedStream(s)
+	return nil
+}
+
+func (c *Conn) discardStoppedStream(s *stream) {
+	c.consumeData(s.recvHigh - s.read)
+	s.read = s.recvHigh
+	if s.finReceived {
+		s.finRead = true
+		s.stopSending = resetAcked
+		c.clearStreamSegments(s, 5)
+		c.retireStream(s)
+	}
 }
 
 func (s *stream) sendDone() bool {
@@ -118,8 +152,13 @@ func (c *Conn) resetReceive(s *stream, code, final uint64) error {
 	s.recv.n = 0
 	s.advertiseLimit = false
 	c.clearStreamSegments(s, 0x11)
+	if s.stopSending != resetNone {
+		s.stopSending, s.resetRead = resetAcked, s.stopReported
+		c.clearStreamSegments(s, 5)
+	}
 	if unread := final - s.read; unread != 0 {
 		c.consumeData(unread)
 	}
+	c.retireStream(s)
 	return nil
 }

@@ -141,6 +141,11 @@ func (c *Conn) acknowledge(i int, r *reader, ecn bool) error {
 				// An outstanding packet can outlive its history entry.
 				c.acknowledgeReset(p.body.stream, p.pn)
 			}
+			if p.body.kind == 5 {
+				t := &c.streams[p.body.stream]
+				t.stopSending = resetAcked
+				c.clearStreamSegments(t, 5)
+			}
 			if p.body.kind == retireConnectionIDFrame {
 				c.peerCIDs.ackRetirement(p.body.stream, p.pn)
 			}

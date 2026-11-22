@@ -80,6 +80,9 @@ type Config struct {
 	EarlyDataReplayCache *EarlyDataReplayCache
 	// StreamSlots defaults to MaxConcurrentStreams and can be raised to 64.
 	StreamSlots int
+	// MaxDatagramFrameSize is the largest DATAGRAM frame accepted, including
+	// its frame header. Zero disables reception. RFC 9221 recommends 65535.
+	MaxDatagramFrameSize uint64
 	// MaxUDPPayloadSize defaults to DatagramSize.
 	MaxUDPPayloadSize int
 	// PathUDPPayloadLimit overrides the route-derived outgoing ceiling when nonzero.
@@ -223,10 +226,11 @@ type stream struct {
 	peerLimit                            uint64
 	opened, finish, finSent, finReceived bool
 	finAcked, finRead                    bool
-	recvReset, resetRead                 bool
+	recvReset, resetRead, stopReported   bool
 	recvResetCode, sendResetCode         uint64
 	firstResetPN                         uint64
-	sendReset                            streamSendReset
+	sendReset, stopSending               streamSendReset
+	stopCode                             uint64
 }
 type Conn struct {
 	versions                                                 versionState
@@ -278,23 +282,25 @@ type Conn struct {
 	receivedBytes, sentBytes                                 int
 	inFlight                                                 int
 	cubicState
-	undo                            congestionUndo
-	recoveryStats                   RecoveryStats
-	senderStats                     *senderStats
-	pacing                          pacer
-	pacingBlocked                   bool
-	pacingLimit                     int
-	srtt, rttvar, minRTT, latestRTT Time
-	ptoCount                        uint
-	ackExponent                     uint
-	maxAckDelay                     Time
-	probes                          [3]uint8
-	now                             Time
-	err                             error
-	scratch                         []byte
-	deferred                        *deferredPackets
-	mtu                             pathMTU
-	udpPayload, peerPayload         int
+	undo                                congestionUndo
+	recoveryStats                       RecoveryStats
+	senderStats                         *senderStats
+	pacing                              pacer
+	pacingBlocked                       bool
+	pacingLimit                         int
+	srtt, rttvar, minRTT, latestRTT     Time
+	ptoCount                            uint
+	ackExponent                         uint
+	maxAckDelay                         Time
+	probes                              [3]uint8
+	now                                 Time
+	err                                 error
+	scratch                             []byte
+	deferred                            *deferredPackets
+	mtu                                 pathMTU
+	udpPayload, peerPayload             int
+	localDatagramSize, peerDatagramSize uint64
+	datagramIn, datagramOut             datagramQueue
 }
 
 func NewClient(cfg Config) (*Conn, error) {
@@ -335,7 +341,7 @@ func newServer(cfg Config, initial []byte, slot int, original []byte) (*Conn, er
 }
 
 func newConn(cfg Config, dst, src []byte, server bool, slot int, original []byte, version uint32) (*Conn, error) {
-	if cfg.TLS == nil || cfg.Random == nil || !cfg.validStreamLimits() {
+	if cfg.TLS == nil || cfg.Random == nil || !cfg.validStreamLimits() || cfg.MaxDatagramFrameSize > maxOffset {
 		return nil, ErrProtocol
 	}
 	if cfg.MaxUDPPayloadSize == 0 {
@@ -359,6 +365,7 @@ func (c *Conn) initConn(cfg Config, dst, src []byte, server bool, slot int, orig
 		cubicState:  cubicState{cwnd: initialCwnd(minInitialSize), ssthresh: 1 << 30, recoveryStart: -1, cubicEpoch: -1},
 		ackExponent: 3, maxAckDelay: 25e6, idlePeriod: 30e9, idleAt: 30e9, appLimitedSince: -1}
 	c.allowActiveMigration = cfg.AllowActiveMigration
+	c.localDatagramSize = cfg.MaxDatagramFrameSize
 	c.versions = versionState{original: version, current: version, enabled: cfg.EnableVersion2}
 	if cfg.EnableSenderStats {
 		c.senderStats = &senderStats{SenderStats: SenderStats{PeakCwnd: c.cwnd}}
@@ -478,7 +485,11 @@ func (c *Conn) parameters() []byte {
 		{1, 30000}, {3, uint64(c.udpPayload)}, {4, c.connWindow}, {5, c.streamWindow}, {6, c.streamWindow},
 		{7, c.uniWindow()}, {8, c.localBidi}, {9, c.localUni}, {10, 3}, {11, uint64(localMaxAckDelay / Time(time.Millisecond))},
 		{activeConnectionIDLimitParam, activeConnectionIDLimit},
+		{maxDatagramFrameSizeParam, c.localDatagramSize},
 	} {
+		if param.id == maxDatagramFrameSizeParam && param.value == 0 {
+			continue
+		}
 		var buf [8]byte
 		v := varint(buf[:0], param.value)
 		p = varint(p, param.id)
@@ -496,7 +507,7 @@ func (c *Conn) PeerDisableActiveMigration() bool { return c.peerDisableActiveMig
 
 func (c *Conn) peerParameters(p []byte) error {
 	r := reader{b: p}
-	var seen uint64
+	var seen, datagramSize uint64
 	var resetToken []byte
 	peerCIDLimit := uint64(defaultActiveConnectionIDLimit)
 	for len(r.b) > 0 {
@@ -551,7 +562,7 @@ func (c *Conn) peerParameters(p []byte) error {
 			if !bytes.Equal(data, initial.id[:initial.length]) {
 				return errTransportParameter
 			}
-		case 1, 3, 4, 5, 6, 7, 8, 9, 10, 11, activeConnectionIDLimitParam:
+		case 1, 3, 4, 5, 6, 7, 8, 9, 10, 11, activeConnectionIDLimitParam, maxDatagramFrameSizeParam:
 			v := reader{b: data}
 			n := v.v()
 			if v.bad || len(v.b) != 0 {
@@ -598,6 +609,8 @@ func (c *Conn) peerParameters(p []byte) error {
 					return errTransportParameter
 				}
 				c.maxAckDelay = Time(n) * 1e6
+			case maxDatagramFrameSizeParam:
+				datagramSize = n
 			case activeConnectionIDLimitParam:
 				if n < defaultActiveConnectionIDLimit {
 					return errTransportParameter
@@ -614,6 +627,7 @@ func (c *Conn) peerParameters(p []byte) error {
 	}
 	c.peerDisableActiveMigration = seen&(1<<12) != 0
 	c.peerCIDs.limit = peerCIDLimit
+	c.peerDatagramSize = datagramSize
 	if resetToken != nil {
 		token := [resetTokenLen]byte(resetToken)
 		p := &c.peerCIDs
@@ -893,6 +907,19 @@ func (c *Conn) streamFor(id uint64) *stream {
 
 func (c *Conn) StreamOpen(id uint64) bool { return c.close.state == Active && c.streamFor(id) != nil }
 
+// StreamSendOpen reports whether the application can still write to id.
+func (c *Conn) StreamSendOpen(id uint64) bool {
+	s := c.streamFor(id)
+	return c.close.state == Active && s != nil && c.canWrite(id) && !s.finish && s.sendReset == resetNone
+}
+
+// StreamReceiveOpen reports whether id can still receive new data.
+func (c *Conn) StreamReceiveOpen(id uint64) bool {
+	s := c.streamFor(id)
+	return c.close.state == Active && s != nil && c.canRead(id) && !s.recvReset &&
+		!(s.finReceived && s.recv.contiguous() == s.final) && s.stopSending == resetNone
+}
+
 // Streams enumerates the IDs of currently active streams. The caller can
 // read and write those streams and must serialize other connection calls.
 func (c *Conn) Streams() iter.Seq[uint64] {
@@ -909,7 +936,8 @@ func (c *Conn) Streams() iter.Seq[uint64] {
 }
 
 func (c *Conn) retireStream(s *stream) {
-	if (c.canRead(s.id) && !s.finRead && !s.resetRead) || (c.canWrite(s.id) && !s.sendDone()) {
+	if (c.canRead(s.id) && !s.finRead && !s.resetRead) ||
+		(s.stopSending != resetNone && !s.stopReported) || (c.canWrite(s.id) && !s.sendDone()) {
 		return
 	}
 	if s.id&2 == 0 {
@@ -960,7 +988,15 @@ func (c *Conn) clearStreamSegments(s *stream, kind byte) {
 }
 
 func (c *Conn) refersTo(p segment, s *stream, kind byte) bool {
-	return (kind == 0 || p.kind == kind) && (p.kind == 4 || p.kind == 8 || p.kind == 0x11) && &c.streams[p.stream] == s
+	return (kind == 0 || p.kind == kind) && (p.kind == 4 || p.kind == 5 || p.kind == 8 || p.kind == 0x11) && &c.streams[p.stream] == s
+}
+
+// StreamBytesSent reports the number of bytes packetized on an active stream.
+func (c *Conn) StreamBytesSent(id uint64) uint64 {
+	if s := c.streamFor(id); s != nil {
+		return s.sent
+	}
+	return 0
 }
 
 // StreamWritePending reports whether the stream has buffered bytes that the
@@ -1012,7 +1048,7 @@ func (c *Conn) Write(id uint64, p []byte, fin bool) (int, error) {
 // receive the application error code and acknowledge the reset locally.
 func (c *Conn) Read(id uint64, p []byte) (int, bool) {
 	s := c.streamFor(id)
-	if c.close.state != Active || s == nil || !c.canRead(id) || s.recvReset {
+	if c.close.state != Active || s == nil || !c.canRead(id) || s.recvReset || s.stopSending != resetNone {
 		return 0, false
 	}
 	end := s.recv.contiguous()
@@ -1080,7 +1116,7 @@ func (c *Conn) Pending() bool {
 		return c.close.state == Closing && c.close.pending != 0
 	}
 
-	if len(c.path.responses) != 0 || c.peerCIDs.queuedRetirements != 0 {
+	if len(c.path.responses) != 0 || c.peerCIDs.queuedRetirements != 0 || c.datagramOut.count != 0 {
 		return true
 	}
 	if c.inFlight != 0 || c.pmtuReady() || c.keyUpdatePing || c.handshakeDone || c.spaces[2].tx.aead != nil && c.clientCIDs.pending != 0 || c.advertiseData || c.advertiseBidi || c.advertiseBlocked || c.advertiseUni || c.advertiseUniBlocked {
@@ -1094,7 +1130,7 @@ func (c *Conn) Pending() bool {
 	}
 	for i := range c.streams {
 		s := &c.streams[i]
-		if s.opened && (s.advertiseLimit || s.sendReset == resetQueued ||
+		if s.opened && (s.advertiseLimit || s.sendReset == resetQueued || s.stopSending == resetQueued ||
 			s.sendReset == resetNone && (s.sent < s.write || s.finish && !s.finSent)) {
 			return true
 		}

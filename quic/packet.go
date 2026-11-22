@@ -539,6 +539,7 @@ func (c *Conn) sendPacketWithCID(i int, b []byte, mtuProbe bool, pathFrames []by
 		}
 	}
 	var body segment
+	var datagram *queuedDatagram
 	probing := !closing && c.probes[i] != 0
 	canSend := i != 2 || probing || c.pacingLimit < 0 || c.inFlight+cap(b) <= c.pacingLimit
 	if len(pathFrames) != 0 {
@@ -553,6 +554,21 @@ func (c *Conn) sendPacketWithCID(i int, b []byte, mtuProbe bool, pathFrames []by
 		if canSend {
 			budget := cap(b) - len(b) - 16
 			body = c.nextSegment(i, probing, uint64(budget))
+			if body.kind == 0 && i == 2 && !early && c.datagramOut.count != 0 {
+				if d := c.nextDatagram(); d != nil {
+					size := 1 + len(d.data)
+					if !ackDue && size > budget {
+						// Leave room for a full-sized DATAGRAM by omitting an optional ACK.
+						b, ackThrough = b[:off+4], 0
+						budget = cap(b) - len(b) - 16
+					}
+					if size <= budget {
+						datagram = d
+						// Account for an ack-eliciting packet with no retransmittable body.
+						body.kind = 1
+					}
+				}
+			}
 			if body.kind == 0 && i == 2 && c.confirmed && !early &&
 				(ackDue && ackThrough != 0 && c.shouldElicitACK(s) || c.now >= c.livenessTimeout()) {
 				body.kind = 1
@@ -593,6 +609,10 @@ func (c *Conn) sendPacketWithCID(i int, b []byte, mtuProbe bool, pathFrames []by
 		b = append(b, 1)
 		clear(b[len(b) : cap(b)-16])
 		b = b[:cap(b)-16]
+	} else if datagram != nil {
+		b = append(b, datagramFrame)
+		b = append(b, datagram.data...)
+		c.datagramOut.pop()
 	} else {
 		b = c.appendSegment(i, b, body)
 		if body.kind == 4 {
@@ -870,7 +890,11 @@ func (c *Conn) nextSegment(i int, probing bool, budget uint64) segment {
 				t.sendReset, t.firstResetPN = resetSent, s.next
 				return segment{kind: 4, stream: uint8(j), offset: t.sent}
 			}
-			if t.windowUpdate.blocked && !t.finReceived && !t.recvReset {
+			if t.stopSending == resetQueued && budget >= maxResetFrameSize {
+				t.stopSending = resetSent
+				return segment{kind: 5, stream: uint8(j)}
+			}
+			if t.windowUpdate.blocked && !t.finReceived && !t.recvReset && t.stopSending == resetNone {
 				c.refreshStreamLimit(t)
 			}
 			if t.advertiseLimit {
@@ -1013,6 +1037,9 @@ func (c *Conn) appendSegment(i int, b []byte, p segment) []byte {
 		b = varint(append(b, p.kind), s.id)
 		b = varint(b, s.sendResetCode)
 		return varint(b, p.offset)
+	case 5:
+		s := &c.streams[p.stream]
+		return varint(varint(append(b, p.kind), s.id), s.stopCode)
 	case 6:
 		b = append(b, 6)
 		b = varint(b, p.offset)

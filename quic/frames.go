@@ -32,6 +32,7 @@ func (c *Conn) framesAt(i int, data []byte, early bool, localSequence uint64) (u
 			}
 			continue
 		}
+		frameStart := len(r.b)
 		typ = r.v()
 		if r.bad {
 			return 0, 0, errFrameEncoding
@@ -90,6 +91,22 @@ func (c *Conn) framesAt(i int, data []byte, early bool, localSequence uint64) (u
 					return 0, typ, err
 				}
 			}
+		case typ == datagramFrame || typ == datagramLenFrame:
+			if i != 2 || c.localDatagramSize == 0 {
+				return 0, typ, ErrProtocol
+			}
+			n := uint64(len(r.b))
+			if typ == datagramLenFrame {
+				n = r.v()
+			}
+			p := r.take(n)
+			if r.bad {
+				return 0, typ, errFrameEncoding
+			}
+			if uint64(frameStart-len(r.b)) > c.localDatagramSize {
+				return 0, typ, ErrProtocol
+			}
+			c.datagramIn.push(p, 0, early)
 		case i != 2 && typ <= 0x1e:
 			return 0, typ, ErrProtocol
 		case typ == 4 || typ == 5:
@@ -152,6 +169,10 @@ func (c *Conn) framesAt(i int, data []byte, early bool, localSequence uint64) (u
 			if fin {
 				s.finReceived = true
 				s.final = end
+			}
+			if s.stopSending != resetNone {
+				c.discardStoppedStream(s)
+				break
 			}
 			if !s.recv.add(offset, end) {
 				return 0, typ, errInternal
@@ -227,7 +248,7 @@ func (c *Conn) framesAt(i int, data []byte, early bool, localSequence uint64) (u
 			if stats := c.senderStats; stats != nil {
 				stats.StreamDataBlockedReceived++
 			}
-			if s := c.streamFor(id); s != nil && !s.finReceived && !s.recvReset && limit == s.localLimit {
+			if s := c.streamFor(id); s != nil && !s.finReceived && !s.recvReset && s.stopSending == resetNone && limit == s.localLimit {
 				s.windowUpdate.blocked = true
 			}
 		case typ == newConnectionIDFrame:
