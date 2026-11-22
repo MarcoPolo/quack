@@ -150,25 +150,41 @@ func (c *Conn) peerVersionInformation(data []byte) error {
 	if c.server {
 		chosen = v.original
 	}
-	if len(data) < 4 || len(data)%4 != 0 || binary.BigEndian.Uint32(data) != chosen {
+	parseError := errVersionNegotiation
+	if v.current == Version1 {
+		parseError = errTransportParameter
+	}
+	if len(data) < 4 || len(data)%4 != 0 {
+		return parseError
+	}
+	peerChosen := binary.BigEndian.Uint32(data)
+	if peerChosen == 0 {
+		return parseError
+	}
+	hasChosen, hasV2 := false, false
+	hasPrevious := v.previous != 0 && (peerChosen == v.previous || len(data) == 4)
+	for data = data[4:]; len(data) != 0; data = data[4:] {
+		version := binary.BigEndian.Uint32(data)
+		if version == 0 {
+			return parseError
+		}
+		hasChosen = hasChosen || version == peerChosen
+		hasV2 = hasV2 || version == Version2
+		hasPrevious = hasPrevious || version == v.previous
+	}
+	if peerChosen != chosen {
 		return errVersionNegotiation
+	}
+	if c.server && !hasChosen {
+		return parseError
 	}
 	// Reject a restart if TLS shows that the server still supports the
 	// version we originally tried (RFC 9368 §4).
-	if v.previous != 0 && (chosen == v.previous || len(data) == 4) {
+	if hasPrevious {
 		return errVersionNegotiation
 	}
-	hasOriginal, hasV2 := false, false
-	for data = data[4:]; len(data) != 0; data = data[4:] {
-		version := binary.BigEndian.Uint32(data)
-		if version == 0 || version == v.previous {
-			return errVersionNegotiation
-		}
-		hasOriginal = hasOriginal || version == v.original
-		hasV2 = hasV2 || version == Version2
-	}
 	if c.server {
-		if !hasOriginal || v.current != v.original && !hasV2 {
+		if v.current != v.original && !hasV2 {
 			return errVersionNegotiation
 		}
 		// The first server CRYPTO commits the version, including when TLS
@@ -204,20 +220,21 @@ func (c *Conn) negotiateBeforeHelloRetry(hello cryptobyte.String) error {
 		if id == 57 { // TLS quic_transport_parameters
 			r := reader{b: field}
 			var info []byte
+			var found bool
 			for len(r.b) != 0 && !r.bad {
 				param := r.v()
 				data := r.take(r.v())
 				if param == versionInformation {
-					if info != nil || len(data) == 0 {
+					if found {
 						return errVersionNegotiation
 					}
-					info = data
+					info, found = data, true
 				}
 			}
 			if r.bad {
 				return errTransportParameter
 			}
-			if info != nil {
+			if found {
 				return c.peerVersionInformation(info)
 			}
 			return nil

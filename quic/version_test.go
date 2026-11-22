@@ -173,10 +173,23 @@ func TestV2HelloRetryRequestSurvivesLossOfFirstProbe(t *testing.T) {
 }
 
 func TestVersionInformationValidation(t *testing.T) {
-	for _, data := range []string{"", "00000001", "0000000100000000", "000000010000000101", "6b3343cf00000001"} {
+	for _, tc := range []struct {
+		data string
+		want error
+	}{
+		{"", errTransportParameter},
+		{"000000", errTransportParameter},
+		{"0000000100", errTransportParameter},
+		{"000000010000000101", errTransportParameter},
+		{"00000001", errTransportParameter},
+		{"000000016b3343cf", errTransportParameter},
+		{"0000000100000000", errTransportParameter},
+		{"0000000000000001", errTransportParameter},
+		{"6b3343cf00000001", errVersionNegotiation},
+	} {
 		c := Conn{server: true, versions: versionState{original: Version1, current: Version1, enabled: true}}
-		if err := c.peerVersionInformation(hexBytes(t, data)); err != errVersionNegotiation {
-			t.Errorf("accepted invalid client parameter %q: %v", data, err)
+		if err := c.peerVersionInformation(hexBytes(t, tc.data)); err != tc.want {
+			t.Errorf("client parameter %q: error = %v, want %v", tc.data, err, tc.want)
 		}
 	}
 	for _, versions := range []versionState{
@@ -190,6 +203,9 @@ func TestVersionInformationValidation(t *testing.T) {
 		}
 	}
 	c := Conn{versions: versionState{original: Version1, current: Version2, enabled: true}}
+	if err := c.peerVersionInformation(nil); err != errVersionNegotiation {
+		t.Fatalf("v2 parse error = %v, want %v", err, errVersionNegotiation)
+	}
 	if err := c.peerVersionInformation(binary.BigEndian.AppendUint32(nil, Version1)); err != errVersionNegotiation {
 		t.Fatalf("accepted a v1 parameter during v2 handshake: %v", err)
 	}
