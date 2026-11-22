@@ -197,6 +197,32 @@ Logs are on the VMs and under `/workspace/quic-logs/h3-8716409/`: `h3-8716409-h3
 
 Box verification at `8716409` passed: gofmt, `go vet ./...`, `go test ./...`, `go test -race ./quic ./udp ./hq ./h3`, allocation tests, and uncached `go test -count=1 ./quic ./udp ./h3 ./hq ./internal/simtest`.
 
+## Pass-2 MUST fixes at e6bb680 (2026-11-21)
+
+Image `m-quic:rel-e6bb680`. VM1 (client) finished at 22:54:56 PST and VM2 (server) at 22:57:04 PST (America/Los_Angeles, UTC-8).
+
+Three commits on `a1c2b35`:
+
+- `cac28ea` parses and honors peer `disable_active_migration`. A non-zero length triggers `TRANSPORT_PARAMETER_ERROR`. The UDP client refuses a local-socket change when the peer sets the transport parameter, and passive NAT rebinding still works. A received `preferred_address` triggers `TRANSPORT_PARAMETER_ERROR` if it contains a zero-length CID, has truncated or leftover encoding, or is sent by a server that used a zero-length handshake CID. m-quic servers still do not send `preferred_address`.
+- `1731df2` uses a distinct unused DCID for previous-path probes and skips the extra probe if no spare is available.
+- `e6bb680` closes QUIC v1 Version Information parse failures with `TRANSPORT_PARAMETER_ERROR` and retains `VERSION_NEGOTIATION_ERROR` for non-parse negotiation failures.
+
+Preferred-address connection migration is still unimplemented.
+
+Official runner `http3` results matched `8716409` for the cells run. m-quic → quic-go, m-quic → quinn, quic-go → m-quic, quinn → m-quic, and m-quic → m-quic passed. Both quicly directions were marked peer unsupported because the image does not run `http3`.
+
+Short core regression (same cells as stage6 and `8716409`, including `v2`, `rebind-port`, and `rebind-addr`):
+
+- m-quic client vs quic-go, quinn, and quicly: all supported cells passed, including BP and BA. V2 was unsupported on all three peers, and Z was unsupported vs quicly. No failures.
+- m-quic server vs m-quic: all cells passed, including V2, BP, and BA.
+- m-quic server vs quic-go: all supported cells passed, including BP and BA. V2 was unsupported.
+- m-quic server vs quicly: all supported cells passed, including BP and BA. Z, U, and V2 were unsupported.
+- m-quic server vs quinn: all supported cells passed, including C1, BP, and BA, except V2 (known Quinn-image artifact: `Wrong version in server Initial. Expected 0x6b3343cf, got {'0x1'}`).
+
+No new regressions versus `8716409`. Logs are on the VMs and under `/workspace/quic-logs/p2-e6bb680/`.
+
+Box verification at `e6bb680` passed: gofmt, `go vet ./...`, `go test ./...`, `go test -race ./quic ./udp ./hq ./h3 ./internal/simtest`, allocation tests (0 established send/receive allocs), and uncached `go test -count=1 ./quic ./udp ./h3 ./internal/simtest`.
+
 ## Known failures
 
 ### verify6 at `3f2d754`
