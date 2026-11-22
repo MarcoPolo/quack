@@ -78,12 +78,12 @@ func TestFrames(t *testing.T) {
 
 func TestSettings(t *testing.T) {
 	for _, b := range [][]byte{{1, 0, 7, 0}, {1, 5, 7, 1, 0x21, 0}} {
-		if err := parseSettings(b); err != nil {
+		if _, err := parseSettings(b); err != nil {
 			t.Fatal(err)
 		}
 	}
 	for _, b := range [][]byte{{1}, {1, 0, 1, 0}, {2, 0}, {5, 0}, {0x40}} {
-		if err := parseSettings(b); err != settingsError {
+		if _, err := parseSettings(b); err != settingsError {
 			t.Fatalf("settings %x: %v", b, err)
 		}
 	}

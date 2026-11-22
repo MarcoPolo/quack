@@ -15,10 +15,28 @@ type Client struct {
 }
 
 // Step opens the local critical streams and receives peer control traffic.
-func (cl *Client) Step(c *quic.Conn) error { return cl.session.step(c) }
+func (cl *Client) Step(c *quic.Conn) error {
+	if err := cl.session.step(c); err != nil {
+		return err
+	}
+	return cl.session.receiveDatagrams(c, nil)
+}
 
 // Request sends a GET. ErrStream is retryable when stream credit is exhausted.
 func (cl *Client) Request(c *quic.Conn, path string) (uint64, error) {
+	return cl.request(c, path, "GET")
+}
+
+// RequestDatagrams opens a DATAGRAM request with an open send side.
+// Finish the request with c.Write(id, nil, true) once done sending.
+func (cl *Client) RequestDatagrams(c *quic.Conn, path string) (uint64, error) {
+	if !cl.session.datagramsReady(c) {
+		return 0, ErrDatagramsUnavailable
+	}
+	return cl.request(c, path, datagramMethod)
+}
+
+func (cl *Client) request(c *quic.Conn, path, method string) (uint64, error) {
 	if !c.Ready() {
 		return 0, quic.ErrStream
 	}
@@ -35,8 +53,11 @@ func (cl *Client) Request(c *quic.Conn, path string) (uint64, error) {
 	if err != nil {
 		return 0, err
 	}
-	b := encodeFields(nil, field{":method", "GET"}, field{":scheme", "https"}, field{":authority", cl.Authority}, field{":path", path})
-	_, err = c.Write(id, appendFrame(nil, headersFrame, b), true)
+	b := encodeFields(nil, field{":method", method}, field{":scheme", "https"}, field{":authority", cl.Authority}, field{":path", path})
+	_, err = c.Write(id, appendFrame(nil, headersFrame, b), method != datagramMethod)
+	if err == nil && method == datagramMethod {
+		cl.session.enableDatagramRequest(id)
+	}
 	return id, err
 }
 

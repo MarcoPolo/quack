@@ -145,6 +145,9 @@ func FetchManyWithOptions(ctx context.Context, sock net.PacketConn, peer netip.A
 			authority = peer.String()
 		}
 		http3 = &h3.Client{Authority: authority}
+		if cfg.MaxDatagramFrameSize == 0 {
+			cfg.MaxDatagramFrameSize = 65535
+		}
 	}
 	c, err := quic.NewClient(cfg)
 	if obs != nil {
@@ -222,11 +225,11 @@ func FetchManyWithOptions(ctx context.Context, sock net.PacketConn, peer netip.A
 			}
 			if code, reset, _ := c.StreamReset(r.id); reset {
 				if responseErr == nil {
-					protocol := "hq"
 					if useH3 {
-						protocol = h3.ALPN
+						responseErr = fmt.Errorf("h3: response for %q aborted (application error %#x)", requests[i].Path, code)
+					} else {
+						responseErr = fmt.Errorf("hq: response for %q reset by peer (application error %#x)", requests[i].Path, code)
 					}
-					responseErr = fmt.Errorf("%s: response for %q reset by peer (application error %#x)", protocol, requests[i].Path, code)
 				}
 				r.finished = true
 				remaining--

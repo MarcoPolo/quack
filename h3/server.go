@@ -58,7 +58,10 @@ func (r *Responder) Step(c *quic.Conn) error {
 			return err
 		}
 	}
-	return nil
+	return r.session.receiveDatagrams(c, func(id uint64) bool {
+		req := r.requests[id]
+		return req != nil && req.message.headers
+	})
 }
 
 func (r *Responder) stepRequest(c *quic.Conn, id uint64, req *request) error {
@@ -83,8 +86,8 @@ func (r *Responder) stepRequest(c *quic.Conn, id uint64, req *request) error {
 	if req.done {
 		return nil
 	}
-	if req.status == "" {
-		if r.session.sentGoaway {
+	if req.status == "" || req.message.method == datagramMethod {
+		if req.status == "" && r.session.sentGoaway {
 			req.done = true
 			return c.ResetStream(id, uint64(requestRejected))
 		}
@@ -92,6 +95,15 @@ func (r *Responder) stepRequest(c *quic.Conn, id uint64, req *request) error {
 			n, fin := c.Read(id, buf)
 			if err := req.message.feed(buf[:n], fin, nil); err != nil {
 				return err
+			}
+			if req.message.method == datagramMethod && req.message.headers {
+				if err := r.stepDatagramRequest(c, id, req, fin); err != nil {
+					return err
+				}
+				if fin || n == 0 {
+					return nil
+				}
+				continue
 			}
 			if fin {
 				break
@@ -141,6 +153,27 @@ func (r *Responder) stepRequest(c *quic.Conn, id uint64, req *request) error {
 			r.served++
 			break
 		}
+	}
+	return nil
+}
+
+func (r *Responder) stepDatagramRequest(c *quic.Conn, id uint64, req *request, fin bool) error {
+	if req.status == "" {
+		r.nextUnaccepted = max(r.nextUnaccepted, id+4)
+		req.status = "200"
+		headers := encodeFields(nil, field{":status", req.status})
+		if _, err := c.Write(id, appendFrame(nil, headersFrame, headers), fin); err != nil {
+			return err
+		}
+		r.session.enableDatagramRequest(id)
+	} else if fin {
+		if _, err := c.Write(id, nil, true); err != nil {
+			return err
+		}
+	}
+	req.done = fin
+	if fin {
+		r.served++
 	}
 	return nil
 }

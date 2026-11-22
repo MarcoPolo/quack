@@ -25,6 +25,10 @@ type session struct {
 	inbound            map[uint64]*incomingUni
 	frames             frameReader
 	settings           bool
+	peerDatagrams      bool
+	settingsEnd        uint64
+	datagramRequests   map[uint64]bool
+	datagrams          []httpDatagram
 	frameType          uint64
 	metadata           []byte
 	goaway, sentGoaway bool
@@ -62,7 +66,12 @@ func (s *session) step(c *quic.Conn) error {
 		}
 		b := []byte{typ}
 		if typ == controlStream {
-			b = appendFrame(b, settingsFrame, []byte{1, 0, 7, 0})
+			settings := []byte{1, 0, 7, 0}
+			if c.LocalMaxDatagramFrameSize() != 0 {
+				settings = append(settings, settingsH3Datagram, 1)
+			}
+			b = appendFrame(b, settingsFrame, settings)
+			s.settingsEnd = uint64(len(b))
 		}
 		if _, err := c.Write(id, b, false); err != nil {
 			return err
@@ -109,6 +118,14 @@ func (s *session) step(c *quic.Conn) error {
 			if fin || n == 0 {
 				break
 			}
+		}
+	}
+	if s.peerDatagrams && c.PeerMaxDatagramFrameSize() == 0 {
+		return settingsError
+	}
+	for id := range s.datagramRequests {
+		if !c.StreamOpen(id) {
+			delete(s.datagramRequests, id)
 		}
 	}
 	return nil
@@ -195,10 +212,11 @@ func (s *session) controlPayload(b []byte, done bool) error {
 	p := s.metadata
 	s.metadata = s.metadata[:0]
 	if s.frameType == settingsFrame {
-		if err := parseSettings(p); err != nil {
+		datagrams, err := parseSettings(p)
+		if err != nil {
 			return err
 		}
-		s.settings = true
+		s.settings, s.peerDatagrams = true, datagrams
 		return nil
 	}
 	id, n := readVarint(p)

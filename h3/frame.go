@@ -91,16 +91,25 @@ func reservedFrame(typ uint64) bool {
 	return typ == 2 || typ == 6 || typ == 8 || typ == 9
 }
 
-func parseSettings(b []byte) error {
+const settingsH3Datagram = 0x33
+
+func parseSettings(b []byte) (bool, error) {
+	var datagrams bool
 	seen := make(map[uint64]bool)
 	for len(b) != 0 {
 		id, n := readVarint(b)
-		_, m := readVarint(b[n:])
+		value, m := readVarint(b[n:])
 		if n == 0 || m == 0 || seen[id] || id >= 2 && id <= 5 {
-			return settingsError
+			return false, settingsError
+		}
+		if id == settingsH3Datagram {
+			if value > 1 {
+				return false, settingsError
+			}
+			datagrams = value == 1
 		}
 		seen[id] = true
 		b = b[n+m:]
 	}
-	return nil
+	return datagrams, nil
 }

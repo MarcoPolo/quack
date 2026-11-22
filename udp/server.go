@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"net"
 	"net/netip"
+	"slices"
 	"time"
 
 	"origin.cursor.com/marcopolo/m-quic/h3"
@@ -57,6 +58,9 @@ func ServeOneWithConfig(ctx context.Context, sock net.PacketConn, cfg quic.Confi
 }
 
 func serve(ctx context.Context, sock net.PacketConn, cfg quic.Config, files fs.FS, capacity int, obs Observer, once bool, report func(ServerEvent)) error {
+	if cfg.TLS != nil && slices.Contains(cfg.TLS.NextProtos, h3.ALPN) && cfg.MaxDatagramFrameSize == 0 {
+		cfg.MaxDatagramFrameSize = 65535
+	}
 	endpoint, err := quic.NewEndpoint(cfg, capacity)
 	if err != nil {
 		return err

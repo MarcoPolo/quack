@@ -10,17 +10,18 @@ import (
 	"origin.cursor.com/marcopolo/m-quic/quic"
 )
 
-func TestSession(t *testing.T) {
+func newSessionPair(t *testing.T, clientLimit, serverLimit uint64) (client, server *quic.Conn, exchange func()) {
+	t.Helper()
 	ct, st, err := testutil.TLS()
 	if err != nil {
 		t.Fatal(err)
 	}
 	ct.NextProtos, st.NextProtos = []string{ALPN}, []string{ALPN, "hq-interop"}
-	client, err := quic.NewClient(quic.Config{TLS: ct, Random: rand.Reader})
+	client, err = quic.NewClient(quic.Config{TLS: ct, Random: rand.Reader, MaxDatagramFrameSize: clientLimit})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer client.Close()
+	t.Cleanup(func() { client.Close() })
 	var now quic.Time
 	var wire [32][quic.MaxDatagramSize]byte
 	var datagrams [32]quic.Datagram
@@ -35,15 +36,15 @@ func TestSession(t *testing.T) {
 	if len(initial) == 0 {
 		t.Fatal("missing Initial")
 	}
-	server, err := quic.NewServer(quic.Config{TLS: st, Random: rand.Reader}, initial[0].Data)
+	server, err = quic.NewServer(quic.Config{TLS: st, Random: rand.Reader, MaxDatagramFrameSize: serverLimit}, initial[0].Data)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer server.Close()
+	t.Cleanup(func() { server.Close() })
 	if err := server.Receive(now, initial); err != nil {
 		t.Fatal(err)
 	}
-	exchange := func() {
+	exchange = func() {
 		t.Helper()
 		now += 1e6
 		if err := client.Receive(now, send(server)); err != nil {
@@ -53,6 +54,12 @@ func TestSession(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	return client, server, exchange
+}
+
+func TestSession(t *testing.T) {
+	client, server, exchange := newSessionPair(t, 65535, 65535)
+	var err error
 	payload := bytes.Repeat([]byte("body"), 100000)
 	cl := Client{Authority: "localhost"}
 	responder := Responder{Files: fstest.MapFS{"file": {Data: payload}, "empty": {}}}
