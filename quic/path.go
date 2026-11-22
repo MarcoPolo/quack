@@ -202,11 +202,13 @@ func (c *Conn) sendPath(out *Datagram) bool {
 	// Probe the formerly validated path first, using its own amplification
 	// status and a probing-only packet so it cannot redirect the peer.
 	if prev := &p.previous; prev.addr.IsValid() && !prev.sent && c.now < prev.expires && cap(out.Data) >= minInitialSize {
-		token, n := c.sendPathChallenge(out, prev.addr, minInitialSize)
-		if n != 0 {
-			prev.token, prev.sent = token, true
+		if cid := c.peerCIDs.alternatePathCID(prev.addr); cid != nil {
+			token, n := c.sendPathChallenge(out, prev.addr, minInitialSize, cid)
+			if n != 0 {
+				prev.token, prev.sent = token, true
+			}
+			return n != 0
 		}
-		return n != 0
 	}
 	budget := min(cap(out.Data), minInitialSize)
 	if c.server && !c.validated {
@@ -215,7 +217,7 @@ func (c *Conn) sendPath(out *Datagram) bool {
 	if c.now < p.challengeAt || budget < c.pathPacketOverhead() {
 		return false
 	}
-	token, n := c.sendPathChallenge(out, p.peer, budget)
+	token, n := c.sendPathChallenge(out, p.peer, budget, nil)
 	if n == 0 {
 		return false
 	}
@@ -229,7 +231,7 @@ func (c *Conn) sendPath(out *Datagram) bool {
 	return true
 }
 
-func (c *Conn) sendPathChallenge(out *Datagram, addr netip.AddrPort, budget int) (uint64, int) {
+func (c *Conn) sendPathChallenge(out *Datagram, addr netip.AddrPort, budget int, cid *peerCID) (uint64, int) {
 	p := &c.path
 	frame := &p.challengeFrame
 	frame[0] = pathChallengeType
@@ -238,17 +240,33 @@ func (c *Conn) sendPathChallenge(out *Datagram, addr netip.AddrPort, budget int)
 		c.startClose(uint64(errInternal), 0, false, "")
 		return 0, 0
 	}
-	n := c.sendPacket(2, out.Data[:0:budget], false, frame[:], addr != p.peer, 0)
+	n := c.sendPacketWithCID(2, out.Data[:0:budget], false, frame[:], cid != nil, 0, cid)
 	if n != 0 {
 		out.Data, out.pathAddr = out.Data[:n], addr
+		if cid != nil {
+			cid.recordSend(addr)
+		}
 	}
 	return binary.BigEndian.Uint64(frame[1:]), n
 }
 
 func (c *Conn) sendPathResponses(out *Datagram) bool {
 	p := &c.path
+	var cid *peerCID
+	for len(p.responses) != 0 && p.responses[0].addr != p.peer {
+		cid = c.peerCIDs.alternatePathCID(p.responses[0].addr)
+		if cid != nil {
+			break
+		}
+		// There is no CID we can use to answer on this path.
+		p.responses = p.responses[1:]
+	}
+	if len(p.responses) == 0 {
+		p.responses = nil
+		return false
+	}
 	first := p.responses[0]
-	offPath := first.addr != p.peer
+	offPath := cid != nil
 	budget := min(cap(out.Data), minInitialSize)
 	if c.server {
 		if offPath {
@@ -257,7 +275,11 @@ func (c *Conn) sendPathResponses(out *Datagram) bool {
 			budget = min(budget, 3*c.receivedBytes-c.sentBytes)
 		}
 	}
-	space := budget - c.pathPacketOverhead() + pathFrameLen
+	overhead := c.pathPacketOverhead()
+	if cid != nil {
+		overhead += int(cid.length) - c.remoteLen
+	}
+	space := budget - overhead + pathFrameLen
 	if space < pathFrameLen {
 		return false
 	}
@@ -266,14 +288,14 @@ func (c *Conn) sendPathResponses(out *Datagram) bool {
 	count := 0
 	// Challenges in one datagram share its amplification credit.
 	for _, response := range p.responses {
-		if count != 0 && response.budget != 0 || len(data)+pathFrameLen > space {
+		if count != 0 && (response.budget != 0 || response.addr != first.addr) || len(data)+pathFrameLen > space {
 			break
 		}
 		data = binary.BigEndian.AppendUint64(append(data, pathResponseType), response.token)
 		count++
 	}
 	// ACK is a non-probing frame. Keep responses on other paths probing-only.
-	n := c.sendPacket(2, out.Data[:0:budget], false, data, offPath, 0)
+	n := c.sendPacketWithCID(2, out.Data[:0:budget], false, data, offPath, 0, cid)
 	if n == 0 {
 		return false
 	}
@@ -281,11 +303,13 @@ func (c *Conn) sendPathResponses(out *Datagram) bool {
 	p.responses = p.responses[count:]
 	if len(p.responses) == 0 {
 		p.responses = nil
-	} else if p.responses[0].budget == 0 {
+	} else if p.responses[0].addr == first.addr && p.responses[0].budget == 0 {
 		p.responses[0].budget = max(0, first.budget-n)
 	}
 	out.Data, out.pathAddr = out.Data[:n], first.addr
-	if !offPath {
+	if cid != nil {
+		cid.recordSend(first.addr)
+	} else {
 		c.sentBytes += n
 	}
 	return true

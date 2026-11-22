@@ -1,6 +1,7 @@
 package quic
 
 import (
+	"bytes"
 	"errors"
 	"net/netip"
 	"testing"
@@ -59,6 +60,69 @@ func answerPreviousPathChallenge(p *corePair, addr netip.AddrPort, token []byte,
 	}
 	d.Data = d.Data[:n]
 	p.endpoint.Receive(p.now, []AddressedDatagram{{Datagram: *d, Addr: addr}})
+}
+
+func TestPreviousPathProbeConnectionID(t *testing.T) {
+	for _, haveSpare := range []bool{true, false} {
+		name := "without spare"
+		if haveSpare {
+			name = "with spare"
+		}
+		t.Run(name, func(t *testing.T) {
+			p := newCorePair(t, true, DatagramSize, DatagramSize)
+			ids := &p.server.peerCIDs
+			spare := ids.alternatePathCID(netip.AddrPort{})
+			if spare == nil || spare.sentN != 0 {
+				t.Fatal("handshake did not supply an unused peer CID")
+			}
+			if !haveSpare {
+				*spare = peerCID{}
+			}
+
+			current := bytes.Clone(p.server.remote[:p.server.remoteLen])
+			old := migrateTestPath(p)
+			p.prepare()
+			var probes int
+			for _, d := range p.addressed[:p.endpoint.Send(p.now, p.addressed[:])] {
+				switch d.Addr {
+				case old:
+					if !haveSpare {
+						t.Fatal("sent a previous-path probe without a spare CID")
+					}
+					probes++
+					probeCID := d.Data[1 : 1+p.client.localLen]
+					if bytes.Equal(probeCID, current) || !bytes.Equal(probeCID, spare.id[:spare.length]) {
+						t.Fatalf("previous-path DCID = %x, current DCID = %x, spare DCID = %x", probeCID, current, spare.id[:spare.length])
+					}
+				case p.peer:
+					if !bytes.Equal(d.Data[1:1+p.client.localLen], current) {
+						t.Fatalf("current-path DCID changed from %x", current)
+					}
+					if err := p.client.Receive(p.now, []Datagram{d.Datagram}); err != nil {
+						t.Fatal(err)
+					}
+				default:
+					t.Fatalf("unexpected destination %v", d.Addr)
+				}
+			}
+			if haveSpare && (probes != 1 || spare.matchReset(spare.token[:], old) != 1 ||
+				spare.matchReset(spare.token[:], p.peer) != 0) {
+				t.Fatalf("previous-path probes = %d, spare CID destinations = %v", probes, spare.sentTo)
+			}
+			if p.server.path.sentChallenges == 0 {
+				t.Fatal("no challenge sent on the new path")
+			}
+			p.sendClient()
+			if p.server.validated && p.server.path.probing {
+				// The first challenge can be unpadded under amplification limits.
+				p.exchange()
+				p.sendClient()
+			}
+			if !p.server.PathValidated() {
+				t.Fatal("new path was not validated")
+			}
+		})
+	}
 }
 
 func TestPathValidationDropsUnresponsivePreviousPath(t *testing.T) {

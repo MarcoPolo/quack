@@ -74,6 +74,24 @@ func (id *peerCID) recordSend(addr netip.AddrPort) {
 	id.sentN = min(id.sentN+1, uint8(len(id.sentTo)))
 }
 
+// alternatePathCID finds an ID already used only for addr, or a fresh ID.
+func (p *peerCIDState) alternatePathCID(addr netip.AddrPort) *peerCID {
+	var unused *peerCID
+	for i := range p.active {
+		cid := &p.active[i]
+		if cid.length == 0 || cid.sequence == p.current {
+			continue
+		}
+		if cid.sentN == 1 && cid.sentTo[0] == addr {
+			return cid
+		}
+		if cid.sentN == 0 {
+			unused = cid
+		}
+	}
+	return unused
+}
+
 func (p *peerCIDState) recordSends(out []Datagram, peer netip.AddrPort) {
 	for i := range p.active {
 		cid := &p.active[i]
@@ -81,11 +99,10 @@ func (p *peerCIDState) recordSends(out []Datagram, peer netip.AddrPort) {
 			continue
 		}
 		for i := range out {
-			addr := out[i].pathAddr
-			if !addr.IsValid() {
-				addr = peer
+			// Alternate-path packets record their own CID at send time.
+			if addr := out[i].pathAddr; !addr.IsValid() || addr == peer {
+				cid.recordSend(peer)
 			}
-			cid.recordSend(addr)
 		}
 		return
 	}
@@ -197,13 +214,19 @@ func (c *Conn) addPeerCID(cid peerCID, retirePriorTo uint64) error {
 		p.active[slot] = cid
 	}
 	if p.current < p.retirePriorTo {
-		for _, entry := range p.active {
-			if entry.length != 0 {
-				p.current = entry.sequence
-				c.remoteLen = copy(c.remote[:], entry.id[:entry.length])
-				break
+		// Prefer a CID usable on the current path when the peer retires
+		// the current one while a previous path is being probed.
+		next := p.alternatePathCID(c.path.peer)
+		if next == nil {
+			for i := range p.active {
+				if p.active[i].length != 0 {
+					next = &p.active[i]
+					break
+				}
 			}
 		}
+		p.current = next.sequence
+		c.remoteLen = copy(c.remote[:], next.id[:next.length])
 	}
 	return nil
 }

@@ -444,6 +444,10 @@ const minProbeFrameSpace = 20
 
 // minSize is nonzero for a Handshake probe coalesced after a server Initial.
 func (c *Conn) sendPacket(i int, b []byte, mtuProbe bool, pathFrames []byte, probingOnly bool, minSize int) int {
+	return c.sendPacketWithCID(i, b, mtuProbe, pathFrames, probingOnly, minSize, nil)
+}
+
+func (c *Conn) sendPacketWithCID(i int, b []byte, mtuProbe bool, pathFrames []byte, probingOnly bool, minSize int, cid *peerCID) int {
 	s := &c.spaces[i]
 	key := &s.tx
 	early := i == 2 && key.aead == nil && c.EarlyReady()
@@ -494,7 +498,11 @@ func (c *Conn) sendPacket(i int, b []byte, mtuProbe bool, pathFrames []byte, pro
 			first |= 4
 		}
 		b = append(b, first)
-		b = append(b, c.remote[:c.remoteLen]...)
+		if cid == nil {
+			b = append(b, c.remote[:c.remoteLen]...)
+		} else {
+			b = append(b, cid.id[:cid.length]...)
+		}
 	}
 	off := len(b)
 	ackDue := !early && (s.ack || s.ackCount != 0 && c.now >= s.ackAt)
