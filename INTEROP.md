@@ -223,6 +223,31 @@ No new regressions versus `8716409`. Logs are on the VMs and under `/workspace/q
 
 Box verification at `e6bb680` passed: gofmt, `go vet ./...`, `go test ./...`, `go test -race ./quic ./udp ./hq ./h3 ./internal/simtest`, allocation tests (0 established send/receive allocs), and uncached `go test -count=1 ./quic ./udp ./h3 ./internal/simtest`.
 
+## HTTP/3 datagrams at 5442b43 (2026-11-21)
+
+Image `m-quic:rel-5442b43`. VM1 (client) finished at 23:40:51 PST and VM2 (server) at 23:42:37 PST (America/Los_Angeles, UTC-8).
+
+Two commits on `3e7e700`.
+
+- `5ec46ca` adds QUIC DATAGRAM frames (RFC 9221), with transport parameter `max_datagram_frame_size` (`0x20`) and frame types `0x30` and `0x31`. The frames are ack-eliciting and count toward congestion control without retransmission. Receiving a frame without negotiation or above the negotiated limit triggers `PROTOCOL_VIOLATION`.
+- `5442b43` adds HTTP Datagrams (RFC 9297), with `SETTINGS_H3_DATAGRAM` (`0x33`) set to 1, quarter-stream-ID framing, `H3_DATAGRAM_ERROR` (`0x33`), and send/receive APIs on request streams. The private `DATAGRAM` method opts a request into opaque unreliable messages in both directions. The responder sends 200 and keeps its send side open until the client finishes. Plain GET has no datagram semantics. A datagram associated with an open GET causes that stream to be aborted with `H3_DATAGRAM_ERROR`, and the connection can continue. Capsule Protocol, CONNECT, and 0-RTT HTTP datagrams are out of scope. `udp` sets `MaxDatagramFrameSize=65535` when the `h3` ALPN is offered and the config leaves the limit unset.
+
+Official runner `http3` results matched `8716409` and `e6bb680`. m-quic → quic-go, m-quic → quinn, quic-go → m-quic, quinn → m-quic, and m-quic → m-quic passed. Both quicly directions were marked peer unsupported because the image does not run `http3`.
+
+The short core regression covered the same cells as the `e6bb680` pass-2 run, including `v2`, `rebind-port`, and `rebind-addr`.
+
+- For m-quic client vs quic-go, quinn, and quicly, all supported cells passed, including BP and BA. V2 was unsupported on all three peers, and Z was unsupported vs quicly. No failures.
+- For m-quic server vs m-quic, all cells passed, including V2, BP, and BA.
+- For m-quic server vs quic-go, all supported cells passed, including BP and BA. V2 was unsupported.
+- For m-quic server vs quicly, all supported cells passed, including BP and BA. Z, U, and V2 were unsupported.
+- For m-quic server vs quinn, all supported cells passed, including C1, BP, and BA, except V2 (known Quinn-image artifact, `Wrong version in server Initial. Expected 0x6b3343cf, got {'0x1'}`).
+
+No new regressions versus `e6bb680`. Logs are on the VMs and under `/workspace/quic-logs/dgram-5442b43/`.
+
+Box verification at `5442b43` passed gofmt, `go vet ./...`, uncached `go test -count=1 ./quic ./udp ./h3 ./internal/simtest`, `go test -race ./quic ./udp ./h3 ./internal/simtest`, allocation tests (0 established STREAM send/receive allocs), and `go test -count=10 -run 'TestHTTP3ServeOneClose|TestQuicGoStreamResets' ./udp`.
+
+A manual loopback cross-test against quic-go v0.65.0 HTTP Datagrams (`EnableDatagrams`, method `DATAGRAM`, `SETTINGS_H3_DATAGRAM`, 200, payload echo) passed in both directions. m-quic server vs quic-go client took 0.03s, and quic-go server vs m-quic client took 0.20s. The throwaway test was not committed. The log is at `/workspace/quic-logs/dgram-xcheck-quicgo.txt`.
+
 ## Known failures
 
 ### verify6 at `3f2d754`
