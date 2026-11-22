@@ -66,6 +66,8 @@ type Config struct {
 	TLS           *tls.Config
 	// RequireRetry makes an Endpoint validate new paths with a Retry token.
 	RequireRetry bool
+	// AllowActiveMigration omits the server's disable_active_migration parameter.
+	AllowActiveMigration bool
 	// EnableSessions enables TLS tickets. Configure a client session cache and
 	// provision stable server TLS ticket keys across accepted connections.
 	EnableSessions bool
@@ -265,6 +267,7 @@ type Conn struct {
 	local, remote, original                                  [20]byte
 	localLen, remoteLen, originalLen                         int
 	gotRemote                                                bool
+	allowActiveMigration, peerDisableActiveMigration         bool
 	retryID                                                  [20]byte
 	retryLen, retryTokenLen                                  int
 	retryToken                                               [512]byte
@@ -355,6 +358,7 @@ func (c *Conn) initConn(cfg Config, dst, src []byte, server bool, slot int, orig
 		scratch: make([]byte, cfg.MaxUDPPayloadSize), server: server, localLen: 8,
 		cubicState:  cubicState{cwnd: initialCwnd(minInitialSize), ssthresh: 1 << 30, recoveryStart: -1, cubicEpoch: -1},
 		ackExponent: 3, maxAckDelay: 25e6, idlePeriod: 30e9, idleAt: 30e9, appLimitedSince: -1}
+	c.allowActiveMigration = cfg.AllowActiveMigration
 	c.versions = versionState{original: version, current: version, enabled: cfg.EnableVersion2}
 	if cfg.EnableSenderStats {
 		c.senderStats = &senderStats{SenderStats: SenderStats{PeakCwnd: c.cwnd}}
@@ -481,11 +485,15 @@ func (c *Conn) parameters() []byte {
 		p = varint(p, uint64(len(v)))
 		p = append(p, v...)
 	}
-	if c.server {
+	if c.server && !c.allowActiveMigration {
 		p = append(p, 0x0c, 0) // disable_active_migration (RFC 9000 §18.2)
 	}
 	return c.appendVersionInformation(p)
 }
+
+// PeerDisableActiveMigration reports whether the peer forbids active migration.
+func (c *Conn) PeerDisableActiveMigration() bool { return c.peerDisableActiveMigration }
+
 func (c *Conn) peerParameters(p []byte) error {
 	r := reader{b: p}
 	var seen uint64
@@ -520,8 +528,18 @@ func (c *Conn) peerParameters(p []byte) error {
 				return errTransportParameter
 			}
 			resetToken = data
+		case 12: // disable_active_migration
+			if len(data) != 0 {
+				return errTransportParameter
+			}
 		case 13: // preferred_address
-			if c.server {
+			const addrFieldsLen = 4 + 2 + 16 + 2
+			const fixedLen = addrFieldsLen + 1 + resetTokenLen
+			if c.server || c.peerCIDs.initial.length == 0 || len(data) < fixedLen {
+				return errTransportParameter
+			}
+			cidLen := int(data[addrFieldsLen])
+			if cidLen == 0 || cidLen > 20 || len(data) != fixedLen+cidLen {
 				return errTransportParameter
 			}
 		case 16:
@@ -594,6 +612,7 @@ func (c *Conn) peerParameters(p []byte) error {
 	if seen&(1<<15) == 0 || (!c.server && (seen&1 == 0 || (seen&(1<<16) != 0) != (c.retryLen != 0))) {
 		return errTransportParameter
 	}
+	c.peerDisableActiveMigration = seen&(1<<12) != 0
 	c.peerCIDs.limit = peerCIDLimit
 	if resetToken != nil {
 		token := [resetTokenLen]byte(resetToken)

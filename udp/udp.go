@@ -330,11 +330,26 @@ func isTimeout(err error) bool {
 	return err != nil && errors.As(err, &e) && e.Timeout()
 }
 
+// ErrActiveMigrationDisabled is returned when the peer forbids a local address change.
+var ErrActiveMigrationDisabled = errors.New("udp: peer disabled active migration")
+
+func localAddress(sock net.PacketConn) (netip.AddrPort, string) {
+	switch addr := sock.LocalAddr().(type) {
+	case *net.UDPAddr:
+		return unmap(addr.AddrPort()), ""
+	case nil:
+		return netip.AddrPort{}, ""
+	default:
+		return netip.AddrPort{}, addr.String()
+	}
+}
+
 func run(ctx context.Context, sock net.PacketConn, peer netip.AddrPort, c *quic.Conn, app func() (bool, error), http3 *h3.Client, obs Observer, options FetchOptions, capabilities *SocketCapabilities, socketSend *SocketSendStats) error {
 	start := time.Now()
 	var in, out batch
 	established, completed, goawayQueued := false, false, false
 	peer = unmap(peer)
+	initialLocal, initialLocalName := localAddress(sock)
 	wire, err := newPacketSocket(sock, peer)
 	if err != nil {
 		return err
@@ -397,6 +412,11 @@ func run(ctx context.Context, sock net.PacketConn, peer netip.AddrPort, c *quic.
 			}
 			if sends != nil {
 				sends.ObserveSend(out.packets[:n])
+			}
+			if c.PeerDisableActiveMigration() {
+				if addr, name := localAddress(sock); addr != initialLocal || name != initialLocalName {
+					return ErrActiveMigrationDisabled
+				}
 			}
 			if err := wire.send(out.packets[:n]); err != nil {
 				return err

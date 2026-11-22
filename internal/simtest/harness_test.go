@@ -63,11 +63,16 @@ func startNetwork(t *testing.T, n *simnet.Simnet) {
 
 func startMServer(t *testing.T, conn net.PacketConn, tlsConfig *tls.Config, data []byte, report func(udp.ServerEvent)) {
 	t.Helper()
+	startMServerWithConfig(t, conn, quic.Config{TLS: tlsConfig, Random: rand.Reader, WallTime: time.Now()}, data, report)
+}
+
+func startMServerWithConfig(t *testing.T, conn net.PacketConn, cfg quic.Config, data []byte, report func(udp.ServerEvent)) {
+	t.Helper()
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
 	go func() {
 		files := fstest.MapFS{"file": &fstest.MapFile{Data: data}}
-		done <- udp.ServeWithEvents(ctx, conn, quic.Config{TLS: tlsConfig, Random: rand.Reader, WallTime: time.Now()}, files, report)
+		done <- udp.ServeWithEvents(ctx, conn, cfg, files, report)
 	}()
 	t.Cleanup(func() {
 		cancel()

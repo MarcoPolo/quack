@@ -2,6 +2,8 @@ package simtest
 
 import (
 	"context"
+	"crypto/rand"
+	"errors"
 	"net"
 	"net/netip"
 	"sync"
@@ -10,6 +12,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"origin.cursor.com/marcopolo/m-quic/quic"
 	"origin.cursor.com/marcopolo/m-quic/udp"
 
 	"github.com/marcopolo/simnet"
@@ -18,13 +21,24 @@ import (
 	"github.com/quic-go/quic-go/qlogwriter"
 )
 
-// The fetch loop owns this wrapper. It switches sockets from the response
-// writer, between successive calls to ReadFrom and WriteTo.
-type rebindingConn struct{ net.PacketConn }
+// Tests can replace the socket from the fetch loop's response writer.
+type rebindingConn struct {
+	net.PacketConn
+	replaced               bool
+	writesAfterReplacement int
+}
 
-func (c *rebindingConn) rebind(next net.PacketConn) {
+func (c *rebindingConn) replaceSocket(next net.PacketConn) {
 	c.PacketConn.Close()
 	c.PacketConn = next
+	c.replaced = true
+}
+
+func (c *rebindingConn) WriteTo(data []byte, addr net.Addr) (int, error) {
+	if c.replaced {
+		c.writesAfterReplacement++
+	}
+	return c.PacketConn.WriteTo(data, addr)
 }
 
 // Apply the server's drop policy using the parameters decoded from the ClientHello.
@@ -74,7 +88,7 @@ func TestRebindingWithPeerHonoringDisableActiveMigration(t *testing.T) {
 					PacketConn: packetConn{endpoint(n, serverAddr, simnet.LinkSettings{BitsPerSecond: 10 * mbps}, fastLink)},
 					original:   old,
 				}
-				client := &rebindingConn{packetConn{endpoint(n, old, fastLink, fastLink)}}
+				client := &rebindingConn{PacketConn: packetConn{endpoint(n, old, fastLink, fastLink)}}
 				startNetwork(t, n)
 				defer client.Close()
 				startQServerWithConfig(t, server, serverTLS, data, &qgo.Config{
@@ -88,7 +102,7 @@ func TestRebindingWithPeerHonoringDisableActiveMigration(t *testing.T) {
 				r := fetchM(ctx, client, clientTLS, func(loaded int) {
 					if loaded >= len(data)/4 && switched.IsZero() {
 						switched = time.Now()
-						client.rebind(packetConn{endpoint(n, c.addr, fastLink, fastLink)})
+						client.replaceSocket(packetConn{endpoint(n, c.addr, fastLink, fastLink)})
 					}
 				}, nil)
 				if server.params.Load() == nil {
@@ -175,7 +189,7 @@ func TestRebindingRequiresAckElicitingPacket(t *testing.T) {
 			PacketConn: packetConn{endpoint(n, serverAddr, simnet.LinkSettings{BitsPerSecond: 10 * mbps}, fastLink)},
 			next:       net.UDPAddrFromAddrPort(next),
 		}
-		client := &rebindingConn{packetConn{endpoint(n, old, fastLink, fastLink)}}
+		client := &rebindingConn{PacketConn: packetConn{endpoint(n, old, fastLink, fastLink)}}
 		startNetwork(t, n)
 		defer client.Close()
 		startQServerWithConfig(t, server, serverTLS, data, &qgo.Config{
@@ -188,7 +202,7 @@ func TestRebindingRequiresAckElicitingPacket(t *testing.T) {
 			// Switch well before the client needs to send flow control updates.
 			if loaded >= len(data)/8 && switched.IsZero() {
 				switched = time.Now()
-				client.rebind(packetConn{endpoint(n, next, fastLink, fastLink)})
+				client.replaceSocket(packetConn{endpoint(n, next, fastLink, fastLink)})
 			}
 		}, nil)
 		r.check(t, data)
@@ -215,11 +229,12 @@ func TestRebinding(t *testing.T) {
 				clientTLS, serverTLS, data := workload(t, 2)
 				n := newNetwork(30 * time.Millisecond)
 				server := endpoint(n, serverAddr, simnet.LinkSettings{BitsPerSecond: 10 * mbps}, fastLink)
-				client := &rebindingConn{packetConn{endpoint(n, clientAddr(9000), fastLink, fastLink)}}
+				client := &rebindingConn{PacketConn: packetConn{endpoint(n, clientAddr(9000), fastLink, fastLink)}}
 				startNetwork(t, n)
 				defer client.Close()
 				var probing, validated time.Time
-				startMServer(t, packetConn{server}, serverTLS, data, func(e udp.ServerEvent) {
+				cfg := quic.Config{TLS: serverTLS, Random: rand.Reader, WallTime: time.Now(), AllowActiveMigration: true}
+				startMServerWithConfig(t, packetConn{server}, cfg, data, func(e udp.ServerEvent) {
 					if e.PeerAddress != c.addr {
 						return
 					}
@@ -236,7 +251,7 @@ func TestRebinding(t *testing.T) {
 				r := fetchM(ctx, client, clientTLS, func(loaded int) {
 					if loaded >= len(data)/4 && switched.IsZero() {
 						switched = time.Now()
-						client.rebind(packetConn{endpoint(n, c.addr, fastLink, fastLink)})
+						client.replaceSocket(packetConn{endpoint(n, c.addr, fastLink, fastLink)})
 					}
 				}, nil)
 				r.check(t, data)
@@ -248,6 +263,46 @@ func TestRebinding(t *testing.T) {
 						switched, probing, validated, r.end)
 				}
 				t.Logf("validated rebound path %v after switch", validated.Sub(switched))
+			})
+		})
+	}
+}
+
+func TestRebindingWhenPeerDisablesActiveMigration(t *testing.T) {
+	for _, mode := range []string{"local socket change", "passive NAT rebinding"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				clientTLS, serverTLS, data := workload(t, 2)
+				n := newNetwork(30 * time.Millisecond)
+				server := endpoint(n, serverAddr, simnet.LinkSettings{BitsPerSecond: 10 * mbps}, fastLink)
+				client := &rebindingConn{PacketConn: packetConn{endpoint(n, clientAddr(9000), fastLink, fastLink)}}
+				startNetwork(t, n)
+				defer client.Close()
+				startMServer(t, packetConn{server}, serverTLS, data, nil)
+				ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+				defer cancel()
+
+				r := fetchM(ctx, client, clientTLS, func(loaded int) {
+					if loaded >= len(data)/4 && !client.replaced {
+						next := endpoint(n, clientAddr(9001), fastLink, fastLink)
+						if mode == "passive NAT rebinding" {
+							// The network sees a new source port. The client still sees its original binding.
+							next.SetLocalAddr(client.LocalAddr())
+						}
+						client.replaceSocket(packetConn{next})
+					}
+				}, nil)
+				if !client.replaced {
+					t.Fatal("test did not trigger rebinding")
+				}
+				if mode == "passive NAT rebinding" {
+					r.check(t, data)
+					if client.writesAfterReplacement == 0 {
+						t.Fatal("no packets sent after NAT rebinding")
+					}
+				} else if !errors.Is(r.err, udp.ErrActiveMigrationDisabled) || client.writesAfterReplacement != 0 {
+					t.Fatalf("fetch error=%v, writes on replacement=%d", r.err, client.writesAfterReplacement)
+				}
 			})
 		})
 	}
