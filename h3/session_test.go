@@ -81,6 +81,9 @@ func TestSession(t *testing.T) {
 		responder.session.peerCritical != [3]bool{true, true, true} {
 		t.Fatal("missing critical streams or settings")
 	}
+	if _, err := client.Write(cl.session.local[criticalIndex(encoderStream)], []byte{0x20}, false); err != nil {
+		t.Fatal(err)
+	}
 
 	for _, paths := range [][]string{{"/file"}, {"/file", "/empty", "/missing"}} {
 		ids := make([]uint64, len(paths))
@@ -159,6 +162,8 @@ func TestControlRules(t *testing.T) {
 		{"data", appendFrame(append([]byte(nil), settings...), dataFrame, nil), frameUnexpected},
 		{"reserved", appendFrame(append([]byte(nil), settings...), 9, nil), frameUnexpected},
 		{"unknown", appendFrame(append([]byte(nil), settings...), 0x21, nil), nil},
+		{"priority update request", appendFrame(append([]byte(nil), settings...), 0xf0700, []byte{0}), nil},
+		{"priority update push", appendFrame(append([]byte(nil), settings...), 0xf0701, nil), nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var s session
@@ -183,5 +188,41 @@ func TestControlRules(t *testing.T) {
 	var m message
 	if err := m.feed(settings, false, nil); err != frameUnexpected {
 		t.Fatal(err)
+	}
+}
+
+func TestEncoderRules(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		reads [][]byte
+		fin   bool
+		want  error
+	}{
+		{"empty", [][]byte{{encoderStream}}, false, nil},
+		{"zero", [][]byte{{encoderStream, 0x20}}, false, nil},
+		{"split stream type", [][]byte{{encoderStream}, {0x20}}, false, nil},
+		{"repeated zero", [][]byte{{encoderStream, 0x20, 0x20}}, false, nil},
+		{"capacity one", [][]byte{{encoderStream, 0x21}}, false, qpackEncoderStreamError},
+		{"split positive capacity", [][]byte{{encoderStream, 0x3f}, {0x80}, {0x01}}, false, qpackEncoderStreamError},
+		{"unterminated capacity", [][]byte{{encoderStream, 0x3f}, bytes.Repeat([]byte{0x80}, 9)}, false, qpackEncoderStreamError},
+		{"insert with name reference", [][]byte{{encoderStream, 0x80}}, false, qpackEncoderStreamError},
+		{"insert with literal name", [][]byte{{encoderStream, 0x40}}, false, qpackEncoderStreamError},
+		{"duplicate", [][]byte{{encoderStream, 0x00}}, false, qpackEncoderStreamError},
+		{"fin with partial capacity", [][]byte{{encoderStream, 0x3f}, nil}, true, closedCriticalStream},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var s session
+			var u incomingUni
+			for i, b := range tc.reads {
+				last := i == len(tc.reads)-1
+				var want error
+				if last {
+					want = tc.want
+				}
+				if err := s.readUni(&u, b, last && tc.fin); err != want {
+					t.Fatalf("read %d: got %v, want %v", i, err, want)
+				}
+			}
+		})
 	}
 }

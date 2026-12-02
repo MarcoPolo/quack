@@ -11,10 +11,11 @@ const (
 )
 
 type incomingUni struct {
-	typ    uint64
-	prefix [8]byte
-	n      int
-	known  bool
+	typ           uint64
+	prefix        [8]byte
+	n             int
+	known         bool
+	capacityBytes int
 }
 
 type session struct {
@@ -158,12 +159,32 @@ func (s *session) readUni(u *incomingUni, b []byte, fin bool) error {
 	case controlStream:
 		return s.frames.feed(b, false, s.beginControl, s.controlPayload)
 	case encoderStream:
-		if len(b) != 0 {
-			return qpackEncoderStreamError
-		}
+		return u.readEncoder(b)
 	case decoderStream:
 		if len(b) != 0 {
 			return qpackDecoderStreamError
+		}
+	}
+	return nil
+}
+
+func (u *incomingUni) readEncoder(b []byte) error {
+	for _, next := range b {
+		if u.capacityBytes != 0 {
+			u.capacityBytes--
+			// A saturated prefix already represents at least 31.
+			// Wait for the integer to end, bounded by QPACK's 62-bit range.
+			if next&0x80 == 0 || u.capacityBytes == 0 {
+				return qpackEncoderStreamError
+			}
+			continue
+		}
+		switch next {
+		case 0x20: // Set Dynamic Table Capacity to 0.
+		case 0x3f: // Set Dynamic Table Capacity with a saturated 5-bit prefix.
+			u.capacityBytes = 9
+		default:
+			return qpackEncoderStreamError
 		}
 	}
 	return nil

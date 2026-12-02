@@ -16,4 +16,6 @@
 // QPACK uses only static entries and literals. The local encoder and decoder
 // streams carry only their stream types. A peer can omit its QPACK streams
 // without delaying requests. If it opens them, they must remain open.
+// The peer may send Set Dynamic Table Capacity(0). All other encoder
+// instructions cause a QPACK_ENCODER_STREAM_ERROR (0x201) connection error.
 package h3
