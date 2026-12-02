@@ -136,7 +136,7 @@ func TestServe(t *testing.T) {
 }
 
 func TestDemoPost(t *testing.T) {
-	reply := (site{}).reply("POST", nil, "", "HTTP/3", "test")
+	reply := (site{}).reply("POST", nil, "", "HTTP/3", "test", false)
 	if reply.Status != 405 || reply.Header.Get("Allow") != "GET, HEAD" {
 		t.Fatalf("POST reply: %+v", reply)
 	}

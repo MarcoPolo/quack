@@ -34,7 +34,7 @@ import (
 )
 
 type options struct {
-	addr, httpAddr, cert, key, domain, cache, dir, git string
+	addr, httpAddr, cert, key, domain, cache, dir, git, ticketKeys string
 }
 
 func main() {
@@ -47,6 +47,7 @@ func main() {
 	flag.StringVar(&opt.cache, "cache", "./acme-cache", "ACME certificate cache directory")
 	flag.StringVar(&opt.dir, "dir", "", "directory of static files")
 	flag.StringVar(&opt.git, "git", "", "bare Git repo to serve at /m-quic.git/")
+	flag.StringVar(&opt.ticketKeys, "ticket-keys", "", "HTTP/3 session ticket key file (empty keeps keys in memory)")
 	flag.Parse()
 	if opt.httpAddr == "" && opt.domain != "" {
 		opt.httpAddr = ":80"
@@ -98,6 +99,11 @@ func run(ctx context.Context, opt options) error {
 		ReadHeaderTimeout:            10 * time.Second,
 		DisableGeneralOptionsHandler: true,
 	}
+	h3TLS := tlsConfig.Clone()
+	keys, err := configureTicketKeys(h3TLS, opt.ticketKeys)
+	if err != nil {
+		return err
+	}
 	var plain *http.Server
 	var plainListener net.Listener
 	if opt.httpAddr != "" {
@@ -115,6 +121,9 @@ func run(ctx context.Context, opt options) error {
 
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	if opt.ticketKeys != "" {
+		go refreshTicketKeys(ctx, keys, opt.ticketKeys)
+	}
 	if manager != nil {
 		go refreshCertificate(ctx, manager, app.domain)
 	}
@@ -124,7 +133,7 @@ func run(ctx context.Context, opt options) error {
 	go func() { errs <- https.ServeTLS(tcp, "", "") }()
 	go func() {
 		defer close(udpDone)
-		errs <- serveHTTP3(ctx, sock, tlsConfig, app)
+		errs <- serveHTTP3(ctx, sock, h3TLS, app)
 	}()
 	if plain != nil {
 		log.Printf("Serving HTTP on %s", plainListener.Addr())
@@ -152,9 +161,9 @@ func run(ctx context.Context, opt options) error {
 }
 
 func serveHTTP3(ctx context.Context, sock net.PacketConn, tlsConfig *tls.Config, app site) error {
-	cfg := quic.Config{TLS: tlsConfig, Random: rand.Reader, WallTime: time.Now()}
+	cfg := quic.Config{TLS: tlsConfig, Random: rand.Reader, WallTime: time.Now(), EnableSessions: true, AllowEarlyData: true}
 	return udp.ServeHTTP3(ctx, sock, cfg, func(req h3.Request) h3.Reply {
 		target, _ := url.ParseRequestURI(req.Path)
-		return app.reply(req.Method, target, req.Authority, "HTTP/3", req.RemoteAddr.String())
+		return app.reply(req.Method, target, req.Authority, "HTTP/3", req.RemoteAddr.String(), req.EarlyData)
 	})
 }

@@ -67,10 +67,7 @@ func (s *session) step(c *quic.Conn) error {
 		}
 		b := []byte{typ}
 		if typ == controlStream {
-			settings := []byte{1, 0, 7, 0}
-			if c.LocalMaxDatagramFrameSize() != 0 {
-				settings = append(settings, settingsH3Datagram, 1)
-			}
+			settings := appendSettings(nil, c.LocalMaxDatagramFrameSize() != 0)
 			b = appendFrame(b, settingsFrame, settings)
 			s.settingsEnd = uint64(len(b))
 		}

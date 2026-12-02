@@ -164,6 +164,7 @@ func (c *Conn) framesAt(i int, data []byte, early bool, localSequence uint64) (u
 			if end > s.maxStreamDataSent || delta > c.maxDataSent-c.recvTotal {
 				return 0, typ, errFlowControl
 			}
+			s.receivedEarly = s.receivedEarly || early && (len(p) != 0 || fin)
 			c.recvTotal += delta
 			s.recvHigh += delta
 			if fin {

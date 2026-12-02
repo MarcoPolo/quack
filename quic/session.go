@@ -22,6 +22,27 @@ func (c *Conn) EarlyReady() bool {
 	return !c.server && !c.ready && c.early.aead != nil && c.close.state == Active
 }
 
+// AcceptingEarlyData reports whether the server can read authenticated 0-RTT
+// before Ready. Writes can be queued on open streams and use application keys
+// as soon as they are available.
+func (c *Conn) AcceptingEarlyData() bool {
+	return c.server && !c.ready && c.early.aead != nil && c.close.state == Active
+}
+
+// StreamReceivedEarlyData reports whether an open stream received 0-RTT
+// STREAM data or FIN, including after the handshake completes.
+func (c *Conn) StreamReceivedEarlyData(id uint64) bool {
+	s := c.streamFor(id)
+	return s != nil && s.receivedEarly
+}
+
+// SessionSettings records server application settings in authenticated ticket
+// data and checks whether those settings are still supported on resumption.
+type SessionSettings interface {
+	TicketSettings(protocol string) []byte
+	PermitsEarlyData(protocol string, extra [][]byte) bool
+}
+
 var sessionPrefix = []byte("quic-v1 transport limits\x00")
 
 type sessionLimits struct {
@@ -61,7 +82,8 @@ func (c *Conn) resumeSession(s *tls.SessionState) earlyDataTicketID {
 	}
 	if c.server {
 		var id earlyDataTicketID
-		if c.localLimits().permits(l) {
+		if c.localLimits().permits(l) &&
+			(c.sessionSettings == nil || c.sessionSettings.PermitsEarlyData(c.tls.ConnectionState().NegotiatedProtocol, s.Extra)) {
 			id = c.earlyReplay.reserve(s)
 		}
 		s.EarlyData = id.serial != 0
@@ -111,6 +133,11 @@ func (c *Conn) ticketExtra() [][]byte {
 	extra := [][]byte{c.localLimits().encode()}
 	if c.Version() == Version2 {
 		extra = append(extra, bytes.Clone(v2Ticket))
+	}
+	if c.sessionSettings != nil {
+		if settings := c.sessionSettings.TicketSettings(c.protocol); len(settings) != 0 {
+			extra = append(extra, settings)
+		}
 	}
 	if c.earlyReplay != nil {
 		extra = append(extra, c.earlyReplay.issue())

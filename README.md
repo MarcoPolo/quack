@@ -41,7 +41,8 @@ port 443 reachable, and run:
 
 ```sh
 go run ./cmd/h3web -addr :443 -domain quic.marcopolo.io \
-  -cache /var/lib/h3web/acme -git /srv/git/m-quic.git
+  -cache /var/lib/h3web/acme -ticket-keys /var/lib/h3web/ticket-keys \
+  -git /srv/git/m-quic.git
 curl --http3 https://quic.marcopolo.io/
 git clone https://quic.marcopolo.io/m-quic.git
 ```
@@ -54,7 +55,8 @@ uses that certificate while Let's Encrypt issuance runs in the background.
 The issued certificate serves the configured domain. IP access still uses
 the self-signed certificate and works with `curl -k`. Supply both
 `-cert cert.pem` and `-key key.pem` to use an explicit PEM pair in place of
-automatic certificates.
+automatic certificates. See the [h3web README](cmd/h3web/README.md) for HTTP/3
+0-RTT and ticket key configuration.
 
 Successful responses advertise HTTP/3 via `Alt-Svc` using the HTTPS port
 (`h3=":443"` in production). TCP HTTPS supports HTTP/2 and HTTP/1.1.

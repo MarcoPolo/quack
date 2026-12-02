@@ -21,12 +21,15 @@ type request struct {
 	headers http.Header
 	status  string
 	done    bool
+	stopped bool
 }
 
 // Request describes an HTTP/3 request. Path is the original :path value.
 type Request struct {
 	Method, Path, Authority string
 	RemoteAddr              netip.AddrPort
+	// EarlyData reports whether the request stream received QUIC 0-RTT data.
+	EarlyData bool
 }
 
 // Reply describes a final response. The responder closes Body when finished,
@@ -58,7 +61,7 @@ func (r *Responder) Step(c *quic.Conn) error {
 	if err := r.session.step(c); err != nil {
 		return err
 	}
-	if !c.Ready() || c.State() != quic.Active {
+	if c.State() != quic.Active || (!c.Ready() && !c.AcceptingEarlyData()) {
 		return nil
 	}
 	for id, req := range r.requests {
@@ -85,11 +88,15 @@ func (r *Responder) Step(c *quic.Conn) error {
 	}
 	return r.session.receiveDatagrams(c, func(id uint64) bool {
 		req := r.requests[id]
-		return req != nil && req.message.headers
+		return req != nil && !req.message.rejectEarly() && req.message.headers
 	})
 }
 
 func (r *Responder) stepRequest(c *quic.Conn, id uint64, req *request) error {
+	if req.done && req.message.rejectEarly() {
+		return req.stopRejectedUpload(c, id)
+	}
+	req.message.early = req.message.early || c.StreamReceivedEarlyData(id)
 	buf := r.session.scratch[:]
 	if code, reset, sending := c.StreamReset(id); reset {
 		req.close()
@@ -121,6 +128,9 @@ func (r *Responder) stepRequest(c *quic.Conn, id uint64, req *request) error {
 			n, fin := c.Read(id, buf)
 			if err := req.message.feed(buf[:n], fin, nil); err != nil {
 				return err
+			}
+			if req.message.rejectEarly() {
+				break
 			}
 			if r.Handler == nil && req.message.method == datagramMethod && req.message.headers {
 				if err := r.stepDatagramRequest(c, id, req, fin); err != nil {
@@ -155,6 +165,9 @@ func (r *Responder) stepRequest(c *quic.Conn, id uint64, req *request) error {
 		if req.body == nil {
 			req.done = true
 			r.served++
+			if req.message.rejectEarly() {
+				return req.stopRejectedUpload(c, id)
+			}
 			return nil
 		}
 	}
@@ -210,9 +223,29 @@ func (r *Responder) stepDatagramRequest(c *quic.Conn, id uint64, req *request, f
 	return nil
 }
 
+func (req *request) stopRejectedUpload(c *quic.Conn, id uint64) error {
+	if req.stopped {
+		c.StreamReset(id)
+		return nil
+	}
+	if !c.Ready() {
+		return nil
+	}
+	req.stopped = true
+	// The response stays open for transmission even if the peer resets its upload.
+	return c.StopStream(id, NoError)
+}
+
 func (r *Responder) open(req *request) error {
+	if req.message.rejectEarly() {
+		req.status = strconv.Itoa(http.StatusTooEarly)
+		return nil
+	}
 	if r.Handler != nil {
-		reply := r.Handler(Request{req.message.method, req.message.path, req.message.authority, r.RemoteAddr})
+		reply := r.Handler(Request{
+			Method: req.message.method, Path: req.message.path, Authority: req.message.authority,
+			RemoteAddr: r.RemoteAddr, EarlyData: req.message.early,
+		})
 		req.status, req.headers, req.body = strconv.Itoa(reply.Status), reply.Header, reply.Body
 		if req.message.method == "HEAD" {
 			req.close()

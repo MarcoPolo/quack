@@ -69,8 +69,13 @@ func ServeOneWithConfig(ctx context.Context, sock net.PacketConn, cfg quic.Confi
 }
 
 func serve(ctx context.Context, sock net.PacketConn, cfg quic.Config, files fs.FS, capacity int, obs Observer, once bool, report func(ServerEvent), handler h3.Handler) error {
-	if cfg.TLS != nil && slices.Contains(cfg.TLS.NextProtos, h3.ALPN) && cfg.MaxDatagramFrameSize == 0 {
-		cfg.MaxDatagramFrameSize = 65535
+	if cfg.TLS != nil && slices.Contains(cfg.TLS.NextProtos, h3.ALPN) {
+		if cfg.MaxDatagramFrameSize == 0 {
+			cfg.MaxDatagramFrameSize = 65535
+		}
+		if cfg.EnableSessions && cfg.AllowEarlyData {
+			h3.ConfigureServerSessions(&cfg)
+		}
 	}
 	endpoint, err := quic.NewEndpoint(cfg, capacity)
 	if err != nil {
@@ -159,7 +164,7 @@ func serve(ctx context.Context, sock net.PacketConn, cfg quic.Config, files fs.F
 				}
 			}
 			r := entry.responder
-			if c.State() == quic.Active && c.Ready() {
+			if c.State() == quic.Active && (c.Ready() || c.AcceptingEarlyData() && c.NegotiatedProtocol() == h3.ALPN) {
 				if r == nil {
 					if c.NegotiatedProtocol() == h3.ALPN {
 						r = &h3.Responder{Files: files, Handler: handler}

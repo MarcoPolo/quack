@@ -58,7 +58,7 @@ func (s site) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.ProtoMajor == 2 {
 		proto = "HTTP/2"
 	}
-	reply := s.reply(r.Method, r.URL, r.Host, proto, r.RemoteAddr)
+	reply := s.reply(r.Method, r.URL, r.Host, proto, r.RemoteAddr, false)
 	for name, values := range reply.Header {
 		w.Header()[name] = values
 	}
@@ -89,8 +89,8 @@ func logHTTP(handler http.Handler) http.Handler {
 	})
 }
 
-func (s site) reply(method string, target *url.URL, host, proto, remote string) h3.Reply {
-	reply := s.route(method, target, host, proto)
+func (s site) reply(method string, target *url.URL, host, proto, remote string, earlyData bool) h3.Reply {
+	reply := s.route(method, target, host, proto, earlyData)
 	if reply.Status == 200 {
 		reply.Header.Set("Alt-Svc", fmt.Sprintf(`h3=":%s"`, s.port))
 	}
@@ -102,7 +102,7 @@ func (s site) reply(method string, target *url.URL, host, proto, remote string) 
 	return reply
 }
 
-func (s site) route(method string, target *url.URL, host, proto string) h3.Reply {
+func (s site) route(method string, target *url.URL, host, proto string, earlyData bool) h3.Reply {
 	if method != "GET" && method != "HEAD" {
 		return h3.Reply{Status: 405, Header: http.Header{"Allow": {"GET, HEAD"}}}
 	}
@@ -113,15 +113,19 @@ func (s site) route(method string, target *url.URL, host, proto string) h3.Reply
 	switch {
 	case target.Path == "/":
 		clone := url.URL{Scheme: "https", Host: s.authority(host), Path: gitPath}
+		early := ""
+		if earlyData {
+			early = "<p>this request arrived in 0-RTT.</p>\n"
+		}
 		page := fmt.Sprintf(`<!doctype html>
 <html lang="en">
 <meta charset="utf-8">
 <title>m-quic</title>
 <h1>m-quic</h1>
 <p>A from-scratch Go QUIC and HTTP/3 stack. This page was served over %s.</p>
-<pre>git clone %s</pre>
+%s<pre>git clone %s</pre>
 </html>
-`, html.EscapeString(proto), html.EscapeString(clone.String()))
+`, html.EscapeString(proto), early, html.EscapeString(clone.String()))
 		return ok("text/html; charset=utf-8", io.NopCloser(strings.NewReader(page)))
 	case target.Path == gitPath || strings.HasPrefix(target.Path, gitPath+"/"):
 		if s.git != nil {

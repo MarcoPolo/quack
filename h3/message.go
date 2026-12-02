@@ -9,12 +9,17 @@ import (
 type message struct {
 	frames                       frameReader
 	request, acceptRequestBody   bool
+	early                        bool
 	frameType                    uint64
 	metadata                     []byte
 	path, method, authority      string
 	status                       int
 	headers, trailers, hasLength bool
 	body, length                 uint64
+}
+
+func (m *message) rejectEarly() bool {
+	return m.early && m.headers && m.method != "GET" && m.method != "HEAD"
 }
 
 func (m *message) begin(typ, length uint64) error {
@@ -31,7 +36,7 @@ func (m *message) begin(typ, length uint64) error {
 		if !m.headers || m.trailers {
 			return frameUnexpected
 		}
-		if m.request && !m.acceptRequestBody && length != 0 {
+		if m.request && !m.acceptRequestBody && !m.rejectEarly() && length != 0 {
 			return messageError
 		}
 		if m.hasLength && length > m.length-m.body {

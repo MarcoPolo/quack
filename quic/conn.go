@@ -78,6 +78,9 @@ type Config struct {
 	// listeners. By default each Endpoint has its own cache, and standalone
 	// NewServer connections share a process-wide cache.
 	EarlyDataReplayCache *EarlyDataReplayCache
+	// SessionSettings optionally records and checks server application settings
+	// in tickets. Use it when the application has limits that constrain 0-RTT.
+	SessionSettings SessionSettings
 	// StreamSlots defaults to MaxConcurrentStreams and can be raised to 64.
 	StreamSlots int
 	// MaxDatagramFrameSize is the largest DATAGRAM frame accepted, including
@@ -225,7 +228,7 @@ type stream struct {
 	final                                uint64
 	peerLimit                            uint64
 	opened, finish, finSent, finReceived bool
-	finAcked, finRead                    bool
+	finAcked, finRead, receivedEarly     bool
 	recvReset, resetRead, stopReported   bool
 	recvResetCode, sendResetCode         uint64
 	firstResetPN                         uint64
@@ -244,6 +247,7 @@ type Conn struct {
 	earlyReplay                                              *EarlyDataReplayCache
 	early                                                    packetKey
 	earlyLimits                                              sessionLimits
+	sessionSettings                                          SessionSettings
 	earlyUntil                                               Time
 	session                                                  SessionInfo
 	streamCursor                                             int
@@ -372,6 +376,7 @@ func (c *Conn) initConn(cfg Config, dst, src []byte, server bool, slot int, orig
 	}
 	c.sessions, c.allowEarly = cfg.EnableSessions, cfg.EnableSessions && cfg.AllowEarlyData
 	if server && c.allowEarly {
+		c.sessionSettings = cfg.SessionSettings
 		c.earlyReplay = cfg.EarlyDataReplayCache
 		if c.earlyReplay == nil {
 			c.earlyReplay = &standaloneEarlyDataReplayCache
@@ -681,6 +686,9 @@ func (c *Conn) tlsEvents() error {
 						return err
 					}
 					reserved = earlyDataTicketID{}
+					if c.server {
+						c.protocol = c.tls.ConnectionState().NegotiatedProtocol
+					}
 				}
 				continue
 			}
@@ -826,7 +834,7 @@ func (c *Conn) OpenStream() (uint64, error) {
 	return id, nil
 }
 
-// NegotiatedProtocol returns the TLS ALPN once the handshake is ready.
+// NegotiatedProtocol returns the TLS ALPN once ready or accepting early data.
 func (c *Conn) NegotiatedProtocol() string { return c.protocol }
 
 // OpenUniStream opens the next locally initiated unidirectional stream.
