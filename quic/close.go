@@ -93,12 +93,14 @@ type closeState struct {
 	code         uint64
 	frame        uint64
 	app          bool
+	local        bool
 	reason       string
 }
 
 // PeerClose is the error reported when a peer terminates the connection.
 type PeerClose struct {
 	Code        uint64
+	Frame       uint64
 	Application bool
 	Reason      string
 }
@@ -111,6 +113,19 @@ func (e *PeerClose) Error() string {
 }
 
 func (c *Conn) State() State { return c.close.state }
+
+// LocalClose describes a CONNECTION_CLOSE initiated by this connection.
+type LocalClose struct {
+	Code, Frame uint64
+	Application bool
+	Reason      string
+}
+
+// LocalClose returns the local wire close details, if one was initiated.
+func (c *Conn) LocalClose() (LocalClose, bool) {
+	q := &c.close
+	return LocalClose{Code: q.code, Frame: q.frame, Application: q.app, Reason: q.reason}, q.local
+}
 
 // CloseWithError initiates a wire close. The caller continues driving Send,
 // Receive and timers until State returns Closed.
@@ -126,7 +141,7 @@ func (c *Conn) startClose(code, frame uint64, app bool, reason string) {
 	c.deferred = nil
 	c.close = closeState{
 		state: Closing, until: c.now + 3*c.ptoPeriod(2),
-		code: code, frame: frame, app: app, reason: reason,
+		code: code, frame: frame, app: app, reason: reason, local: true,
 	}
 	c.queueClose()
 }
@@ -147,15 +162,16 @@ func (c *Conn) queueClose() {
 
 func (c *Conn) receiveClose(i int, typ uint64, r *reader) {
 	code := r.v()
+	var frame uint64
 	if typ == 0x1c {
-		r.v() // triggering frame type
+		frame = r.v()
 	}
 	reason := r.take(r.v())
 	if r.bad || (typ == 0x1d && i != 2) {
 		r.bad = true
 		return
 	}
-	c.enterDraining(&PeerClose{Code: code, Application: typ == 0x1d, Reason: string(reason)})
+	c.enterDraining(&PeerClose{Code: code, Frame: frame, Application: typ == 0x1d, Reason: string(reason)})
 }
 
 func (c *Conn) enterDraining(err error) {

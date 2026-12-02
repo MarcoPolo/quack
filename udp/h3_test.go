@@ -153,3 +153,87 @@ func TestHTTP3ServeOneClose(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestHTTP3CloseEvents(t *testing.T) {
+	clientTLS, serverTLS, err := testutil.TLS()
+	if err != nil {
+		t.Fatal(err)
+	}
+	clientTLS.NextProtos = []string{h3.ALPN}
+	for _, malformed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("malformed=%t", malformed), func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			sock := loopback(t)
+			closed := make(chan udp.ServerEvent, 4)
+			done := make(chan error, 1)
+			go func() {
+				cfg := quic.Config{TLS: serverTLS, Random: rand.Reader}
+				done <- udp.ServeHTTP3WithEvents(ctx, sock, cfg, func(h3.Request) h3.Reply {
+					return h3.Reply{Status: 200}
+				}, func(e udp.ServerEvent) {
+					if e.State == quic.Closed {
+						closed <- e
+					}
+				})
+			}()
+			defer func() {
+				cancel()
+				if err := <-done; !errors.Is(err, context.Canceled) {
+					t.Error(err)
+				}
+				if len(closed) != 0 {
+					t.Error("reported an extra final close")
+				}
+			}()
+			conn, err := qgo.DialAddr(ctx, sock.LocalAddr().String(), clientTLS, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.CloseWithError(0, "")
+			s, err := conn.OpenStreamSync(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if malformed {
+				if _, err := s.Write([]byte{4, 0}); err != nil { // SETTINGS on request stream.
+					t.Fatal(err)
+				}
+			} else {
+				// HEADERS with a static-only QPACK block: GET, https, path /, and authority localhost.
+				if _, err := s.Write(append([]byte{1, 16, 0, 0, 0xd1, 0xd7, 0xc1, 0x50, 9}, "localhost"...)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := s.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if !malformed {
+				s.SetReadDeadline(time.Now().Add(2 * time.Second))
+				if _, err := io.Copy(io.Discard, s); err != nil {
+					t.Fatal(err)
+				}
+				if err := conn.CloseWithError(0x123, "client done"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			select {
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			case e := <-closed:
+				if e.ALPN != h3.ALPN || !e.Confirmed || e.Session.Resumed || e.EarlyDataAccepted ||
+					e.Duration <= 0 || !e.PeerAddress.Addr().IsLoopback() || int(e.PeerAddress.Port()) != conn.LocalAddr().(*net.UDPAddr).Port {
+					t.Fatalf("unexpected close event: %+v", e)
+				}
+				if malformed {
+					if !e.LocallyClosed || e.LocalClose.Code != 0x105 || !e.LocalClose.Application ||
+						e.LocalClose.Frame != 0 || e.LocalClose.Reason == "" || e.Streams != 0 {
+						t.Fatalf("unexpected local close: %+v", e)
+					}
+				} else if e.LocallyClosed || e.PeerClose == nil || e.PeerClose.Code != 0x123 ||
+					!e.PeerClose.Application || e.PeerClose.Frame != 0 || e.PeerClose.Reason != "client done" || e.Streams != 1 {
+					t.Fatalf("unexpected peer close: %+v", e)
+				}
+			}
+		})
+	}
+}

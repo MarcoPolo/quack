@@ -8,6 +8,6 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func lockTicketKeys(file *os.File) error {
+func lockKeyFile(file *os.File) error {
 	return unix.Flock(int(file.Fd()), unix.LOCK_EX)
 }

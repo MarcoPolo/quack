@@ -25,12 +25,17 @@ func Serve(ctx context.Context, sock net.PacketConn, cfg quic.Config, files fs.F
 // ServeHTTP3 runs an HTTP/3-only listener until ctx is canceled or the
 // socket fails. The caller owns the socket.
 func ServeHTTP3(ctx context.Context, sock net.PacketConn, cfg quic.Config, handler h3.Handler) error {
+	return ServeHTTP3WithEvents(ctx, sock, cfg, handler, nil)
+}
+
+// ServeHTTP3WithEvents also reports connection state changes and final closes.
+func ServeHTTP3WithEvents(ctx context.Context, sock net.PacketConn, cfg quic.Config, handler h3.Handler, report func(ServerEvent)) error {
 	if cfg.TLS == nil || handler == nil {
 		return errors.New("HTTP/3 requires a TLS configuration and handler")
 	}
 	cfg.TLS = cfg.TLS.Clone()
 	cfg.TLS.NextProtos = []string{h3.ALPN}
-	return serve(ctx, sock, cfg, nil, 64, nil, false, nil, handler)
+	return serve(ctx, sock, cfg, nil, 64, nil, false, report, handler)
 }
 
 // ServerEvent describes a change in the observed connection state.
@@ -51,6 +56,12 @@ type ServerEvent struct {
 	Confirmed, KeyUpdated bool
 	Retry                 bool
 	PeerClose             *quic.PeerClose
+	ALPN                  string
+	EarlyDataAccepted     bool
+	Duration              time.Duration // Set on the final Closed event.
+	Err                   error         // Set on the final Closed event.
+	LocalClose            quic.LocalClose
+	LocallyClosed         bool
 }
 
 func ServeWithEvents(ctx context.Context, sock net.PacketConn, cfg quic.Config, files fs.FS, report func(ServerEvent)) error {
@@ -81,7 +92,6 @@ func serve(ctx context.Context, sock net.PacketConn, cfg quic.Config, files fs.F
 	if err != nil {
 		return err
 	}
-	defer endpoint.Close()
 	wire, err := newPacketSocket(sock, netip.AddrPort{})
 	if err != nil {
 		return err
@@ -100,18 +110,38 @@ func serve(ctx context.Context, sock net.PacketConn, cfg quic.Config, files fs.F
 		goawayQueued bool
 		id           string
 		event        ServerEvent
+		started      quic.Time
 		sendStats    *SocketSendStats
 	}
 	collectSocketStats := report != nil && cfg.EnableSenderStats
 	apps := make(map[*quic.Conn]connection, capacity)
+	start := time.Now()
+	reportClosed := func(c *quic.Conn, app connection, now quic.Time) {
+		if report == nil {
+			return
+		}
+		event := app.event
+		event.State, event.Duration, event.Err = quic.Closed, time.Duration(now-app.started), c.Err()
+		event.ALPN, event.Confirmed = c.NegotiatedProtocol(), c.Confirmed()
+		event.Session, event.EarlyDataAccepted = c.SessionInfo(), c.EarlyDataAccepted()
+		event.LocalClose, event.LocallyClosed = c.LocalClose()
+		event.PeerClose, _ = c.Err().(*quic.PeerClose)
+		if app.sendStats != nil {
+			event.Sender, _ = c.SenderStats()
+			event.SocketSend = *app.sendStats
+		}
+		report(event)
+	}
 	defer func() {
-		for _, app := range apps {
+		now := quic.Time(time.Since(start))
+		endpoint.Close()
+		for c, app := range apps {
 			if app.responder != nil {
 				app.responder.Close()
 			}
+			reportClosed(c, app, now)
 		}
 	}()
-	start := time.Now()
 	var in, out batch
 	var rx, tx [batchSize]quic.AddressedDatagram
 	var owners [batchSize]*quic.Conn
@@ -133,14 +163,7 @@ func serve(ctx context.Context, sock net.PacketConn, cfg quic.Config, files fs.F
 				app.responder.Close()
 			}
 			if c.State() == quic.Closed {
-				if report != nil {
-					app.event.State = quic.Closed
-					if app.sendStats != nil {
-						app.event.Sender, _ = c.SenderStats()
-						app.event.SocketSend = *app.sendStats
-					}
-					report(app.event)
-				}
+				reportClosed(c, app, now)
 				delete(apps, c)
 			}
 		}
@@ -152,6 +175,9 @@ func serve(ctx context.Context, sock net.PacketConn, cfg quic.Config, files fs.F
 		for c := range endpoint.Connections() {
 			confirmed = confirmed || c.Confirmed()
 			entry, seen := apps[c]
+			if !seen {
+				entry.started = now
+			}
 			if !seen && collectSocketStats {
 				entry.sendStats = new(SocketSendStats)
 			}
@@ -195,16 +221,12 @@ func serve(ctx context.Context, sock net.PacketConn, cfg quic.Config, files fs.F
 				if entry.id == "" {
 					entry.id = string(c.LocalID())
 				}
-				event := ServerEvent{Socket: wire.capabilities(), PeerAddress: endpoint.PeerAddress(c), PathValidated: c.PathValidated(), ID: entry.id, Version: c.Version(), PLPMTU: c.PLPMTU(), Retry: c.RetryValidated(), State: c.State(), Session: c.SessionInfo(), Recovery: c.RecoveryStats(), Confirmed: c.Confirmed(), KeyUpdated: c.KeyUpdateConfirmed()}
+				event := ServerEvent{Socket: wire.capabilities(), PeerAddress: endpoint.PeerAddress(c), PathValidated: c.PathValidated(), ID: entry.id, Version: c.Version(), PLPMTU: c.PLPMTU(), Retry: c.RetryValidated(), State: c.State(), Session: c.SessionInfo(), Recovery: c.RecoveryStats(), Confirmed: c.Confirmed(), KeyUpdated: c.KeyUpdateConfirmed(), ALPN: c.NegotiatedProtocol(), EarlyDataAccepted: c.EarlyDataAccepted()}
 				if r != nil {
 					event.Streams = r.Served()
 					event.BytesServed = r.ServedBytes()
 				}
-				if err := c.Err(); err != nil {
-					var peerClose *quic.PeerClose
-					errors.As(err, &peerClose)
-					event.PeerClose = peerClose
-				}
+				event.PeerClose, _ = c.Err().(*quic.PeerClose)
 				if event != entry.event {
 					entry.event = event
 					if entry.sendStats != nil {

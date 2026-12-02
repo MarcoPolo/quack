@@ -92,7 +92,7 @@ func logHTTP(handler http.Handler) http.Handler {
 func (s site) reply(method string, target *url.URL, host, proto, remote string, earlyData bool) h3.Reply {
 	reply := s.route(method, target, host, proto, earlyData)
 	if reply.Status == 200 {
-		reply.Header.Set("Alt-Svc", fmt.Sprintf(`h3=":%s"`, s.port))
+		reply.Header.Set("Alt-Svc", fmt.Sprintf(`h3=":%s"; ma=86400`, s.port))
 	}
 	requestPath := ""
 	if target != nil {

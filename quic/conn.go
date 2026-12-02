@@ -248,7 +248,7 @@ type Conn struct {
 	localResetToken                                          [resetTokenLen]byte
 	keyUpdatePing                                            bool
 	authFailures, integrityLimit                             uint64
-	sessions, allowEarly, earlyRejected                      bool
+	sessions, allowEarly, earlyRejected, earlyAccepted       bool
 	earlyReplay                                              *EarlyDataReplayCache
 	early                                                    packetKey
 	earlyLimits                                              sessionLimits
@@ -700,7 +700,7 @@ func (c *Conn) tlsEvents() error {
 					}
 					reserved = earlyDataTicketID{}
 					if c.server {
-						c.protocol = c.tls.ConnectionState().NegotiatedProtocol
+						c.earlyAccepted = true
 					}
 				}
 				continue
@@ -720,6 +720,11 @@ func (c *Conn) tlsEvents() error {
 				next := &c.spaces[i].rxNext
 				if e.Kind == tls.QUICSetWriteSecret {
 					next = &c.spaces[i].txNext
+					if c.server {
+						state := c.tls.ConnectionState()
+						c.protocol = state.NegotiatedProtocol
+						c.session.Resumed, c.session.CipherSuite = state.DidResume, state.CipherSuite
+					}
 				}
 				if err := key.next(next); err != nil {
 					return err

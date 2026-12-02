@@ -338,3 +338,18 @@ func withoutTransportParameter(params []byte, id uint64) []byte {
 	}
 	return out
 }
+
+func TestTransportCloseFrameReporting(t *testing.T) {
+	p := newCorePair(t, true, DatagramSize, DatagramSize)
+	const frame = 0x06
+	p.server.startClose(uint64(errTransportParameter), frame, false, "bad parameter")
+	want := LocalClose{Code: uint64(errTransportParameter), Frame: frame, Reason: "bad parameter"}
+	if local, ok := p.server.LocalClose(); !ok || local != want {
+		t.Fatalf("local close: %+v, %t", local, ok)
+	}
+	p.sendServer()
+	peer, ok := p.client.Err().(*PeerClose)
+	if !ok || peer.Frame != frame || peer.Code != want.Code || peer.Reason != want.Reason || peer.Application {
+		t.Fatalf("peer close: %+v", peer)
+	}
+}

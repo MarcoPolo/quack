@@ -42,3 +42,15 @@ to coordinate writers. Keep both files in a private directory. The replay
 cache lives in memory, so tickets issued by a previous process can resume
 with 1-RTT after a restart. The resumed connection receives a fresh ticket
 that permits 0-RTT.
+
+## Stateless resets and connection logs
+
+Set `-reset-key FILE` to keep reset tokens valid across restarts. With
+`-ticket-keys FILE` the default is `FILE.reset`. With both flags empty, the
+listener uses a fresh key at startup. The server creates a missing key file
+with mode `0600` and 32 random bytes, using an adjacent `.lock` file to
+coordinate startup. Keep these files in a private directory such as
+`/var/lib/h3web` for the systemd service.
+
+Each closed QUIC connection logs its peer address, ALPN, duration, TLS
+confirmation, resumption, 0-RTT acceptance, request count, and close cause.

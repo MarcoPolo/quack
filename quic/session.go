@@ -29,6 +29,9 @@ func (c *Conn) AcceptingEarlyData() bool {
 	return c.server && !c.ready && c.early.aead != nil && c.close.state == Active
 }
 
+// EarlyDataAccepted reports whether the server accepted the client's 0-RTT offer.
+func (c *Conn) EarlyDataAccepted() bool { return c.earlyAccepted }
+
 // StreamReceivedEarlyData reports whether an open stream received 0-RTT
 // STREAM data or FIN, including after the handshake completes.
 func (c *Conn) StreamReceivedEarlyData(id uint64) bool {

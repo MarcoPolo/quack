@@ -97,7 +97,9 @@ func TestServe(t *testing.T) {
 			done := make(chan error, 1)
 			gitRoot, gitFiles := testRepository(t)
 			app := site{static: mode.root, git: gitRoot, port: strconv.Itoa(int(peer.Port()))}
-			go func() { done <- serveHTTP3(ctx, server, &tls.Config{Certificates: []tls.Certificate{cert}}, app) }()
+			go func() {
+				done <- serveHTTP3(ctx, server, &tls.Config{Certificates: []tls.Certificate{cert}}, app, [32]byte{})
+			}()
 			for name, contents := range gitFiles {
 				mode.pages[gitPath+"/"+name] = contents
 			}
@@ -220,7 +222,7 @@ func TestHTTPS(t *testing.T) {
 		if resp.StatusCode != test.status || resp.Header.Get("Content-Type") != test.contentType {
 			t.Errorf("%s %s: got %s %v", test.method, test.path, resp.Status, resp.Header)
 		}
-		if test.status == 200 && resp.Header.Get("Alt-Svc") != `h3=":443"` {
+		if test.status == 200 && resp.Header.Get("Alt-Svc") != `h3=":443"; ma=86400` {
 			t.Errorf("%s: Alt-Svc = %q", test.path, resp.Header.Get("Alt-Svc"))
 		}
 		if test.method == "GET" && test.path == "/" {

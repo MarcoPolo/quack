@@ -32,7 +32,7 @@ func loadTicketKeys(path string, now time.Time) ([][32]byte, error) {
 		return nil, err
 	}
 	defer lock.Close()
-	if err := lockTicketKeys(lock); err != nil {
+	if err := lockKeyFile(lock); err != nil {
 		return nil, err
 	}
 
@@ -60,7 +60,7 @@ func loadTicketKeys(path string, now time.Time) ([][32]byte, error) {
 	data = append(data, previous[:]...)
 	checksum := sha256.Sum256(data)
 	data = append(data, checksum[:]...)
-	if err := writeTicketKeys(path, data); err != nil {
+	if err := writeKeyFile(path, data); err != nil {
 		return nil, err
 	}
 	return [][32]byte{current, previous}, nil
@@ -101,9 +101,9 @@ func readTicketKeys(path string, current, previous *[32]byte) (time.Time, error)
 	return time.Unix(seconds, 0), nil
 }
 
-func writeTicketKeys(path string, data []byte) error {
+func writeKeyFile(path string, data []byte) error {
 	dir := filepath.Dir(path)
-	file, err := os.CreateTemp(dir, ".h3web-ticket-keys-*")
+	file, err := os.CreateTemp(dir, ".h3web-key-*")
 	if err != nil {
 		return err
 	}

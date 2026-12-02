@@ -34,7 +34,7 @@ import (
 )
 
 type options struct {
-	addr, httpAddr, cert, key, domain, cache, dir, git, ticketKeys string
+	addr, httpAddr, cert, key, domain, cache, dir, git, ticketKeys, resetKey string
 }
 
 func main() {
@@ -48,6 +48,7 @@ func main() {
 	flag.StringVar(&opt.dir, "dir", "", "directory of static files")
 	flag.StringVar(&opt.git, "git", "", "bare Git repo to serve at /m-quic.git/")
 	flag.StringVar(&opt.ticketKeys, "ticket-keys", "", "HTTP/3 session ticket key file (empty keeps keys in memory)")
+	flag.StringVar(&opt.resetKey, "reset-key", "", "QUIC stateless reset key file (defaults to <ticket-keys>.reset)")
 	flag.Parse()
 	if opt.httpAddr == "" && opt.domain != "" {
 		opt.httpAddr = ":80"
@@ -104,6 +105,10 @@ func run(ctx context.Context, opt options) error {
 	if err != nil {
 		return err
 	}
+	resetKey, err := opt.loadResetKey()
+	if err != nil {
+		return err
+	}
 	var plain *http.Server
 	var plainListener net.Listener
 	if opt.httpAddr != "" {
@@ -133,7 +138,7 @@ func run(ctx context.Context, opt options) error {
 	go func() { errs <- https.ServeTLS(tcp, "", "") }()
 	go func() {
 		defer close(udpDone)
-		errs <- serveHTTP3(ctx, sock, h3TLS, app)
+		errs <- serveHTTP3(ctx, sock, h3TLS, app, resetKey)
 	}()
 	if plain != nil {
 		log.Printf("Serving HTTP on %s", plainListener.Addr())
@@ -160,10 +165,14 @@ func run(ctx context.Context, opt options) error {
 	return err
 }
 
-func serveHTTP3(ctx context.Context, sock net.PacketConn, tlsConfig *tls.Config, app site) error {
-	cfg := quic.Config{TLS: tlsConfig, Random: rand.Reader, WallTime: time.Now(), EnableSessions: true, AllowEarlyData: true}
-	return udp.ServeHTTP3(ctx, sock, cfg, func(req h3.Request) h3.Reply {
+func serveHTTP3(ctx context.Context, sock net.PacketConn, tlsConfig *tls.Config, app site, resetKey [32]byte) error {
+	cfg := quic.Config{TLS: tlsConfig, Random: rand.Reader, WallTime: time.Now(), EnableSessions: true, AllowEarlyData: true, StatelessResetKey: resetKey}
+	return udp.ServeHTTP3WithEvents(ctx, sock, cfg, func(req h3.Request) h3.Reply {
 		target, _ := url.ParseRequestURI(req.Path)
 		return app.reply(req.Method, target, req.Authority, "HTTP/3", req.RemoteAddr.String(), req.EarlyData)
+	}, func(event udp.ServerEvent) {
+		if event.State == quic.Closed {
+			log.Print(quicCloseLine(event))
+		}
 	})
 }
