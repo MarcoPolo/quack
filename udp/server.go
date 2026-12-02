@@ -190,7 +190,7 @@ func serve(ctx context.Context, sock net.PacketConn, cfg quic.Config, files fs.F
 				}
 			}
 			r := entry.responder
-			if c.State() == quic.Active && (c.Ready() || c.AcceptingEarlyData() && c.NegotiatedProtocol() == h3.ALPN) {
+			if c.State() == quic.Active && (c.Ready() || c.CanSend1RTT() && c.NegotiatedProtocol() == h3.ALPN) {
 				if r == nil {
 					if c.NegotiatedProtocol() == h3.ALPN {
 						r = &h3.Responder{Files: files, Handler: handler}

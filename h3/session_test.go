@@ -84,6 +84,9 @@ func TestSession(t *testing.T) {
 	if _, err := client.Write(cl.session.local[criticalIndex(encoderStream)], []byte{0x20}, false); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := client.Write(cl.session.local[criticalIndex(decoderStream)], []byte{0x80, 0x40}, false); err != nil {
+		t.Fatal(err)
+	}
 
 	for _, paths := range [][]string{{"/file"}, {"/file", "/empty", "/missing"}} {
 		ids := make([]uint64, len(paths))
@@ -221,6 +224,118 @@ func TestEncoderRules(t *testing.T) {
 				}
 				if err := s.readUni(&u, b, last && tc.fin); err != want {
 					t.Fatalf("read %d: got %v, want %v", i, err, want)
+				}
+			}
+		})
+	}
+}
+
+func TestServerSettingsBeforeClientFinished(t *testing.T) {
+	client, server, exchange := newSessionPair(t, 0, 0)
+	if server.Confirmed() || server.Ready() || !server.CanSend1RTT() {
+		t.Fatal("expected server write keys before client Finished")
+	}
+	var r Responder
+	defer r.Close()
+	if err := r.Step(server); err != nil {
+		t.Fatal(err)
+	}
+	if r.session.nextLocal != 3 || r.Served() != 0 {
+		t.Fatal("expected server SETTINGS and both QPACK streams")
+	}
+	exchange() // First delivery to the client is the server's initial flight.
+	var cl Client
+	if err := cl.Step(client); err != nil {
+		t.Fatal(err)
+	}
+	if !cl.session.settings || cl.session.peerCritical != [3]bool{true, true, true} {
+		t.Fatal("missing SETTINGS or QPACK streams in the first flight")
+	}
+}
+
+func TestRequestWithExtensions(t *testing.T) {
+	client, server, exchange := newSessionPair(t, 0, 0)
+	for range 100 {
+		if server.Ready() {
+			break
+		}
+		exchange()
+	}
+	writeUni := func(b []byte, fin bool) {
+		t.Helper()
+		id, err := client.OpenUniStream()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := client.Write(id, b, fin); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const grease = 0x1f*13 + 0x21
+	control := appendFrame([]byte{controlStream}, settingsFrame, nil)
+	control = appendFrame(control, 1<<40, []byte{1, 2, 3})
+	control = appendFrame(control, grease, []byte{4, 5, 6})
+	writeUni(control, false)
+	writeUni(append(appendVarint(nil, grease), "ignored"...), false)
+	writeUni(append(appendVarint(nil, 1<<40), "also ignored"...), true)
+
+	id, err := client.OpenStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := appendFrame(nil, grease, []byte("before headers"))
+	headers := encodeFields(nil, field{":method", "GET"}, field{":scheme", "https"},
+		field{":authority", "localhost"}, field{":path", "/fixture"}, field{"priority", "u=3, i"})
+	request = appendFrame(request, headersFrame, headers)
+	request = appendFrame(request, 1<<40, []byte("after headers"))
+	if _, err := client.Write(id, request, true); err != nil {
+		t.Fatal(err)
+	}
+	var got Request
+	r := Responder{Handler: func(req Request) Reply {
+		got = req
+		return Reply{Status: 200}
+	}}
+	defer r.Close()
+	for range 100 {
+		exchange()
+		if err := r.Step(server); err != nil {
+			t.Fatal(err)
+		}
+		if r.Served() == 1 && r.session.settings {
+			break
+		}
+	}
+	if r.Served() != 1 || !r.session.settings || got.Method != "GET" || got.Path != "/fixture" || server.State() != quic.Active {
+		t.Fatalf("extensions disrupted request: %+v, served=%d, settings=%t, state=%v", got, r.Served(), r.session.settings, server.State())
+	}
+}
+
+func TestDecoderRules(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		wire []byte
+		want error
+	}{
+		{"empty", nil, nil},
+		{"section acknowledgments and cancellations", []byte{0x80, 0x40, 0xff, 0x81, 0x01, 0x7f, 0x80, 0x01, 0x81}, nil},
+		{"maximum stream ID", appendInt(nil, 0x80, 7, (1<<62)-1), nil},
+		{"stream ID overflow", appendInt(nil, 0x80, 7, 1<<62), qpackDecoderStreamError},
+		{"unterminated stream ID", append([]byte{0xff}, bytes.Repeat([]byte{0x80}, 9)...), qpackDecoderStreamError},
+		{"zero insert count increment", []byte{0}, qpackDecoderStreamError},
+		{"positive insert count increment", []byte{1}, qpackDecoderStreamError},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var s session
+			var u incomingUni
+			wire := append([]byte{decoderStream}, tc.wire...)
+			for i := range wire {
+				var want error
+				if i == len(wire)-1 {
+					want = tc.want
+				}
+				if err := s.readUni(&u, wire[i:i+1], false); err != want {
+					t.Fatalf("byte %d: got %v, want %v", i, err, want)
 				}
 			}
 		})

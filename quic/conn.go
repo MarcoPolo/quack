@@ -852,12 +852,18 @@ func (c *Conn) OpenStream() (uint64, error) {
 	return id, nil
 }
 
-// NegotiatedProtocol returns the TLS ALPN once ready or accepting early data.
+// NegotiatedProtocol returns the TLS ALPN once application write keys are installed.
 func (c *Conn) NegotiatedProtocol() string { return c.protocol }
 
+// CanSend1RTT reports whether the connection has application write keys.
+func (c *Conn) CanSend1RTT() bool {
+	return c.close.state == Active && c.spaces[2].tx.aead != nil
+}
+
 // OpenUniStream opens the next locally initiated unidirectional stream.
+// A server can open streams with 1-RTT write keys before it receives Finished.
 func (c *Conn) OpenUniStream() (uint64, error) {
-	if !c.ready || c.close.state != Active {
+	if c.close.state != Active || !c.ready && (!c.server || !c.CanSend1RTT()) {
 		return 0, ErrStream
 	}
 	if c.nextUni >= c.peerUni {

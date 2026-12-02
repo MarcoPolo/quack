@@ -11,12 +11,17 @@ import (
 )
 
 func TestEarlyRequests(t *testing.T) {
-	for _, reduceSettings := range []bool{false, true} {
-		name := "accept"
-		if reduceSettings {
-			name = "reduced_settings"
-		}
-		t.Run(name, func(t *testing.T) {
+	for _, tc := range []struct {
+		name                             string
+		reduceSettings, restart, noEarly bool
+	}{
+		{name: "accept"},
+		{name: "reduced settings", reduceSettings: true},
+		{name: "unknown ticket key after restart", restart: true},
+		{name: "resume without early data", noEarly: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			acceptEarly := !tc.reduceSettings && !tc.restart && !tc.noEarly
 			clientTLS, serverTLS, err := testutil.TLS()
 			if err != nil {
 				t.Fatal(err)
@@ -81,14 +86,20 @@ func TestEarlyRequests(t *testing.T) {
 				}
 			}
 
-			if reduceSettings {
+			if tc.reduceSettings {
 				serverCfg.MaxDatagramFrameSize = 0
 				serverCfg.SessionSettings = nil
 				ConfigureServerSessions(&serverCfg)
 			}
+			if tc.restart {
+				serverCfg.TLS = serverTLS.Clone()
+				serverCfg.TLS.SetSessionTicketKeys([][32]byte{{2}})
+				serverCfg.EarlyDataReplayCache = new(quic.EarlyDataReplayCache)
+			}
+			clientCfg.AllowEarlyData = !tc.noEarly
 			client = newClient()
-			if !client.EarlyReady() {
-				t.Fatal("missing ticket permitting 0-RTT")
+			if client.EarlyReady() == tc.noEarly {
+				t.Fatalf("unexpected client 0-RTT readiness: %t", client.EarlyReady())
 			}
 			const path = "/?utm_source=savearoundtrip"
 			queue := func(method string, fin bool, body []byte) uint64 {
@@ -107,11 +118,14 @@ func TestEarlyRequests(t *testing.T) {
 				}
 				return id
 			}
-			get := queue("GET", true, nil)
-			post := queue("POST", true, []byte("upload"))
-			datagram := queue(datagramMethod, false, nil)
+			var get, post, datagram uint64
+			if !tc.noEarly {
+				get = queue("GET", true, nil)
+				post = queue("POST", true, []byte("upload"))
+				datagram = queue(datagramMethod, false, nil)
+			}
 			server = startServer(client, serverCfg)
-			if server.Ready() || server.AcceptingEarlyData() == reduceSettings || server.SessionInfo().EarlyData == reduceSettings {
+			if server.Ready() || server.AcceptingEarlyData() != acceptEarly || server.SessionInfo().EarlyData != acceptEarly || server.EarlyDataAccepted() != acceptEarly {
 				t.Fatalf("before Finished: ready=%t, accepting=%t, session=%+v", server.Ready(), server.AcceptingEarlyData(), server.SessionInfo())
 			}
 			var requests []Request
@@ -127,10 +141,17 @@ func TestEarlyRequests(t *testing.T) {
 				}
 			}
 			step()
-			if r.session.nextLocal != 0 {
-				t.Fatal("opened a control stream before Finished")
+			if r.session.nextLocal != 3 {
+				t.Fatal("missing server critical streams before client Finished")
 			}
 			receive(client, send(server))
+			var cl Client
+			if err := cl.Step(client); err != nil {
+				t.Fatal(err)
+			}
+			if server.Confirmed() || !cl.session.settings || cl.session.peerCritical != [3]bool{true, true, true} {
+				t.Fatal("client did not receive server SETTINGS and QPACK streams before sending Finished")
+			}
 			check := func(id uint64, want int) {
 				t.Helper()
 				var resp Response
@@ -140,7 +161,7 @@ func TestEarlyRequests(t *testing.T) {
 					t.Fatalf("stream %d: status=%d, FIN=%t, err=%v, want %d", id, resp.Status(), fin, err, want)
 				}
 			}
-			if !reduceSettings {
+			if acceptEarly {
 				// No client packets have reached the server since its Initial flight.
 				if len(requests) != 1 || requests[0].Path != path || !requests[0].EarlyData {
 					t.Fatalf("requests before Finished: %+v", requests)
@@ -149,11 +170,26 @@ func TestEarlyRequests(t *testing.T) {
 				check(post, 425)
 				check(datagram, 425)
 			} else if len(requests) != 0 {
-				t.Fatalf("handled requests despite reduced settings: %+v", requests)
+				t.Fatalf("handled requests before handshake despite 0-RTT rejection or no offer: %+v", requests)
 			}
 			receive(server, send(client))
-			if !server.Ready() || !server.SessionInfo().Resumed {
-				t.Fatalf("handshake did not resume: %+v", server.SessionInfo())
+			if !server.Ready() || server.SessionInfo().Resumed == tc.restart {
+				t.Fatalf("unexpected handshake outcome: %+v", server.SessionInfo())
+			}
+			if tc.restart {
+				for range 100 {
+					step()
+					receive(client, send(server))
+					receive(server, send(client))
+					if len(requests) >= 2 {
+						break
+					}
+				}
+				if len(requests) != 2 || requests[0].EarlyData || requests[1].EarlyData {
+					t.Fatalf("replayed requests after restart: %+v", requests)
+				}
+				check(get, 200)
+				check(post, 200)
 			}
 			more := queue("GET", true, nil)
 			receive(server, send(client))

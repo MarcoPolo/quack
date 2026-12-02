@@ -240,3 +240,53 @@ func TestMalformedHTTPDatagram(t *testing.T) {
 		}
 	}
 }
+
+func TestServerDatagramSettingsDirection(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		clientTP, serverTP uint64
+		id, value          uint64
+		want               error
+	}{
+		{"server alone advertises", 0, 65535, settingsH3Datagram, 0, nil},
+		{"client alone advertises", 65535, 0, settingsH3Datagram, 1, nil},
+		{"client missing parameter", 0, 65535, settingsH3Datagram, 1, settingsError},
+		{"legacy client setting", 0, 65535, 0xffd277, 1, nil},
+		{"client extended CONNECT", 0, 65535, 0x08, 1, nil},
+		{"unknown client setting", 0, 65535, 0x1fa, 42, nil},
+		{"GREASE client setting", 0, 65535, 0x1f*9 + 0x21, 42, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client, server, exchange := newSessionPair(t, tc.clientTP, tc.serverTP)
+			for range 100 {
+				if server.Ready() {
+					break
+				}
+				exchange()
+			}
+			id, err := client.OpenUniStream()
+			if err != nil {
+				t.Fatal(err)
+			}
+			b := appendFrame([]byte{controlStream}, settingsFrame, appendVarint(appendVarint(nil, tc.id), tc.value))
+			if _, err := client.Write(id, b, false); err != nil {
+				t.Fatal(err)
+			}
+			var r Responder
+			defer r.Close()
+			for range 100 {
+				exchange()
+				err = r.Step(server)
+				if err != nil || r.session.settings {
+					break
+				}
+			}
+			if err != tc.want || !r.session.settings {
+				t.Fatalf("server settings=%t, err=%v, want %v", r.session.settings, err, tc.want)
+			}
+			if datagrams := tc.id == settingsH3Datagram && tc.value == 1; r.session.peerDatagrams != datagrams {
+				t.Fatalf("peerDatagrams=%t, want %t", r.session.peerDatagrams, datagrams)
+			}
+		})
+	}
+}

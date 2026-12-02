@@ -12,7 +12,7 @@ const (
 
 type incomingUni struct {
 	typ           uint64
-	prefix        [8]byte
+	prefix        [10]byte
 	n             int
 	known         bool
 	capacityBytes int
@@ -52,7 +52,7 @@ func criticalIndex(typ uint64) int {
 }
 
 func (s *session) step(c *quic.Conn) error {
-	if !c.Ready() || c.State() != quic.Active {
+	if c.State() != quic.Active || !c.Ready() && (!s.server || !c.CanSend1RTT()) {
 		return nil
 	}
 	streamTypes := [...]byte{controlStream, encoderStream, decoderStream}
@@ -81,6 +81,11 @@ func (s *session) step(c *quic.Conn) error {
 		if _, _, sending := c.StreamReset(id); sending || !c.StreamOpen(id) {
 			return closedCriticalStream
 		}
+	}
+	// A server can send SETTINGS at 0.5-RTT. Defer interpreting peer
+	// control and QPACK streams until the handshake completes.
+	if !c.Ready() {
+		return nil
 	}
 	peerUni := uint64(3)
 	if s.server {
@@ -138,7 +143,7 @@ func (s *session) readUni(u *incomingUni, b []byte, fin bool) error {
 		if n == 0 {
 			continue
 		}
-		u.typ, u.known = typ, true
+		u.typ, u.known, u.n = typ, true, 0
 		if index := criticalIndex(typ); index >= 0 {
 			if s.peerCritical[index] {
 				return streamCreationError
@@ -158,9 +163,7 @@ func (s *session) readUni(u *incomingUni, b []byte, fin bool) error {
 	case encoderStream:
 		return u.readEncoder(b)
 	case decoderStream:
-		if len(b) != 0 {
-			return qpackDecoderStreamError
-		}
+		return u.readDecoder(b)
 	}
 	return nil
 }
@@ -182,6 +185,39 @@ func (u *incomingUni) readEncoder(b []byte) error {
 			u.capacityBytes = 9
 		default:
 			return qpackEncoderStreamError
+		}
+	}
+	return nil
+}
+
+func (u *incomingUni) readDecoder(b []byte) error {
+	for _, next := range b {
+		if u.n == 0 && next&0xc0 == 0 {
+			// No inserts were sent. Both zero and positive increments are invalid.
+			return qpackDecoderStreamError
+		}
+		u.prefix[u.n] = next
+		u.n++
+		prefix := uint(7) // Section Acknowledgment.
+		if u.prefix[0]&0x80 == 0 {
+			prefix = 6 // Stream Cancellation.
+		}
+		mask := byte(1<<prefix - 1)
+		if u.n == 1 {
+			if next&mask != mask {
+				u.n = 0
+			}
+			continue
+		}
+		if next&0x80 == 0 {
+			r := fieldReader{b: u.prefix[:u.n]}
+			if id := r.integer(prefix); r.bad || id >= 1<<62 {
+				return qpackDecoderStreamError
+			}
+			// A static-only encoder has no references to release.
+			u.n = 0
+		} else if u.n == len(u.prefix) {
+			return qpackDecoderStreamError
 		}
 	}
 	return nil
