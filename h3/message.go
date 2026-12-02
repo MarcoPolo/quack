@@ -8,10 +8,10 @@ import (
 
 type message struct {
 	frames                       frameReader
-	request                      bool
+	request, acceptRequestBody   bool
 	frameType                    uint64
 	metadata                     []byte
-	path, method                 string
+	path, method, authority      string
 	status                       int
 	headers, trailers, hasLength bool
 	body, length                 uint64
@@ -31,7 +31,7 @@ func (m *message) begin(typ, length uint64) error {
 		if !m.headers || m.trailers {
 			return frameUnexpected
 		}
-		if m.request && length != 0 {
+		if m.request && !m.acceptRequestBody && length != 0 {
 			return messageError
 		}
 		if m.hasLength && length > m.length-m.body {
@@ -140,7 +140,7 @@ func (m *message) decodeHeaders() error {
 		return nil
 	}
 	if m.request {
-		m.path, m.method = pseudo[":path"], pseudo[":method"]
+		m.path, m.method, m.authority = pseudo[":path"], pseudo[":method"], pseudo[":authority"]
 		if len(pseudo) != 4 || !strings.HasPrefix(m.path, "/") || !validToken(m.method) || pseudo[":scheme"] != "https" || strings.ContainsAny(pseudo[":authority"], " /?#@\t") || pseudo[":authority"] == "" {
 			return messageError
 		}

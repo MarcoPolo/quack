@@ -26,6 +26,22 @@ The server negotiates HTTP/3 or HQ. The client defaults to HQ. Pass `-h3` to dow
 
 Use `-out-dir` with several URLs at the same origin to download on separate streams of one connection. `-small-window` exercises receive-credit replenishment during the transfer. Path MTU discovery starts at a 1,200-byte UDP payload after handshake confirmation. Use `-max-udp-payload` to change the local cap or `-path-udp-payload` to override the route ceiling.
 
+## Serve an HTTP/3 webpage
+
+Start the demo and fetch its page from another terminal.
+
+```sh
+go run ./cmd/h3web -addr 127.0.0.1:4433
+go run ./cmd/quicclient -h3 -insecure https://127.0.0.1:4433/
+```
+
+Use `-dir ./www` to serve static files and directory indexes from a local
+directory. Supply both `-cert cert.pem` and `-key key.pem` to use a PEM key
+pair. Otherwise the demo generates a localhost certificate in memory and
+logs its SHA-256 fingerprint in lowercase hex. The example uses `-insecure`
+for that local certificate. With a certificate you trust, omit `-insecure`
+and use `-ca` if the signing CA is outside your system trust store.
+
 ## Verify
 
 ```sh

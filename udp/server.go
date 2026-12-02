@@ -22,6 +22,17 @@ func Serve(ctx context.Context, sock net.PacketConn, cfg quic.Config, files fs.F
 	return ServeWithEvents(ctx, sock, cfg, files, nil)
 }
 
+// ServeHTTP3 runs an HTTP/3-only listener until ctx is canceled or the
+// socket fails. The caller owns the socket.
+func ServeHTTP3(ctx context.Context, sock net.PacketConn, cfg quic.Config, handler h3.Handler) error {
+	if cfg.TLS == nil || handler == nil {
+		return errors.New("HTTP/3 requires a TLS configuration and handler")
+	}
+	cfg.TLS = cfg.TLS.Clone()
+	cfg.TLS.NextProtos = []string{h3.ALPN}
+	return serve(ctx, sock, cfg, nil, 64, nil, false, nil, handler)
+}
+
 // ServerEvent describes a change in the observed connection state.
 type ServerEvent struct {
 	Socket                SocketCapabilities
@@ -43,7 +54,7 @@ type ServerEvent struct {
 }
 
 func ServeWithEvents(ctx context.Context, sock net.PacketConn, cfg quic.Config, files fs.FS, report func(ServerEvent)) error {
-	return serve(ctx, sock, cfg, files, 64, nil, false, report)
+	return serve(ctx, sock, cfg, files, 64, nil, false, report, nil)
 }
 
 // ServeOne is the single-transfer entry point for the CLI's -once mode and benchmarks.
@@ -54,10 +65,10 @@ func ServeOne(ctx context.Context, sock net.PacketConn, tlsConfig *tls.Config, f
 
 // ServeOneWithConfig serves one connection with explicit transport settings.
 func ServeOneWithConfig(ctx context.Context, sock net.PacketConn, cfg quic.Config, files fs.FS, obs Observer, report func(ServerEvent)) error {
-	return serve(ctx, sock, cfg, files, 1, obs, true, report)
+	return serve(ctx, sock, cfg, files, 1, obs, true, report, nil)
 }
 
-func serve(ctx context.Context, sock net.PacketConn, cfg quic.Config, files fs.FS, capacity int, obs Observer, once bool, report func(ServerEvent)) error {
+func serve(ctx context.Context, sock net.PacketConn, cfg quic.Config, files fs.FS, capacity int, obs Observer, once bool, report func(ServerEvent), handler h3.Handler) error {
 	if cfg.TLS != nil && slices.Contains(cfg.TLS.NextProtos, h3.ALPN) && cfg.MaxDatagramFrameSize == 0 {
 		cfg.MaxDatagramFrameSize = 65535
 	}
@@ -151,11 +162,14 @@ func serve(ctx context.Context, sock net.PacketConn, cfg quic.Config, files fs.F
 			if c.State() == quic.Active && c.Ready() {
 				if r == nil {
 					if c.NegotiatedProtocol() == h3.ALPN {
-						r = &h3.Responder{Files: files}
+						r = &h3.Responder{Files: files, Handler: handler}
 					} else {
 						r = &hq.Responder{Files: files}
 					}
 					entry.responder = r
+				}
+				if http3, ok := r.(*h3.Responder); ok && handler != nil {
+					http3.RemoteAddr = endpoint.PeerAddress(c)
 				}
 				if err := r.Step(c); err != nil {
 					r.Close()
