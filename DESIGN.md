@@ -52,6 +52,7 @@ const (
 )
 type PeerClose struct {
     Code uint64
+    Frame uint64
     Application bool
     Reason string
 }
@@ -75,6 +76,7 @@ func (c *Conn) SessionInfo() SessionInfo
 func (c *Conn) UpdateKeys() (bool, error)
 func (c *Conn) KeyUpdateConfirmed() bool
 func (c *Conn) Ready() bool
+func (c *Conn) CanSend1RTT() bool
 func (c *Conn) Confirmed() bool
 func (c *Conn) Pending() bool
 func (c *Conn) State() State
@@ -106,7 +108,7 @@ func (e *Endpoint) Close()
 - Give every `Send` entry separate backing storage with capacity at least the configured maximum UDP payload. The first returned entries contain complete datagrams and, for the endpoint, their destination addresses. The caller can reuse their buffers once I/O has consumed them. The transport accounts for each packet as sent at the supplied time. Recovery handles subsequent loss.
 - After receive, stream writes, or a deadline, drain `Send` until it returns a short or empty batch. The endpoint gives each active slot a turn, with a rotating start index and up to 32 packets per connection per sweep. The socket adapter uses 32-entry batches.
 - `Write` copies the entire accepted input and can commit the final offset. The caller can use `WriteCapacity` to size the write and reuse its slice immediately. `Read` copies contiguous bytes into caller storage and advances flow control. Retain FIN in application state once observed. The slot can be retired during that read or during a later ACK.
-- `Ready` reports completion of TLS and installation of application keys. `Confirmed` reports server confirmation or receipt of HANDSHAKE_DONE on the client. `Pending` includes outstanding packets, queued retransmissions, and pending frames. It is useful for observing completion and can stay true while awaiting peer credit or ACKs.
+- `Ready` reports completion of TLS and installation of application keys. `CanSend1RTT` reports application write keys, which servers receive after sending their TLS Finished. `Confirmed` reports server confirmation or receipt of HANDSHAKE_DONE on the client. `Pending` includes outstanding packets, queued retransmissions, and pending frames. It is useful for observing completion and can stay true while awaiting peer credit or ACKs.
 - `Endpoint.Connections` lets the caller poll accepted connections and drive their streams. Use `Endpoint` for packet I/O and timer dispatch on those connections. After `Closed`, the endpoint removes the slot at the next timeout pass. `Close` immediately releases wire state and the TLS driver. Use `CloseWithError` and continue driving the connection to send a close frame and honor the closing period.
 
 ### Routing and paths

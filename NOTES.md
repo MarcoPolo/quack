@@ -10,4 +10,6 @@
 - HQ now streams files through reusable 1 MiB per-direction rings by default. Incremental MAX_STREAM_DATA and MAX_DATA updates support files larger than either window. The allocation test sends enough data to wrap both rings while exercising loss and retransmission.
 - The Docker endpoint supports `multiconnect` for sequential single-request connections and honors `SSLKEYLOGFILE` in both roles. Server-side NAT rebinding validates the new path and resets recovery estimates when the client's IP changes.
 - PTO probes now rotate among outstanding packets. The official corruption trace showed repeated probes of the first TLS fragment while the second fragment waited for ACK-driven loss detection.
-- ECN, active migration, preferred addresses, and stateless reset remain future work. HTTP/3 is outside the HQ project scope.
+- ECN, active migration, and preferred addresses remain future work. HTTP/3 is outside the HQ project scope.
+
+- Added stateless resets across restarts, earlier HTTP/3 SETTINGS, and close diagnostics for h3web. See [Safari / Apple clients](INTEROP.md#safari--apple-clients).

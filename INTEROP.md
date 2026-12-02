@@ -248,6 +248,42 @@ Box verification at `5442b43` passed gofmt, `go vet ./...`, uncached `go test -c
 
 A manual loopback cross-test against quic-go v0.65.0 HTTP Datagrams (`EnableDatagrams`, method `DATAGRAM`, `SETTINGS_H3_DATAGRAM`, 200, payload echo) passed in both directions. m-quic server vs quic-go client took 0.03s, and quic-go server vs m-quic client took 0.20s. The throwaway test was not committed. The log is at `/workspace/quic-logs/dgram-xcheck-quicgo.txt`.
 
+## Safari / Apple clients
+
+- h3web persists the stateless reset key alongside persistent TLS ticket keys.
+  An endpoint with the same key can reset a stale connection immediately on
+  its next eligible 1-RTT packet. The close log records ALPN, handshake status,
+  resumption, 0-RTT acceptance, request count, and termination cause.
+- HTTP/3 tests cover unknown and GREASE frames, unidirectional streams and
+  SETTINGS, both PRIORITY_UPDATE types, and the `priority` header. Extended
+  CONNECT and legacy DATAGRAM setting IDs are tolerated. HTTP Datagram
+  negotiation uses `SETTINGS_H3_DATAGRAM` (0x33), with the transport capability
+  check applied to the peer that advertises it. Zero-capacity QPACK accepts
+  Set Dynamic Table Capacity 0 and ignores Section Acknowledgment and Stream
+  Cancellation. Insert Count Increment remains an error.
+- The server queues SETTINGS and QPACK streams with its 1-RTT write keys
+  after its Finished. The first-flight tests cover both full and resumed TLS.
+  Early request handling retains its existing 0-RTT policy. A ticket encrypted
+  with an unknown key triggers a full handshake and 1-RTT request replay.
+  Resumption with no 0-RTT offer also serves requests.
+- QUIC tests cover fragmented X25519MLKEM768 ClientHello, coalesced Initial
+  and 0-RTT, client CID lengths 0–20, unknown and GREASE transport parameters
+  (including `grease_quic_bit`, `min_ack_delay`, and `version_information`
+  with v2 disabled), client key update, passive rebinding with
+  `disable_active_migration`, PATH_CHALLENGE, padded PING, and the peer UDP
+  payload and validated PLPMTU limits. Only discovery probes can exceed the
+  current PLPMTU. The zero-length CID works for alternate-path probes.
+- A local packetization measurement on 2026-12-02 used the four certificates
+  in the quic.marcopolo.io ECDSA chain (3,383 DER bytes total) and a
+  same-curve test signer. A single 1,200-byte X25519 Initial allowed 3,557
+  server bytes before the 3,600-byte amplification limit. A client ACK
+  flight was needed before the server sent the remaining 1,626 bytes,
+  including the HTTP/3 streams. Two padded Initials carrying the
+  X25519MLKEM768 ClientHello raised the budget to 7,200 bytes, which fit
+  the measured 6,372-byte server flight including SETTINGS.
+- Verification used in-memory and loopback peers. Live Safari via iCloud
+  Private Relay remains unverified.
+
 ## Known failures
 
 ### verify6 at `3f2d754`
