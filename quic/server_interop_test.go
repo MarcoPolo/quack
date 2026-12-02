@@ -164,3 +164,34 @@ func TestServerRespectsPeerPayloadAndPLPMTU(t *testing.T) {
 		}
 	}
 }
+
+func TestServerSendsApplicationFlightWithRemainingAmplificationCredit(t *testing.T) {
+	client, server := featureConfigs(t)
+	p := newFeaturePair(t, client, server)
+	p.sendClient()
+	for p.server = range p.endpoint.Connections() {
+	}
+	c := p.server
+	if c == nil || c.Ready() || !c.CanSend1RTT() || c.validated {
+		t.Fatal("expected an unvalidated server with application write keys")
+	}
+	p.prepare()
+	c.Send(p.now, p.packets[:])
+	if c.spaces[1].hasPendingCrypto() {
+		t.Fatal("expected the handshake flight to fit")
+	}
+	id, err := c.OpenUniStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Write(id, []byte("server application settings"), false); err != nil {
+		t.Fatal(err)
+	}
+	const credit = 256
+	c.sentBytes = 3*c.receivedBytes - credit
+	p.prepare()
+	if n := c.Send(p.now, p.packets[:]); n != 1 || len(p.packets[0].Data) > credit ||
+		p.packets[0].Data[0]&0x80 != 0 || c.sentBytes > 3*c.receivedBytes {
+		t.Fatalf("sent %d packets, first length %d, with %d bytes of remaining credit", n, len(p.packets[0].Data), credit)
+	}
+}

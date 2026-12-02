@@ -410,7 +410,13 @@ func (c *Conn) sendBatch(out []Datagram, limit int) int {
 			}
 		}
 		if !canSendDatagram {
-			return j
+			n := c.sendWithRemainingAmplificationCredit(out[j].Data, limit)
+			if n == 0 {
+				return j
+			}
+			out[j].Data = out[j].Data[:n]
+			c.sentBytes += n
+			continue
 		}
 		written := false
 		wasActive := c.close.state == Active
@@ -438,6 +444,22 @@ func (c *Conn) sendBatch(out []Datagram, limit int) int {
 		c.pacingBlocked = true
 	}
 	return len(out)
+}
+
+// Send small application packets, such as HTTP/3 SETTINGS, once all of
+// the server's TLS flight has been sent. Keep enough room for an ACK and
+// a stream frame, and leave any outstanding handshake probes first in line.
+func (c *Conn) sendWithRemainingAmplificationCredit(b []byte, limit int) int {
+	if !c.server || c.validated || cap(b) < limit || !c.CanSend1RTT() ||
+		c.spaces[0].hasPendingCrypto() || c.spaces[1].hasPendingCrypto() || c.probes[0] != 0 || c.probes[1] != 0 {
+		return 0
+	}
+	credit := 3*c.receivedBytes - c.sentBytes
+	const headerAndTag = 1 + 4 + 16 // Excludes the destination connection ID.
+	if credit < headerAndTag+c.remoteLen+maxAckSize+minProbeFrameSpace {
+		return 0
+	}
+	return c.sendPacket(2, b[:0:credit], false, nil, false, 0)
 }
 
 const minProbeFrameSpace = 20
