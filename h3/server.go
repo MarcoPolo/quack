@@ -338,6 +338,20 @@ func (r *Responder) Complete() bool {
 	return true
 }
 
+// ResponsesAcknowledged reports whether all served responses have finished
+// and the peer has acknowledged their stream writes.
+func (r *Responder) ResponsesAcknowledged(c *quic.Conn) bool {
+	if !r.Complete() {
+		return false
+	}
+	for id := range r.requests {
+		if c.StreamWritePending(id) {
+			return false
+		}
+	}
+	return true
+}
+
 // StartClose queues GOAWAY. RFC 9114 gives its stream ID an exclusive bound.
 func (r *Responder) StartClose(c *quic.Conn) (bool, error) {
 	return r.session.startClose(c, r.nextUnaccepted)

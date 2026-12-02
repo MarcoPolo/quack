@@ -126,15 +126,41 @@ func TestHTTP3ApplicationClose(t *testing.T) {
 }
 
 func TestHTTP3ServeOneClose(t *testing.T) {
+	t.Run("normal path", func(t *testing.T) {
+		testHTTP3ServeOneClose(t, loopback(t))
+	})
+	t.Run("lost PMTU probes", func(t *testing.T) {
+		server := &baseMTUSocket{PacketConn: loopback(t)}
+		testHTTP3ServeOneClose(t, server)
+		if server.dropped == 0 {
+			t.Fatal("no PMTU probes were dropped")
+		}
+	})
+}
+
+type baseMTUSocket struct {
+	net.PacketConn
+	dropped int
+}
+
+func (s *baseMTUSocket) WriteTo(p []byte, addr net.Addr) (int, error) {
+	if len(p) > 1200 {
+		s.dropped++
+		return len(p), nil
+	}
+	return s.PacketConn.WriteTo(p, addr)
+}
+
+func testHTTP3ServeOneClose(t *testing.T, server net.PacketConn) {
+	t.Helper()
 	clientTLS, serverTLS, err := testutil.TLS()
 	if err != nil {
 		t.Fatal(err)
 	}
 	clientTLS.NextProtos = []string{h3.ALPN}
 	serverTLS.NextProtos = []string{h3.ALPN, hq.ALPN}
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer cancel()
-	server := loopback(t)
 	served := make(chan error, 1)
 	go func() {
 		served <- udp.ServeOne(ctx, server, serverTLS, fstest.MapFS{"file": {Data: []byte("body")}}, nil)

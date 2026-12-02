@@ -1031,11 +1031,17 @@ func (c *Conn) StreamBytesSent(id uint64) uint64 {
 	return 0
 }
 
-// StreamWritePending reports whether the stream has buffered bytes that the
-// peer has not yet acknowledged.
+// StreamWritePending reports whether the stream's data, FIN or RESET_STREAM
+// still needs to be sent or acknowledged.
 func (c *Conn) StreamWritePending(id uint64) bool {
 	s := c.streamFor(id)
-	return s != nil && s.acked.contiguous() < s.write
+	if s == nil || !c.canWrite(id) {
+		return false
+	}
+	if s.sendReset != resetNone {
+		return s.sendReset != resetAcked
+	}
+	return s.acked.contiguous() < s.write || s.finish && !s.finAcked
 }
 
 // WriteCapacity reports how many bytes Write can currently buffer on id.

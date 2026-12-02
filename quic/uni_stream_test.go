@@ -78,3 +78,23 @@ func TestUniStreamFrameDirections(t *testing.T) {
 		t.Fatalf("STOP_SENDING from sender: %v", err)
 	}
 }
+
+func TestStreamWritePendingIncludesFIN(t *testing.T) {
+	p := newCorePair(t, false, DatagramSize, DatagramSize)
+	id := openResetTestStream(t, p.client)
+	writeResetTestStream(t, p.client, id, "request", false)
+	p.exchange()
+	if p.client.StreamWritePending(id) {
+		t.Fatal("acknowledged bytes are still pending")
+	}
+	if _, err := p.client.Write(id, nil, true); err != nil {
+		t.Fatal(err)
+	}
+	if !p.client.StreamWritePending(id) {
+		t.Fatal("unacknowledged FIN is missing from pending writes")
+	}
+	p.exchange()
+	if p.client.StreamWritePending(id) {
+		t.Fatal("acknowledged FIN is still pending")
+	}
+}

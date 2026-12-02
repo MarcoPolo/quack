@@ -250,7 +250,7 @@ func serve(ctx context.Context, sock net.PacketConn, cfg quic.Config, files fs.F
 				case useH3 && entry.goawayQueued && http3.GoawayAcknowledged(c):
 					c.CloseWithError(now, h3.NoError, "")
 					closing = true
-				case useH3 && !entry.goawayQueued && !c.Pending():
+				case useH3 && !entry.goawayQueued && http3.ResponsesAcknowledged(c):
 					entry.goawayQueued, err = http3.StartClose(c)
 					if err != nil {
 						return err
