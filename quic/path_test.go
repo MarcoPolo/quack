@@ -206,3 +206,41 @@ func TestEarlyPathFrames(t *testing.T) {
 		}
 	}
 }
+
+func TestZeroLengthPeerCIDPathChallenge(t *testing.T) {
+	p := newCorePair(t, true, DatagramSize, DatagramSize)
+	p.server.remoteLen = 0
+	p.server.peerCIDs = peerCIDState{}
+	offPath := netip.AddrPortFrom(p.peer.Addr(), p.peer.Port()+1)
+	frame := make([]byte, minInitialSize-1-endpointCIDLen-4-16)
+	copy(frame, []byte{pathChallengeType, 1, 2, 3, 4, 5, 6, 7, 8})
+	packet := streamControlPacket(p.now, p.client, frame)
+	p.endpoint.Receive(p.now, []AddressedDatagram{{Datagram: packet, Addr: offPath}})
+	p.prepare()
+	sent := p.endpoint.Send(p.now, p.addressed[:])
+	found := false
+	for _, d := range p.addressed[:sent] {
+		if d.Addr != offPath {
+			continue
+		}
+		data := openShortTestPacket(t, &p.server.spaces[2].tx, 0, d.Datagram)
+		if len(d.Data) != minInitialSize || len(data) < pathFrameLen || data[0] != pathResponseType ||
+			!bytes.Equal(data[1:pathFrameLen], frame[1:pathFrameLen]) {
+			t.Fatal("alternate-path response did not echo the challenge")
+		}
+		for _, b := range data[pathFrameLen:] {
+			if b != 0 {
+				t.Fatal("alternate-path response carried a non-padding frame")
+			}
+		}
+		found = true
+	}
+	if !found || p.endpoint.PeerAddress(p.server) != p.peer {
+		t.Fatal("challenge did not receive a response on its path without changing the active path")
+	}
+	old := migrateTestPath(p)
+	p.client.localLen = 0 // Decode the previous-path probe without a DCID.
+	if previousPathChallenge(p, old) == nil {
+		t.Fatal("no PATH_CHALLENGE sent to the previous path with a zero-length CID")
+	}
+}

@@ -202,7 +202,7 @@ func (c *Conn) sendPath(out *Datagram) bool {
 	// Probe the formerly validated path first, using its own amplification
 	// status and a probing-only packet so it cannot redirect the peer.
 	if prev := &p.previous; prev.addr.IsValid() && !prev.sent && c.now < prev.expires && cap(out.Data) >= minInitialSize {
-		if cid := c.peerCIDs.alternatePathCID(prev.addr); cid != nil {
+		if cid := c.probingPeerCID(prev.addr); cid != nil {
 			token, n := c.sendPathChallenge(out, prev.addr, minInitialSize, cid)
 			if n != 0 {
 				prev.token, prev.sent = token, true
@@ -250,11 +250,20 @@ func (c *Conn) sendPathChallenge(out *Datagram, addr netip.AddrPort, budget int,
 	return binary.BigEndian.Uint64(frame[1:]), n
 }
 
+// A peer that chose a zero-length CID uses it on every path. A non-nil
+// pointer still tells the sender to keep the probe off the active path.
+func (c *Conn) probingPeerCID(addr netip.AddrPort) *peerCID {
+	if c.remoteLen == 0 {
+		return &c.peerCIDs.active[0]
+	}
+	return c.peerCIDs.alternatePathCID(addr)
+}
+
 func (c *Conn) sendPathResponses(out *Datagram) bool {
 	p := &c.path
 	var cid *peerCID
 	for len(p.responses) != 0 && p.responses[0].addr != p.peer {
-		cid = c.peerCIDs.alternatePathCID(p.responses[0].addr)
+		cid = c.probingPeerCID(p.responses[0].addr)
 		if cid != nil {
 			break
 		}

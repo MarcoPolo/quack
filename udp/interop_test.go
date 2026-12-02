@@ -297,3 +297,64 @@ func TestServeMultiplexing(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// quic-go uses this generator even for a zero-length client CID.
+type testCIDLength int
+
+func (length testCIDLength) ConnectionIDLen() int { return int(length) }
+
+func (length testCIDLength) GenerateConnectionID() (qgo.ConnectionID, error) {
+	var id [20]byte
+	b := id[:length]
+	_, err := rand.Read(b)
+	return qgo.ConnectionIDFromBytes(b), err
+}
+
+func TestServerClientCIDLengths(t *testing.T) {
+	clientTLS, serverTLS, err := testutil.TLS()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	sock := loopback(t)
+	const payload = "response"
+	served := make(chan error, 1)
+	go func() {
+		cfg := quic.Config{TLS: serverTLS, Random: rand.Reader}
+		served <- udp.Serve(ctx, sock, cfg, fstest.MapFS{"file": {Data: []byte(payload)}})
+	}()
+	defer func() {
+		cancel()
+		if err := <-served; !errors.Is(err, context.Canceled) {
+			t.Error(err)
+		}
+	}()
+
+	for length := range 21 {
+		t.Run(fmt.Sprint(length), func(t *testing.T) {
+			transport := &qgo.Transport{Conn: loopback(t), ConnectionIDGenerator: testCIDLength(length)}
+			defer transport.Close()
+			c, err := transport.Dial(ctx, sock.LocalAddr(), clientTLS, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.CloseWithError(0, "")
+			s, err := c.OpenStreamSync(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := s.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := io.WriteString(s, "GET /file\r\n"); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if got, err := io.ReadAll(s); err != nil || string(got) != payload {
+				t.Fatalf("response %q, err=%v", got, err)
+			}
+		})
+	}
+}
