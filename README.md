@@ -26,21 +26,42 @@ The server negotiates HTTP/3 or HQ. The client defaults to HQ. Pass `-h3` to dow
 
 Use `-out-dir` with several URLs at the same origin to download on separate streams of one connection. `-small-window` exercises receive-credit replenishment during the transfer. Path MTU discovery starts at a 1,200-byte UDP payload after handshake confirmation. Use `-max-udp-payload` to change the local cap or `-path-udp-payload` to override the route ceiling.
 
-## Serve an HTTP/3 webpage
+## Serve m-quic over HTTP/3 and HTTPS
 
-Start the demo and fetch its page from another terminal.
+Start the local demo on TCP and UDP port 4433. Plain HTTP is off by default.
 
 ```sh
 go run ./cmd/h3web -addr 127.0.0.1:4433
+curl -k --http3-only https://127.0.0.1:4433/
 go run ./cmd/quicclient -h3 -insecure https://127.0.0.1:4433/
 ```
 
-Use `-dir ./www` to serve static files and directory indexes from a local
-directory. Supply both `-cert cert.pem` and `-key key.pem` to use a PEM key
-pair. Otherwise the demo generates a localhost certificate in memory and
-logs its SHA-256 fingerprint in lowercase hex. The example uses `-insecure`
-for that local certificate. With a certificate you trust, omit `-insecure`
-and use `-ca` if the signing CA is outside your system trust store.
+For production, point DNS at the server, make TCP ports 80 and 443 and UDP
+port 443 reachable, and run:
+
+```sh
+go run ./cmd/h3web -addr :443 -domain quic.marcopolo.io \
+  -cache /var/lib/h3web/acme -git /srv/git/m-quic.git
+curl --http3 https://quic.marcopolo.io/
+git clone https://quic.marcopolo.io/m-quic.git
+```
+
+With `-domain`, the plain HTTP listener defaults to `:80` and handles ACME
+HTTP-01 challenges alongside HTTPS redirects. Use `-http` to configure that
+listener. The ACME cache defaults to `./acme-cache`. The server logs the
+lowercase SHA-256 fingerprint of its in-memory self-signed certificate and
+uses that certificate while Let's Encrypt issuance runs in the background.
+The issued certificate serves the configured domain. IP access still uses
+the self-signed certificate and works with `curl -k`. Supply both
+`-cert cert.pem` and `-key key.pem` to use an explicit PEM pair in place of
+automatic certificates.
+
+Successful responses advertise HTTP/3 via `Alt-Svc` using the HTTPS port
+(`h3=":443"` in production). TCP HTTPS supports HTTP/2 and HTTP/1.1.
+Use `-dir ./www` to serve static files and directory indexes alongside the
+landing page. The optional bare repo is served read-only over either
+transport using Git dumb HTTP. Run `git --git-dir=/srv/git/m-quic.git
+update-server-info` after updating the repo.
 
 ## Verify
 

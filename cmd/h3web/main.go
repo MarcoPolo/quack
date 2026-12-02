@@ -1,27 +1,29 @@
-// Command h3web serves a demo page or a directory over HTTP/3.
+// Command h3web serves m-quic over HTTP/3 and HTTPS, with optional
+// static files, a read-only Git repository, and ACME certificate management.
+//
+// The local demo listens on TCP and UDP :4433 with a self-signed certificate.
+// In production use -addr :443, -domain quic.marcopolo.io, -cache for ACME
+// storage, and -git for the bare repo. With -domain, TCP :80 handles redirects
+// and HTTP-01 challenges. The self-signed certificate is available immediately
+// while Let's Encrypt issues the domain certificate in the background.
+//
+// Alt-Svc advertises HTTP/3 on the shared HTTPS port. Use curl --http3 or
+// --http3-only to test it, or git clone https://quic.marcopolo.io/m-quic.git
+// to fetch the published repository.
 package main
 
 import (
 	"context"
-	"crypto/ed25519"
 	"crypto/rand"
-	"crypto/sha256"
 	"crypto/tls"
-	"crypto/x509"
 	"errors"
 	"flag"
-	"fmt"
-	"html"
-	"io"
-	"io/fs"
 	"log"
-	"mime"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"os/signal"
-	"path"
 	"strings"
 	"syscall"
 	"time"
@@ -31,148 +33,128 @@ import (
 	"origin.cursor.com/marcopolo/m-quic/udp"
 )
 
+type options struct {
+	addr, httpAddr, cert, key, domain, cache, dir, git string
+}
+
 func main() {
-	addr := flag.String("addr", ":4433", "UDP listen address")
-	certPath := flag.String("cert", "", "PEM certificate file")
-	keyPath := flag.String("key", "", "PEM private key file")
-	dir := flag.String("dir", "", "directory of static files")
+	var opt options
+	flag.StringVar(&opt.addr, "addr", ":4433", "UDP HTTP/3 and TCP HTTPS listen address")
+	flag.StringVar(&opt.httpAddr, "http", "", "HTTP redirect and ACME listener (default :80 with -domain, off otherwise)")
+	flag.StringVar(&opt.cert, "cert", "", "PEM certificate file")
+	flag.StringVar(&opt.key, "key", "", "PEM private key file")
+	flag.StringVar(&opt.domain, "domain", "", "public domain for ACME and clone URL")
+	flag.StringVar(&opt.cache, "cache", "./acme-cache", "ACME certificate cache directory")
+	flag.StringVar(&opt.dir, "dir", "", "directory of static files")
+	flag.StringVar(&opt.git, "git", "", "bare Git repo to serve at /m-quic.git/")
 	flag.Parse()
+	if opt.httpAddr == "" && opt.domain != "" {
+		opt.httpAddr = ":80"
+	}
+
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	if err := run(ctx, *addr, *certPath, *keyPath, *dir); err != nil && !errors.Is(err, context.Canceled) {
+	if err := run(ctx, opt); err != nil && !errors.Is(err, context.Canceled) {
 		log.Fatal(err)
 	}
 }
 
-func run(ctx context.Context, addr, certPath, keyPath, dir string) error {
-	var cert tls.Certificate
-	var err error
-	if certPath == "" || keyPath == "" {
-		cert, err = selfSigned()
-		if err == nil {
-			log.Printf("Self-signed certificate SHA-256 fingerprint (lowercase hex): %x", sha256.Sum256(cert.Certificate[0]))
+func run(ctx context.Context, opt options) error {
+	opt.domain = strings.TrimSuffix(strings.ToLower(opt.domain), ".")
+	app := site{domain: opt.domain}
+	for _, item := range []struct {
+		dir  string
+		root **os.Root
+	}{{opt.dir, &app.static}, {opt.git, &app.git}} {
+		if item.dir != "" {
+			root, err := os.OpenRoot(item.dir)
+			if err != nil {
+				return err
+			}
+			defer root.Close()
+			*item.root = root
 		}
-	} else {
-		cert, err = tls.LoadX509KeyPair(certPath, keyPath)
 	}
+	tcp, err := net.Listen("tcp", opt.addr)
 	if err != nil {
 		return err
 	}
-
-	var root *os.Root
-	if dir != "" {
-		root, err = os.OpenRoot(dir)
-		if err != nil {
-			return err
-		}
-		defer root.Close()
-	}
-	sock, err := net.ListenPacket("udp", addr)
+	defer tcp.Close()
+	_, app.port, _ = net.SplitHostPort(tcp.Addr().String())
+	host, _, _ := net.SplitHostPort(opt.addr)
+	sock, err := net.ListenPacket("udp", net.JoinHostPort(host, app.port))
 	if err != nil {
 		return err
 	}
 	defer sock.Close()
-	log.Printf("Serving HTTP/3 on %s", sock.LocalAddr())
-	return serve(ctx, sock, cert, root)
-}
 
-func serve(ctx context.Context, sock net.PacketConn, cert tls.Certificate, root *os.Root) error {
-	cfg := quic.Config{
-		TLS:      &tls.Config{Certificates: []tls.Certificate{cert}},
-		Random:   rand.Reader,
-		WallTime: time.Now(),
-	}
-	return udp.ServeHTTP3(ctx, sock, cfg, func(req h3.Request) h3.Reply {
-		reply := respond(req, root)
-		log.Printf("%s %q %d %s", req.Method, req.Path, reply.Status, req.RemoteAddr)
-		return reply
-	})
-}
-
-func respond(req h3.Request, root *os.Root) h3.Reply {
-	if req.Method != "GET" && req.Method != "HEAD" {
-		return h3.Reply{Status: 405, Header: http.Header{"Allow": {"GET, HEAD"}}}
-	}
-	target, err := url.ParseRequestURI(req.Path)
+	tlsConfig, manager, err := certificates(opt)
 	if err != nil {
-		return h3.Reply{Status: 404}
+		return err
 	}
-	if root != nil {
-		return staticFile(root, target.Path)
+	https := &http.Server{
+		Handler:                      app,
+		TLSConfig:                    tlsConfig.Clone(),
+		ReadHeaderTimeout:            10 * time.Second,
+		DisableGeneralOptionsHandler: true,
 	}
-	if target.Path != "/" {
-		return h3.Reply{Status: 404}
-	}
-	page := fmt.Sprintf(`<!doctype html>
-<html lang="en">
-<meta charset="utf-8">
-<title>m-quic HTTP/3 demo</title>
-<h1>m-quic HTTP/3 demo</h1>
-<p>Served by m-quic over HTTP/3.</p>
-<p>Path: %s<br>Method: %s<br>Remote address: %s</p>
-</html>
-`, html.EscapeString(req.Path), html.EscapeString(req.Method), req.RemoteAddr)
-	return ok("text/html; charset=utf-8", io.NopCloser(strings.NewReader(page)))
-}
-
-func staticFile(root *os.Root, target string) h3.Reply {
-	missing := h3.Reply{Status: 404}
-	name := strings.TrimPrefix(target, "/")
-	if target == "/" {
-		name = "."
-	} else {
-		name = strings.TrimSuffix(name, "/")
-		if name == "." || !fs.ValidPath(name) || strings.Contains(name, "\\") {
-			return missing
+	var plain *http.Server
+	var plainListener net.Listener
+	if opt.httpAddr != "" {
+		plainListener, err = net.Listen("tcp", opt.httpAddr)
+		if err != nil {
+			return err
 		}
+		defer plainListener.Close()
+		var handler http.Handler = http.HandlerFunc(app.redirect)
+		if manager != nil {
+			handler = manager.HTTPHandler(handler)
+		}
+		plain = &http.Server{Handler: logHTTP(handler), ReadHeaderTimeout: 10 * time.Second}
 	}
-	info, err := root.Stat(name)
-	if err == nil && info.IsDir() {
-		name = path.Join(name, "index.html")
-		info, err = root.Stat(name)
-	} else if strings.HasSuffix(target, "/") {
-		return missing
+
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	if manager != nil {
+		go refreshCertificate(ctx, manager, app.domain)
 	}
-	if err != nil || !info.Mode().IsRegular() {
-		return missing
+	errs := make(chan error, 3)
+	udpDone := make(chan struct{})
+	log.Printf("Serving HTTPS on %s and HTTP/3 on %s", tcp.Addr(), sock.LocalAddr())
+	go func() { errs <- https.ServeTLS(tcp, "", "") }()
+	go func() {
+		defer close(udpDone)
+		errs <- serveHTTP3(ctx, sock, tlsConfig, app)
+	}()
+	if plain != nil {
+		log.Printf("Serving HTTP on %s", plainListener.Addr())
+		go func() { errs <- plain.Serve(plainListener) }()
 	}
-	file, err := root.Open(name)
-	if err != nil {
-		return missing
+
+	select {
+	case err = <-errs:
+	case <-ctx.Done():
+		err = ctx.Err()
 	}
-	info, err = file.Stat()
-	if err != nil || !info.Mode().IsRegular() {
-		file.Close()
-		return missing
+	cancel()
+	shutdown, stop := context.WithTimeout(context.Background(), 5*time.Second)
+	defer stop()
+	if plain != nil {
+		defer plain.Close()
+		plain.Shutdown(shutdown)
 	}
-	contentType := mime.TypeByExtension(path.Ext(name))
-	if contentType == "" {
-		contentType = "application/octet-stream"
-	}
-	return ok(contentType, file)
+	defer https.Close()
+	https.Shutdown(shutdown)
+	// The UDP listener is owned by run. Wait for its handler to stop using the roots.
+	sock.Close()
+	<-udpDone
+	return err
 }
 
-func ok(contentType string, body io.ReadCloser) h3.Reply {
-	return h3.Reply{Status: 200, Header: http.Header{"Content-Type": {contentType}}, Body: body}
-}
-
-func selfSigned() (tls.Certificate, error) {
-	pub, key, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		return tls.Certificate{}, err
-	}
-	now := time.Now()
-	template := &x509.Certificate{
-		NotBefore:   now.Add(-time.Minute),
-		NotAfter:    now.AddDate(0, 0, 7),
-		KeyUsage:    x509.KeyUsageDigitalSignature,
-		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-		DNSNames:    []string{"localhost"},
-		IPAddresses: []net.IP{net.IPv4(127, 0, 0, 1)},
-	}
-	der, err := x509.CreateCertificate(rand.Reader, template, template, pub, key)
-	if err != nil {
-		return tls.Certificate{}, err
-	}
-	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}, nil
+func serveHTTP3(ctx context.Context, sock net.PacketConn, tlsConfig *tls.Config, app site) error {
+	cfg := quic.Config{TLS: tlsConfig, Random: rand.Reader, WallTime: time.Now()}
+	return udp.ServeHTTP3(ctx, sock, cfg, func(req h3.Request) h3.Reply {
+		target, _ := url.ParseRequestURI(req.Path)
+		return app.reply(req.Method, target, req.Authority, "HTTP/3", req.RemoteAddr.String())
+	})
 }
