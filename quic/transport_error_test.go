@@ -148,10 +148,10 @@ func TestHandshakeTransportErrors(t *testing.T) {
 			return append([]byte{15, byte(c.localLen)}, c.LocalID()...)
 		}, code: 8},
 		{name: "short server stateless_reset_token", receivingClient: true, serverParams: func(c *Conn) []byte {
-			return append(append(c.parameters(), 2, 15), make([]byte, 15)...)
+			return append(append(withoutTransportParameter(c.parameters(), 2), 2, 15), make([]byte, 15)...)
 		}, code: 8},
 		{name: "long server stateless_reset_token", receivingClient: true, serverParams: func(c *Conn) []byte {
-			return append(append(c.parameters(), 2, 17), make([]byte, 17)...)
+			return append(append(withoutTransportParameter(c.parameters(), 2), 2, 17), make([]byte, 17)...)
 		}, code: 8},
 		{name: "client initial source CID missing", extension: transportExtension, edit: func(_ *Conn, _ []byte) []byte { return []byte{} }, code: 8},
 		{name: "malformed parameter", extension: transportExtension, edit: func(_ *Conn, p []byte) []byte { return append(p, 0x40) }, code: 8},
@@ -323,4 +323,18 @@ func assertPeerTransportClose(t *testing.T, peer *Conn, code uint64) {
 	if !errors.As(peer.Err(), &close) || close.Application || close.Code != code {
 		t.Fatalf("peer received %#v, want transport CONNECTION_CLOSE code %#x", peer.Err(), code)
 	}
+}
+
+func withoutTransportParameter(params []byte, id uint64) []byte {
+	r := reader{b: params}
+	var out []byte
+	for len(r.b) != 0 {
+		before := r.b
+		kind := r.v()
+		r.take(r.v())
+		if kind != id {
+			out = append(out, before[:len(before)-len(r.b)]...)
+		}
+	}
+	return out
 }

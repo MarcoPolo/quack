@@ -66,6 +66,10 @@ type Config struct {
 	TLS           *tls.Config
 	// RequireRetry makes an Endpoint validate new paths with a Retry token.
 	RequireRetry bool
+	// StatelessResetKey derives server reset tokens. A zero key is generated
+	// from Random for each Endpoint (or standalone server). Keep a configured
+	// key private and stable across restarts of the same listener.
+	StatelessResetKey [32]byte
 	// AllowActiveMigration omits the server's disable_active_migration parameter.
 	AllowActiveMigration bool
 	// EnableSessions enables TLS tickets. Configure a client session cache and
@@ -241,6 +245,7 @@ type Conn struct {
 	path                                                     pathState
 	clientCIDs                                               clientCIDs
 	peerCIDs                                                 peerCIDState
+	localResetToken                                          [resetTokenLen]byte
 	keyUpdatePing                                            bool
 	authFailures, integrityLimit                             uint64
 	sessions, allowEarly, earlyRejected                      bool
@@ -434,6 +439,12 @@ func (c *Conn) initConn(cfg Config, dst, src []byte, server bool, slot int, orig
 		c.originalLen = copy(c.original[:], dst)
 	}
 	if server {
+		if cfg.StatelessResetKey == ([32]byte{}) {
+			if _, err := io.ReadFull(cfg.Random, cfg.StatelessResetKey[:]); err != nil {
+				return err
+			}
+		}
+		c.localResetToken = statelessResetToken(cfg.StatelessResetKey, c.LocalID())
 		c.setInitialPeerCID(src)
 	} else {
 		c.remoteLen = copy(c.remote[:], src)
@@ -479,6 +490,8 @@ func (c *Conn) parameters() []byte {
 	if c.server {
 		p = append(p, 0, byte(c.originalLen))
 		p = append(p, c.original[:c.originalLen]...)
+		p = append(p, 2, resetTokenLen)
+		p = append(p, c.localResetToken[:]...)
 		if c.retryLen != 0 {
 			p = append(p, 16, byte(c.retryLen))
 			p = append(p, c.retryID[:c.retryLen]...)

@@ -116,7 +116,16 @@ func (id *peerCID) matchReset(suffix []byte, source netip.AddrPort) int {
 }
 
 func (c *Conn) detectStatelessReset(now Time, data []byte, source netip.AddrPort) bool {
-	if len(data) < minStatelessResetSize || c.close.state >= Draining {
+	if c.close.state >= Draining || !c.matchesStatelessReset(data, source) {
+		return false
+	}
+	c.setTime(now)
+	c.enterDraining(ErrStatelessReset)
+	return true
+}
+
+func (c *Conn) matchesStatelessReset(data []byte, source netip.AddrPort) bool {
+	if len(data) < minStatelessResetSize {
 		return false
 	}
 	p := &c.peerCIDs
@@ -132,12 +141,7 @@ func (c *Conn) detectStatelessReset(now Time, data []byte, source netip.AddrPort
 			match |= r.cid.matchReset(suffix, source)
 		}
 	}
-	if match == 0 {
-		return false
-	}
-	c.setTime(now)
-	c.enterDraining(ErrStatelessReset)
-	return true
+	return match != 0
 }
 
 func (c *Conn) receiveNewConnectionID(r *reader) error {

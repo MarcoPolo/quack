@@ -66,6 +66,11 @@ func NewEndpoint(cfg Config, maxConnections int) (*Endpoint, error) {
 			return nil, err
 		}
 	}
+	if e.config.StatelessResetKey == ([32]byte{}) {
+		if _, err := io.ReadFull(cfg.Random, e.config.StatelessResetKey[:]); err != nil {
+			return nil, err
+		}
+	}
 	for i := range e.free {
 		e.free[i] = maxConnections - 1 - i
 	}
@@ -115,7 +120,9 @@ func (e *Endpoint) destination(d AddressedDatagram) (*Conn, initialRoute, bool) 
 	}
 	if b[0]&0x80 == 0 {
 		if len(b) >= 1+endpointCIDLen {
-			return e.route(b[1:1+endpointCIDLen], d.Addr, true), initialRoute{}, false
+			if c := e.route(b[1:1+endpointCIDLen], d.Addr, true); c != nil && c.State() != Closed {
+				return c, initialRoute{}, false
+			}
 		}
 		return nil, initialRoute{}, false
 	}
@@ -168,8 +175,10 @@ func (e *Endpoint) Receive(now Time, in []AddressedDatagram) {
 		case e.detectStatelessReset(now, d):
 		case initial:
 			e.accept(now, d, key)
-		default:
+		case len(d.Data) != 0 && d.Data[0]&0x80 != 0:
 			e.negotiate(d)
+		default:
+			e.queueStatelessReset(d)
 		}
 	}
 	flush()
@@ -181,7 +190,11 @@ func (e *Endpoint) detectStatelessReset(now Time, d AddressedDatagram) bool {
 	}
 	matched := false
 	for _, slot := range e.slots {
-		if slot.conn != nil && slot.conn.detectStatelessReset(now, d.Data, d.Addr) {
+		if c := slot.conn; c != nil && c.matchesStatelessReset(d.Data, d.Addr) {
+			if c.State() < Draining {
+				c.setTime(now)
+				c.enterDraining(ErrStatelessReset)
+			}
 			matched = true
 		}
 	}
