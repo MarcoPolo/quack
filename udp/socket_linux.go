@@ -40,6 +40,8 @@ type linuxSocket struct {
 	toLen                          uint32
 	sendBatch, recvBatch, gso, gro bool
 	ipv6                           bool
+	zonesByIndex                   map[uint32]string
+	zonesByName                    map[string]uint32
 	sendVec                        [batchSize]unix.Iovec
 	sendHeaders                    [batchSize]multiHeader
 	vec                            [batchSize]unix.Iovec
@@ -160,15 +162,18 @@ func (s *linuxSocket) setPeer(peer netip.AddrPort) error {
 	if !peer.IsValid() || s.peer == peer && s.toLen != 0 {
 		return nil
 	}
-	s.peer = peer
 	if s.ipv6 {
 		var zone uint32
 		if name := peer.Addr().Zone(); name != "" {
-			nic, err := net.InterfaceByName(name)
-			if err != nil {
-				return err
+			zone = s.zonesByName[name]
+			if zone == 0 {
+				nic, err := net.InterfaceByName(name)
+				if err != nil {
+					return err
+				}
+				zone = uint32(nic.Index)
+				s.cacheZone(zone, name)
 			}
-			zone = uint32(nic.Index)
 		}
 		ip := peer.Addr().As16()
 		addr := (*unix.RawSockaddrInet6)(unsafe.Pointer(&s.to))
@@ -188,14 +193,25 @@ func (s *linuxSocket) setPeer(peer netip.AddrPort) error {
 		networkPort(&addr.Port, peer.Port())
 		s.toLen = unix.SizeofSockaddrInet4
 	}
+	s.peer = peer
 	return nil
+}
+
+// Interface names and indices are stable for the lifetime of a scoped path.
+func (s *linuxSocket) cacheZone(index uint32, name string) {
+	if s.zonesByIndex == nil {
+		s.zonesByIndex = make(map[uint32]string)
+		s.zonesByName = make(map[string]uint32)
+	}
+	s.zonesByIndex[index] = name
+	s.zonesByName[name] = index
 }
 
 func networkPort(dst *uint16, port uint16) {
 	binary.BigEndian.PutUint16((*[2]byte)(unsafe.Pointer(dst))[:], port)
 }
 func readPort(src *uint16) uint16 { return binary.BigEndian.Uint16((*[2]byte)(unsafe.Pointer(src))[:]) }
-func address(raw *unix.RawSockaddrAny) netip.AddrPort {
+func (s *linuxSocket) address(raw *unix.RawSockaddrAny) netip.AddrPort {
 	switch raw.Addr.Family {
 	case unix.AF_INET:
 		a := (*unix.RawSockaddrInet4)(unsafe.Pointer(raw))
@@ -204,9 +220,14 @@ func address(raw *unix.RawSockaddrAny) netip.AddrPort {
 		a := (*unix.RawSockaddrInet6)(unsafe.Pointer(raw))
 		ip := netip.AddrFrom16(a.Addr).Unmap()
 		if a.Scope_id != 0 {
-			if nic, err := net.InterfaceByIndex(int(a.Scope_id)); err == nil {
-				ip = ip.WithZone(nic.Name)
+			name := s.zonesByIndex[a.Scope_id]
+			if name == "" {
+				if nic, err := net.InterfaceByIndex(int(a.Scope_id)); err == nil {
+					name = nic.Name
+					s.cacheZone(a.Scope_id, name)
+				}
 			}
+			ip = ip.WithZone(name)
 		}
 		return netip.AddrPortFrom(ip, readPort(&a.Port))
 	default:
@@ -403,7 +424,7 @@ func (s *linuxSocket) unpack(in *batch) int {
 		if !s.gro {
 			p = in.storage[i][:size]
 		}
-		peer := address(&s.from[i])
+		peer := s.address(&s.from[i])
 		for n < batchSize && s.offset < size {
 			end := min(size, s.offset+stride)
 			in.addresses[n] = peer
