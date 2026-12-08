@@ -1,4 +1,6 @@
-# QUIC in Go
+# quack
+
+This project was formerly called m-quic.
 
 A from-scratch QUIC v1 and v2 transport with a caller-driven core, Linux UDP adapter, and hq-interop file transfer. See [DESIGN.md](DESIGN.md) for the API, ownership rules, and current limits.
 
@@ -26,7 +28,7 @@ The server negotiates HTTP/3 or HQ. The client defaults to HQ. Pass `-h3` to dow
 
 Use `-out-dir` with several URLs at the same origin to download on separate streams of one connection. `-small-window` exercises receive-credit replenishment during the transfer. Path MTU discovery starts at a 1,200-byte UDP payload after handshake confirmation. Use `-max-udp-payload` to change the local cap or `-path-udp-payload` to override the route ceiling.
 
-## Serve m-quic over HTTP/3 and HTTPS
+## Serve quack over HTTP/3 and HTTPS
 
 Start the local demo on TCP and UDP port 4433. Plain HTTP is off by default.
 

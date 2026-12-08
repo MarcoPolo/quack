@@ -78,7 +78,7 @@ func startMServerWithConfig(t *testing.T, conn net.PacketConn, cfg quic.Config, 
 		cancel()
 		conn.Close()
 		if err := <-done; err != nil && !errors.Is(err, net.ErrClosed) && !errors.Is(err, context.Canceled) {
-			t.Errorf("m-quic server: %v", err)
+			t.Errorf("quack server: %v", err)
 		}
 	})
 }

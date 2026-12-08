@@ -10,13 +10,13 @@ The full `bench/crossvm.sh` matrix ran on 2026-11-19 with two otherwise idle
 GCP `n2-standard-4` VMs in `us-west1-b`, both on Ubuntu 24.04 with kernel
 `7.0.0-1017-gcp` and `virtio_net`. The server was `m-quic-bench-2`
 (`10.138.0.6`) and the client was `m-quic-bench` (`10.138.0.2`), using internal
-IPv4 addresses. The 1,460-byte VPC MTU gave m-quic a 1,432-byte PLPMTU.
+IPv4 addresses. The 1,460-byte VPC MTU gave quack a 1,432-byte PLPMTU.
 Software GSO and GRO were enabled, ECN was on, and the VMs used `fq_codel`.
 At runtime, `net.core.rmem_max` and `net.core.wmem_max` were both 16 MiB.
-m-quic requested its library-default 7 MiB for each UDP socket buffer, and
+quack requested its library-default 7 MiB for each UDP socket buffer, and
 Linux reported 14 MiB for each.
 
-m-quic was at `ad4930b` and `go.mod` pinned quic-go at `v0.65.0`. The
+quack was at `ad4930b` and `go.mod` pinned quic-go at `v0.65.0`. The
 upstream quicly build was `e3aa7e94` with picotls `4b8e871`, Release
 (`-O3 -DNDEBUG`), fusion enabled, and OpenSSL 3.0.13. Both quicly endpoints used
 `-G -b 7340032 -a hq-interop`.
@@ -24,14 +24,14 @@ upstream quicly build was `e3aa7e94` with picotls `4b8e871`, Release
 ### Findings
 
 - In 1 GiB same-implementation transfers, median goodput was 4.63 Gbit/s for
-  m-quic, 5.44 for quicly, and 2.92 for quic-go. Server CPU was about
-  2.0 s/GiB for m-quic, 1.08 for quicly, and 4.63 for quic-go. Client CPU was
-  about 1.7 s/GiB for m-quic, 1.44 for quicly, and 6.0 for quic-go.
-- With the m-quic client, median handshake latency was 4.0 ms against m-quic,
+  quack, 5.44 for quicly, and 2.92 for quic-go. Server CPU was about
+  2.0 s/GiB for quack, 1.08 for quicly, and 4.63 for quic-go. Client CPU was
+  about 1.7 s/GiB for quack, 1.44 for quicly, and 6.0 for quic-go.
+- With the quack client, median handshake latency was 4.0 ms against quack,
   3.0 ms against quicly, and 3.5 ms against quic-go. Across clients, the
-  m-quic server median was 1.0–1.4 ms higher than the quicly server median
+  quack server median was 1.0–1.4 ms higher than the quicly server median
   and 0–0.5 ms higher than the quic-go server median.
-- Marco judged m-quic versus quicly “close enough”. No further CPU work is
+- Marco judged quack versus quicly “close enough”. No further CPU work is
   planned for now.
 
 ### Transfer results
@@ -80,7 +80,7 @@ Each row summarizes 500 sequential connections. P90 and P99 use nearest
 rank. Both VMs recorded zero UDP buffer errors during these workloads.
 The harness launches and reaps a quicly CLI process for every connection.
 That overhead makes quicly's 7–28 conns/s unsuitable for direct comparison
-with the in-process m-quic and quic-go client rates. The quicly trace
+with the in-process quack and quic-go client rates. The quicly trace
 timestamps have 1 ms resolution.
 
 | Client → server | Median (ms) | P90 (ms) | P99 (ms) | Conns/s |
@@ -111,7 +111,7 @@ QUICBENCHNET_KEY="$HOME/work/quicly-upstream/t/assets/server.key" \
 bench/crossvm.sh local box@10.138.0.2 10.138.0.6
 ```
 
-The matrix runs all nine ordered pairings of m-quic, quicly, and quic-go.
+The matrix runs all nine ordered pairings of quack, quicly, and quic-go.
 Each pair runs five transfers each at 1 MiB, 100 MiB, and 1 GiB, followed
 by 500 sequential handshake connections. Each workload gets a fresh listener,
 and the script stops it before starting the next workload.
@@ -146,12 +146,12 @@ generates text. Clients use benchmark TLS without peer verification.
 
 The Go clients measure wall time and process CPU from dial through response
 FIN, counting the delivered bytes. Go servers measure process CPU from
-acceptance to peer close. m-quic starts when the UDP driver first observes the
+acceptance to peer close. quack starts when the UDP driver first observes the
 accepted connection after Initial processing. quic-go starts in the transport's
 connection context callback. CPU summaries use the median user and system
 times for these connection samples. Their JSON records also expose the
 effective socket buffer sizes, ECN receive setting, PMTUD mode and UDP payload
-ceiling. m-quic reports the observed PLPMTU.
+ceiling. quack reports the observed PLPMTU.
 
 The quicly server's ready record and each quicly client sample record the
 exact child arguments in `argv`.
@@ -175,7 +175,7 @@ shutdown and gives an aggregate for the workload. Go server samples provide
 per-connection CPU.
 
 Handshake mode downloads one byte on each fresh connection. Latency ends
-at m-quic's QUIC confirmation, quic-go's TLS completion, or quicly's QUIC
+at quack's QUIC confirmation, quic-go's TLS completion, or quicly's QUIC
 confirmation. The quicly handshake client reads `handshake-confirmed-msec`
 from its temporary event trace. Transfer runs leave the quicly trace
 disabled and omit its handshake time.
@@ -230,7 +230,7 @@ Image `932b6ba`. G is goodput and C is goodput with competing TCP CUBIC traffic.
 | m-quic | 9468 (± 0) / 3998 (± 170) | 9478 (± 8) / 4473 (± 200) |
 | quic-go | 9008 (± 78) / 3653 (± 202) | 9547 (± 18) / 4711 (± 340) |
 
-The pre-fix m-quic self-pair at approximately `2a542eb` recorded G 4271 (± 9) kbps and C 2437 (± 37) kbps. Source logs are `qir/head-932b6ba-meas.txt` and `qir/final-srv.txt` under `/workspace/quic-logs`.
+The pre-fix quack self-pair at approximately `2a542eb` recorded G 4271 (± 9) kbps and C 2437 (± 37) kbps. Source logs are `qir/head-932b6ba-meas.txt` and `qir/final-srv.txt` under `/workspace/quic-logs`.
 
 ## 10 MiB loopback at 932b6ba
 
@@ -309,7 +309,7 @@ Callgrind counts executed instructions deterministically, and the two hosts agre
 ### Raw output
 
 <details>
-<summary>GCP VM baseline verification and quicbench</summary>
+<summary>Historical GCP VM baseline verification and quicbench</summary>
 
 ```text
 == go vet
@@ -1374,7 +1374,7 @@ verified 6341.343 4520.783 7615.165
 </details>
 
 <details>
-<summary>go build ./... && go vet ./... && go test -count=1 ./... && go test -race -count=1 ./...</summary>
+<summary>Historical build, vet, and test output</summary>
 
 ```text
 ?   	origin.cursor.com/marcopolo/m-quic/cmd/quicbench	[no test files]
@@ -1492,7 +1492,7 @@ The test transfers 10 MiB over a 10 Mbit/s link with 15 ms propagation each way 
 
 The original runner configuration hit its stream flow-control limit with zero packet drops. Using default windows or growing the 32 KiB window both let the transfer fill the bottleneck queue. With default windows on both revisions, the updated client sent 3771 packets carrying ACKs, compared with 7468 before.
 
-Compared with the bounded-window baseline below, median instructions per download byte rose from 8.459 to 8.854 in memory, from 10.429 to 14.571 on loopback, and from 7.403 to 9.766 on jumbo loopback. In the 10 MiB native loopback run, m-quic to m-quic median wall goodput fell from 5188.634 to 3707.677 Mbit/s. Its server transfer-window instruction count rose from 70786796 to 100288590. The shaped-link and native loopback runs measure different workloads. The native results include pacing timers and socket batching.
+Compared with the bounded-window baseline below, median instructions per download byte rose from 8.459 to 8.854 in memory, from 10.429 to 14.571 on loopback, and from 7.403 to 9.766 on jumbo loopback. In the 10 MiB native loopback run, quack to quack median wall goodput fell from 5188.634 to 3707.677 Mbit/s. Its server transfer-window instruction count rose from 70786796 to 100288590. The shaped-link and native loopback runs measure different workloads. The native results include pacing timers and socket batching.
 
 ### `go run ./cmd/quicbench -counter=auto -n 15`
 
@@ -2046,14 +2046,14 @@ callgrind_annotate --inclusive=no --show-percs=no --threshold=100 --auto=no \
   "$dir/profiles/memory-1-server.1"
 ```
 
-## Historical 10 MiB loopback transfer with m-quic vs quic-go
+## Historical 10 MiB loopback transfer with quack vs quic-go
 
 Each sample downloads **10 MiB (10 × 1024 × 1024 = 10,485,760 bytes)** over one bidirectional QUIC v1 stream with ALPN `hq-interop` and the HTTP/0.9-style request `GET /file\r\n`. Separate client and server processes share the same KVM guest and use real IPv4 UDP sockets on `127.0.0.1`. The file is in tmpfs, and the client counts and discards the response. Each pair has 2 warm-ups, 15 fresh measured connections, and a separate diagnostic connection that checks the response byte count and SHA-256. Both endpoints use the same TLS fixture and the default Go curve preferences.
 
-- **Native timing.** Wall time runs from before the client enters its transport driver, with its socket already bound, through delivery of the final response byte. It includes the handshake. The client transfer window starts at the first application request write, immediately after the handshake-confirmation callback for m-quic, and ends at that same final byte. Goodput divides the file size by each sample's wall time before calculating the median, minimum, and maximum. CPU time is each worker's user plus system time from `getrusage(RUSAGE_SELF)` just before printing the result. The allocator deltas run from before transport setup through endpoint teardown and include handshake and closing work.
-- **Transport settings.** m-quic uses its Linux `udp/` path with GSO, GRO, and mmsg and a 1,452-byte PMTUD ceiling. This models a conservative 1,500-byte link budget on an IPv4 loopback run. A 1,500-byte IPv4 packet with ordinary headers can carry 1,472 bytes of UDP payload. Actual loopback MTU was 65,536. quic-go v0.65.0's `internal/protocol/protocol.go` sets `MaxPacketBufferSize` to 1,452 and `connection.go` applies it in `maxMTU()`. quic-go uses its default socket settings and GSO. m-quic explicitly raises its 8 MiB default per-stream send and receive buffer capacity to 10 MiB for this benchmark. Its HQ server reads the whole file before writing it to the stream. The quic-go server streams from the open file.
-- **UDP payloads.** The diagnostic reports the mode and maximum datagram payload per endpoint. It uses m-quic's send observer at the socket boundary and quic-go's successful socket writes, splitting GSO writes at the `UDP_SEGMENT` size. The GSO column counts quic-go datagrams sent through such writes. The kernel socket buffer limits below were left in place. In the smoke run quic-go reported a requested 7,168 KiB receive buffer and an effective 416 KiB. The final script suppresses the repeated warning logs.
-- **Callgrind.** Each row comes from one 10 MiB transfer with that endpoint profiled and the peer running natively. Whole-process Ir is the sum of the setup, transfer-window, and final Callgrind dumps and covers Go runtime startup through exit. The client window uses the same application boundaries as the native transfer time. The server window starts just before reading the file and includes completion handling. m-quic drives its one-shot close/drain loop to return, and quic-go waits for the client's clean close. Ir/B divides by 10,485,760. Callgrind serializes threads and slows endpoints, so only Ir is reported from those runs. After a Callgrind signal-handling assertion with the default Go scheduler settings, the successful run used one Go scheduler processor and disabled asynchronous preemption for the profiled worker. The hardware PMU probe returned `ENOENT`.
+- **Native timing.** Wall time runs from before the client enters its transport driver, with its socket already bound, through delivery of the final response byte. It includes the handshake. The client transfer window starts at the first application request write, immediately after the handshake-confirmation callback for quack, and ends at that same final byte. Goodput divides the file size by each sample's wall time before calculating the median, minimum, and maximum. CPU time is each worker's user plus system time from `getrusage(RUSAGE_SELF)` just before printing the result. The allocator deltas run from before transport setup through endpoint teardown and include handshake and closing work.
+- **Transport settings.** quack uses its Linux `udp/` path with GSO, GRO, and mmsg and a 1,452-byte PMTUD ceiling. This models a conservative 1,500-byte link budget on an IPv4 loopback run. A 1,500-byte IPv4 packet with ordinary headers can carry 1,472 bytes of UDP payload. Actual loopback MTU was 65,536. quic-go v0.65.0's `internal/protocol/protocol.go` sets `MaxPacketBufferSize` to 1,452 and `connection.go` applies it in `maxMTU()`. quic-go uses its default socket settings and GSO. quack explicitly raises its 8 MiB default per-stream send and receive buffer capacity to 10 MiB for this benchmark. Its HQ server reads the whole file before writing it to the stream. The quic-go server streams from the open file.
+- **UDP payloads.** The diagnostic reports the mode and maximum datagram payload per endpoint. It uses quack's send observer at the socket boundary and quic-go's successful socket writes, splitting GSO writes at the `UDP_SEGMENT` size. The GSO column counts quic-go datagrams sent through such writes. The kernel socket buffer limits below were left in place. In the smoke run quic-go reported a requested 7,168 KiB receive buffer and an effective 416 KiB. The final script suppresses the repeated warning logs.
+- **Callgrind.** Each row comes from one 10 MiB transfer with that endpoint profiled and the peer running natively. Whole-process Ir is the sum of the setup, transfer-window, and final Callgrind dumps and covers Go runtime startup through exit. The client window uses the same application boundaries as the native transfer time. The server window starts just before reading the file and includes completion handling. quack drives its one-shot close/drain loop to return, and quic-go waits for the client's clean close. Ir/B divides by 10,485,760. Callgrind serializes threads and slows endpoints, so only Ir is reported from those runs. After a Callgrind signal-handling assertion with the default Go scheduler settings, the successful run used one Go scheduler processor and disabled asynchronous preemption for the profiled worker. The hardware PMU probe returned `ENOENT`.
 - **Contention.** Background processes were active and the endpoints shared all eight available vCPUs. The native runs saw 1-minute load averages of 2.87 to 3.44, and the highest recorded value during profiling was 3.86. The VM was shared and the workers used default CPU affinity.
 
 ### Recorded run

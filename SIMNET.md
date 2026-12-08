@@ -51,7 +51,7 @@ Each pairing downloads 1 MiB over the same 10 Mbit/s bottleneck and 30 ms base R
 | quic-go → m-quic | 8.723 | 8.619 | 8.727 | 8.619 |
 | m-quic → quic-go | 8.675 | 2.285 | 8.675 | 8.692 |
 
-The counters cover the m-quic sender. A spurious loss is a tracked lost packet that the peer later acknowledges. Congestion events count CUBIC loss reductions, including reductions later undone. The m-quic clients recorded zero for all three counters.
+The counters cover the quack sender. A spurious loss is a tracked lost packet that the peer later acknowledges. Congestion events count CUBIC loss reductions, including reductions later undone. The quack clients recorded zero for all three counters.
 
 | Server → client | Link | Spurious losses before → after | Congestion events before → after | Undos before → after |
 | --- | --- | ---: | ---: | ---: |
@@ -60,9 +60,9 @@ The counters cover the m-quic sender. A spurious loss is a tracked lost packet t
 | m-quic → quic-go | Baseline | 0 → 0 | 5 → 5 | 0 → 0 |
 | m-quic → quic-go | Reordered | 23 → 3 | 22 → 8 | 0 → 3 |
 
-With m-quic on both ends, the higher sending rate gives more datagrams an opportunity to overtake a delayed one. The count rises from 54 to 190 while goodput recovers to within 0.2% of baseline. The test requires at least 7 Mbit/s and a CUBIC undo for the reordered m-quic self-pair. quic-go pairings verify transfer completion and SHA-256.
+With quack on both ends, the higher sending rate gives more datagrams an opportunity to overtake a delayed one. The count rises from 54 to 190 while goodput recovers to within 0.2% of baseline. The test requires at least 7 Mbit/s and a CUBIC undo for the reordered quack self-pair. quic-go pairings verify transfer completion and SHA-256.
 
-m-quic adapts its packet and time thresholds on late ACKs and restores the last CUBIC reduction when all losses in that event prove spurious. Persistent congestion, a PLPMTU change, an IP change, or an increase in reported CE invalidates the saved state. [RFC 9002 §§6.1–6.1.2](https://www.rfc-editor.org/rfc/rfc9002.html#section-6.1) · [RFC 9002 §7.6](https://www.rfc-editor.org/rfc/rfc9002.html#section-7.6) · [RFC 9438 §4.9](https://www.rfc-editor.org/rfc/rfc9438.html#section-4.9)
+quack adapts its packet and time thresholds on late ACKs and restores the last CUBIC reduction when all losses in that event prove spurious. Persistent congestion, a PLPMTU change, an IP change, or an increase in reported CE invalidates the saved state. [RFC 9002 §§6.1–6.1.2](https://www.rfc-editor.org/rfc/rfc9002.html#section-6.1) · [RFC 9002 §7.6](https://www.rfc-editor.org/rfc/rfc9002.html#section-7.6) · [RFC 9438 §4.9](https://www.rfc-editor.org/rfc/rfc9438.html#section-4.9)
 
 | Loss-only scenario | Goodput before → after (Mbit/s) | Server / client drops | Server congestion events | Server undos |
 | --- | ---: | ---: | ---: | ---: |
@@ -72,7 +72,7 @@ m-quic adapts its packet and time thresholds on late ACKs and restores the last 
 
 ## Competition
 
-Two independent HQ connections each download the same 10 MiB fixture over one 10 Mbit/s server uplink with 30 ms base RTT. The mixed case demultiplexes ingress by client address while both servers write to the same physical SimConn. The two m-quic flows start together. Mixed and quic-go baseline flows start 500 ms apart. The sampled goodput uses response bytes delivered between simulated seconds 2 and 8 while both downloads are still active.
+Two independent HQ connections each download the same 10 MiB fixture over one 10 Mbit/s server uplink with 30 ms base RTT. The mixed case demultiplexes ingress by client address while both servers write to the same physical SimConn. The two quack flows start together. Mixed and quic-go baseline flows start 500 ms apart. The sampled goodput uses response bytes delivered between simulated seconds 2 and 8 while both downloads are still active.
 
 The table reports the median per-flow goodput and the observed share and JFI ranges over 20 runs. Flow A starts first in the staggered cases.
 
@@ -84,9 +84,9 @@ The table reports the median per-flow goodput and the observed share and JFI ran
 | quic-go / m-quic | Shared CoDel | 5.070 / 4.656 | 51.4–57.5% | 0.978–0.999 |
 | quic-go / quic-go | Shared CoDel | 4.861 / 4.849 | 47.9–53.6% | 0.995–1.000 |
 
-The shared queue and default FQ-CoDel cases each enforce Jain's fairness index of at least 0.90. Every case checks per-flow progress and at least 7 Mbit/s aggregate goodput. Median m-quic goodput share was 46.5% when it started first and 47.9% when quic-go started first.
+The shared queue and default FQ-CoDel cases each enforce Jain's fairness index of at least 0.90. Every case checks per-flow progress and at least 7 Mbit/s aggregate goodput. Median quack goodput share was 46.5% when it started first and 47.9% when quic-go started first.
 
-Both peers use CUBIC with a 0.7 multiplicative decrease and acknowledge every two eliciting packets in normal established traffic. The m-quic 1 MiB receive window and quic-go's initial 512 KiB stream window both exceed this link's 37.5 kB bandwidth-delay product. Pacing differs during startup. quic-go allows twice its estimated rate in slow start, while m-quic uses a 1.25 multiplier where its pacer is active and uses the ACK clock where the packet interval falls below its pacing quantum. These settings can affect the queue during startup. The measured share differences do not isolate a pacing or recovery defect, and the tests did not identify a transport behavior bug requiring a core fix. The new path-validation accessor exposes existing state for server reports.
+Both peers use CUBIC with a 0.7 multiplicative decrease and acknowledge every two eliciting packets in normal established traffic. The quack 1 MiB receive window and quic-go's initial 512 KiB stream window both exceed this link's 37.5 kB bandwidth-delay product. Pacing differs during startup. quic-go allows twice its estimated rate in slow start, while quack uses a 1.25 multiplier where its pacer is active and uses the ACK clock where the packet interval falls below its pacing quantum. These settings can affect the queue during startup. The measured share differences do not isolate a pacing or recovery defect, and the tests did not identify a transport behavior bug requiring a core fix. The new path-validation accessor exposes existing state for server reports.
 
 ## Verification
 

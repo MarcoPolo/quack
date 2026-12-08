@@ -19,7 +19,7 @@ type SenderStats struct {
 	// MaxReorderingDistance is the largest packet-number gap seen when
 	// acknowledging a packet that had been declared lost.
 	MaxReorderingDistance uint64 `json:"max_reordering_distance"`
-	// m-quic currently does not generate the two advisory BLOCKED frames.
+	// quack currently does not generate the two advisory BLOCKED frames.
 	DataBlockedSent           uint64 `json:"data_blocked_sent"`
 	StreamDataBlockedSent     uint64 `json:"stream_data_blocked_sent"`
 	DataBlockedReceived       uint64 `json:"data_blocked_received"`
