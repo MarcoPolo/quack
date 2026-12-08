@@ -200,3 +200,120 @@ func TestLinuxSocketPathMTU(t *testing.T) {
 		})
 	}
 }
+
+func TestLinuxSocketAlloc(t *testing.T) {
+	for _, mode := range []string{"sendmmsg", "sendmmsg_GRO", "GSO"} {
+		t.Run(mode, func(t *testing.T) {
+			a, b := allocLoopback(t), allocLoopback(t)
+			from, to := a.LocalAddr().(*net.UDPAddr).AddrPort(), b.LocalAddr().(*net.UDPAddr).AddrPort()
+			tx, err := newSocket(a, to)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tx.close()
+			rx, err := newSocket(b, from)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer rx.close()
+			if !tx.sendBatch || !rx.recvBatch {
+				t.Skip("batch syscalls unavailable")
+			}
+			if mode == "sendmmsg" && rx.gro {
+				var sockErr error
+				if err := rx.raw.Control(func(fd uintptr) {
+					sockErr = unix.SetsockoptInt(int(fd), unix.IPPROTO_UDP, unix.UDP_GRO, 0)
+				}); err != nil {
+					t.Fatal(err)
+				}
+				if sockErr != nil {
+					t.Fatal(sockErr)
+				}
+				rx.gro = false
+			}
+			if mode == "sendmmsg_GRO" && !rx.gro {
+				t.Skip("UDP GRO unavailable")
+			}
+			if err := b.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			out := []quic.Datagram{{Data: bytes.Repeat([]byte{1}, 600)}, {Data: bytes.Repeat([]byte{2}, 600)}}
+			var in batch
+			exchange := func() error {
+				if mode == "GSO" {
+					if err := tx.sendGSO(out, len(out[0].Data)); err != nil {
+						return err
+					}
+				} else {
+					for pending := out; len(pending) > 0; {
+						n, err := tx.sendMessages(pending)
+						if err != nil {
+							return err
+						}
+						pending = pending[n:]
+					}
+				}
+				for seen := 0; seen < len(out); {
+					n, err := rx.receive(&in)
+					if err != nil {
+						return err
+					}
+					for i := 0; i < n; i++ {
+						if seen >= len(out) || in.addresses[i] != from || !bytes.Equal(in.packets[i].Data, out[seen].Data) {
+							t.Fatalf("unexpected datagram at index %d", seen)
+						}
+						seen++
+					}
+				}
+				return nil
+			}
+			if err := exchange(); unsupported(err) {
+				t.Skip(err)
+			} else if err != nil {
+				t.Fatal(err)
+			}
+			if allocs := testing.AllocsPerRun(100, func() {
+				if err := exchange(); err != nil {
+					t.Fatal(err)
+				}
+			}); allocs != 0 {
+				t.Fatalf("allocations per exchange = %g, want 0", allocs)
+			}
+		})
+	}
+}
+
+func TestLinuxSocketDeadlineAlloc(t *testing.T) {
+	conn := allocLoopback(t)
+	s, err := newSocket(conn, netip.AddrPort{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.close()
+	if !s.recvBatch {
+		t.Skip("batch receive unavailable")
+	}
+	var in batch
+	// A future deadline lets the read hit EAGAIN and park in the poller.
+	if allocs := testing.AllocsPerRun(30, func() {
+		if err := s.setReadDeadline(time.Now().Add(200 * time.Microsecond)); err != nil {
+			t.Fatal(err)
+		}
+		n, err := s.receive(&in)
+		if n != 0 || !isTimeout(err) {
+			t.Fatalf("receive = (%d, %v), want timeout", n, err)
+		}
+	}); allocs != 0 {
+		t.Fatalf("allocations per deadline = %g, want 0", allocs)
+	}
+}
+
+func allocLoopback(t *testing.T) *net.UDPConn {
+	t.Helper()
+	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	return conn
+}
