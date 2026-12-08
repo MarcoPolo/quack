@@ -27,9 +27,18 @@ import (
 	"testing"
 	"time"
 
+	"github.com/marcopolo/simnet"
 	"golang.org/x/crypto/acme/autocert"
+	"golang.org/x/net/http2"
 	"quack.marcopolo.io/h3"
+	"quack.marcopolo.io/quic"
 	"quack.marcopolo.io/udp"
+)
+
+const (
+	gitPath       = "/" + gitRepo
+	legacyGitPath = "/" + legacyGitRepo
+	vanityMeta    = `<meta name="go-import" content="quack.marcopolo.io git https://quack.marcopolo.io/quack.git">`
 )
 
 func TestSelfSigned(t *testing.T) {
@@ -88,14 +97,16 @@ func TestServe(t *testing.T) {
 			pool := x509.NewCertPool()
 			pool.AddCert(leaf)
 			clientTLS := &tls.Config{ServerName: "127.0.0.1", RootCAs: pool, NextProtos: []string{h3.ALPN}}
-			listen := func() *net.UDPConn {
-				t.Helper()
-				sock, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-				if err != nil {
-					t.Fatal(err)
-				}
+			router := &simnet.PerfectRouter{}
+			port := 4433
+			listen := func() simulatedPacketConn {
+				addr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1).To4(), Port: port}
+				port++
+				sock := simnet.NewSimConn(addr)
+				sock.SetUpPacketReceiver(router)
+				router.AddNode(addr, sock)
 				t.Cleanup(func() { sock.Close() })
-				return sock
+				return simulatedPacketConn{sock}
 			}
 			server := listen()
 			peer := server.LocalAddr().(*net.UDPAddr).AddrPort()
@@ -108,6 +119,7 @@ func TestServe(t *testing.T) {
 			}()
 			for name, contents := range gitFiles {
 				mode.pages[gitPath+"/"+name] = contents
+				mode.pages[legacyGitPath+"/"+name] = contents
 			}
 			defer func() {
 				cancel()
@@ -122,7 +134,7 @@ func TestServe(t *testing.T) {
 					t.Fatal(err)
 				}
 				if path == "/" {
-					for _, part := range []string{"m-quic", "HTTP/3", "git clone https://"} {
+					for _, part := range []string{"<title>quack</title>", "<h1>quack</h1>", "HTTP/3", "git clone https://quack.marcopolo.io/quack.git"} {
 						if !strings.Contains(body.String(), part) {
 							t.Errorf("demo page missing %q: %s", part, &body)
 						}
@@ -131,7 +143,7 @@ func TestServe(t *testing.T) {
 					t.Errorf("%s: got %q, want %q", path, &body, want)
 				}
 			}
-			for _, path := range []string{"/missing", "/%2e%2e/index.html", gitPath + "/../HEAD", gitPath + "/config"} {
+			for _, path := range []string{"/missing", "/%2e%2e/index.html", gitPath + "/../HEAD", legacyGitPath + "/config"} {
 				var body bytes.Buffer
 				err := udp.Fetch(ctx, listen(), peer, clientTLS, path, &body, nil)
 				var status *h3.StatusError
@@ -139,8 +151,38 @@ func TestServe(t *testing.T) {
 					t.Errorf("%s: expected 404, got %v", path, err)
 				}
 			}
+			for _, test := range []struct {
+				host, path string
+				wantMeta   bool
+			}{
+				{"quack.marcopolo.io", "/?go-get=1", true},
+				{"quack.marcopolo.io", "/quic?go-get=1", true},
+				{"quic.marcopolo.io", "/?go-get=1", false},
+			} {
+				var body bytes.Buffer
+				cfg := quic.Config{TLS: clientTLS, Random: rand.Reader, WallTime: time.Now()}
+				requests := []udp.Request{{Path: test.path, Destination: &body}}
+				opts := udp.FetchOptions{Authority: test.host, ReturnAfterClose: true}
+				if err := udp.FetchManyWithOptions(ctx, listen(), peer, cfg, requests, nil, opts); err != nil {
+					t.Fatal(err)
+				}
+				if test.wantMeta && !strings.Contains(body.String(), vanityMeta) ||
+					!test.wantMeta && strings.Contains(body.String(), `name="go-import"`) {
+					t.Errorf("%s%s: unexpected body %q", test.host, test.path, &body)
+				}
+			}
 		})
 	}
+}
+
+type simulatedPacketConn struct{ *simnet.SimConn }
+
+func (c simulatedPacketConn) ReadFrom(b []byte) (int, net.Addr, error) {
+	n, addr, err := c.SimConn.ReadFrom(b)
+	if errors.Is(err, simnet.ErrDeadlineExceeded) {
+		err = os.ErrDeadlineExceeded
+	}
+	return n, addr, err
 }
 
 func TestDemoPost(t *testing.T) {
@@ -205,10 +247,11 @@ func TestHTTPS(t *testing.T) {
 		method, path, body, contentType string
 		status                          int
 	}{
-		{"GET", "/", "m-quic", "text/html; charset=utf-8", 200},
+		{"GET", "/", "<h1>quack</h1>", "text/html; charset=utf-8", 200},
 		{"HEAD", "/", "", "text/html; charset=utf-8", 200},
 		{"GET", gitPath + "/HEAD", files["HEAD"], "text/plain; charset=utf-8", 200},
 		{"GET", gitPath + "/info/refs", files["info/refs"], "text/plain; charset=utf-8", 200},
+		{"GET", legacyGitPath + "/info/refs", files["info/refs"], "text/plain; charset=utf-8", 200},
 		{"POST", gitPath + "/git-receive-pack", "", "", 405},
 		{"GET", "/missing", "", "", 404},
 	} {
@@ -232,7 +275,7 @@ func TestHTTPS(t *testing.T) {
 			t.Errorf("%s: Alt-Svc = %q", test.path, resp.Header.Get("Alt-Svc"))
 		}
 		if test.method == "GET" && test.path == "/" {
-			for _, part := range []string{test.body, "served over HTTP/2", "git clone https://quic.marcopolo.io/m-quic.git"} {
+			for _, part := range []string{test.body, "served over HTTP/2", "git clone https://quack.marcopolo.io/quack.git"} {
 				if !strings.Contains(string(body), part) {
 					t.Errorf("landing page missing %q: %s", part, body)
 				}
@@ -245,10 +288,67 @@ func TestHTTPS(t *testing.T) {
 		}
 	}
 	dir := t.TempDir()
-	gitCommand(t, dir, "-c", "http.sslVerify=false", "clone", server.URL+gitPath, "clone")
-	data, err := os.ReadFile(filepath.Join(dir, "clone", "README"))
-	if err != nil || string(data) != "m-quic" {
-		t.Fatalf("cloned README = %q, %v", data, err)
+	for _, path := range []string{gitPath, legacyGitPath} {
+		clone := strings.TrimPrefix(path, "/")
+		gitCommand(t, dir, "-c", "http.sslVerify=false", "clone", server.URL+path, clone)
+		data, err := os.ReadFile(filepath.Join(dir, clone, "README"))
+		if err != nil || string(data) != "m-quic" {
+			t.Fatalf("%s: cloned README = %q, %v", path, data, err)
+		}
+	}
+}
+
+func TestVanityHTTP2(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	server, client := net.Pipe()
+	defer server.Close()
+	defer client.Close()
+	go (&http2.Server{}).ServeConn(server, &http2.ServeConnOpts{
+		Context: ctx,
+		Handler: site{port: "443"},
+	})
+	conn, err := (&http2.Transport{}).NewClientConn(client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	for _, test := range []struct {
+		method, host, path, contains string
+		status                       int
+	}{
+		{"GET", "quack.marcopolo.io", "/?go-get=1", vanityMeta, 200},
+		{"GET", "QUACK.marcopolo.io.:443", "/h3?x=1&go-get=1", vanityMeta, 200},
+		{"GET", "quack.marcopolo.io", "/udp?go-get", vanityMeta, 200},
+		{"GET", "quack.marcopolo.io", "/quack.git/info/refs?go-get=1", vanityMeta, 200},
+		{"HEAD", "quack.marcopolo.io", "/quic?go-get=1", "", 200},
+		{"GET", "quack.marcopolo.io", "/", "<h1>quack</h1>", 200},
+		{"GET", "quack.marcopolo.io", "/?go-get=0", "<h1>quack</h1>", 200},
+		{"GET", "quic.marcopolo.io", "/?go-get=1", "<h1>quack</h1>", 200},
+		{"POST", "quack.marcopolo.io", "/?go-get=1", "", 405},
+	} {
+		req, err := http.NewRequestWithContext(ctx, test.method, "https://"+test.host+test.path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := conn.RoundTrip(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if resp.ProtoMajor != 2 || resp.StatusCode != test.status ||
+			test.status == 200 && resp.Header.Get("Content-Type") != "text/html; charset=utf-8" {
+			t.Errorf("%s %s: got %s %s %v", test.method, req.URL, resp.Proto, resp.Status, resp.Header)
+		}
+		if !strings.Contains(string(body), test.contains) ||
+			(test.contains == "" && len(body) != 0) ||
+			(test.contains != vanityMeta && bytes.Contains(body, []byte(`name="go-import"`))) {
+			t.Errorf("%s %s: unexpected body %q", test.method, req.URL, body)
+		}
 	}
 }
 

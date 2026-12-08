@@ -20,8 +20,17 @@ import (
 )
 
 const (
-	gitPath       = "/m-quic.git"
+	gitRepo       = "quack.git"
+	legacyGitRepo = "m-quic.git"
+	vanityDomain  = "quack.marcopolo.io"
+	cloneURL      = "https://" + vanityDomain + "/" + gitRepo
 	challengePath = "/.well-known/acme-challenge/"
+
+	vanityPage = `<!doctype html>
+<html><head>
+<meta name="go-import" content="` + vanityDomain + ` git ` + cloneURL + `">
+</head><body>go get ` + vanityDomain + `</body></html>
+`
 )
 
 type site struct {
@@ -31,8 +40,10 @@ type site struct {
 }
 
 func hostname(authority string) string {
-	if host, _, err := net.SplitHostPort(authority); err == nil {
-		return host
+	if strings.Contains(authority, ":") {
+		if host, _, err := net.SplitHostPort(authority); err == nil {
+			return host
+		}
 	}
 	return authority
 }
@@ -121,9 +132,15 @@ func (s site) route(method string, target *url.URL, host, proto string, earlyDat
 	if target == nil {
 		return missing
 	}
+	if target.RawQuery != "" && strings.EqualFold(strings.TrimSuffix(hostname(host), "."), vanityDomain) {
+		query := target.Query()
+		if value := query.Get("go-get"); value == "1" || (value == "" && query.Has("go-get")) {
+			return ok("text/html; charset=utf-8", io.NopCloser(strings.NewReader(vanityPage)))
+		}
+	}
+	repo, gitName, _ := strings.Cut(strings.TrimPrefix(target.Path, "/"), "/")
 	switch {
 	case target.Path == "/":
-		clone := url.URL{Scheme: "https", Host: s.authority(host), Path: gitPath}
 		early := ""
 		if earlyData {
 			early = "<p>this request arrived in 0-RTT.</p>\n"
@@ -131,16 +148,16 @@ func (s site) route(method string, target *url.URL, host, proto string, earlyDat
 		page := fmt.Sprintf(`<!doctype html>
 <html lang="en">
 <meta charset="utf-8">
-<title>m-quic</title>
-<h1>m-quic</h1>
+<title>quack</title>
+<h1>quack</h1>
 <p>A from-scratch Go QUIC and HTTP/3 stack. This page was served over %s.</p>
 %s<pre>git clone %s</pre>
 </html>
-`, html.EscapeString(proto), early, html.EscapeString(clone.String()))
+`, html.EscapeString(proto), early, cloneURL)
 		return ok("text/html; charset=utf-8", io.NopCloser(strings.NewReader(page)))
-	case target.Path == gitPath || strings.HasPrefix(target.Path, gitPath+"/"):
+	case repo == gitRepo || repo == legacyGitRepo:
 		if s.git != nil {
-			return gitFile(s.git, strings.TrimPrefix(target.Path, gitPath+"/"))
+			return gitFile(s.git, gitName)
 		}
 	case strings.HasPrefix(target.Path, challengePath):
 		return missing

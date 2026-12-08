@@ -1,14 +1,14 @@
-// Command h3web serves m-quic over HTTP/3 and HTTPS, with optional
+// Command h3web serves quack over HTTP/3 and HTTPS, with optional
 // static files, a read-only Git repository, and ACME certificate management.
 //
 // The local demo listens on TCP and UDP :4433 with a self-signed certificate.
-// In production use -addr :443, -domain quic.marcopolo.io, -cache for ACME
-// storage, and -git for the bare repo. With -domain, TCP :80 handles redirects
-// and HTTP-01 challenges. The self-signed certificate is available immediately
-// while Let's Encrypt issues the domain certificate in the background.
+// In production use -addr :443, -domain quic.marcopolo.io,quack.marcopolo.io,
+// -cache for ACME storage, and -git for the bare repo. With -domain, TCP :80
+// handles redirects and HTTP-01 challenges. The self-signed certificate is
+// available immediately while Let's Encrypt issues certificates in the background.
 //
 // Alt-Svc advertises HTTP/3 on the shared HTTPS port. Use curl --http3 or
-// --http3-only to test it, or git clone https://quic.marcopolo.io/m-quic.git
+// --http3-only to test it, or git clone https://quack.marcopolo.io/quack.git
 // to fetch the published repository.
 package main
 
@@ -47,7 +47,7 @@ func main() {
 	flag.StringVar(&opt.domain, "domain", "", "comma-separated public domains for ACME (first is the default redirect host)")
 	flag.StringVar(&opt.cache, "cache", "./acme-cache", "ACME certificate cache directory")
 	flag.StringVar(&opt.dir, "dir", "", "directory of static files")
-	flag.StringVar(&opt.git, "git", "", "bare Git repo to serve at /m-quic.git/")
+	flag.StringVar(&opt.git, "git", "", "bare Git repo to serve at /quack.git/ and /m-quic.git/")
 	flag.StringVar(&opt.ticketKeys, "ticket-keys", "", "HTTP/3 session ticket key file (empty keeps keys in memory)")
 	flag.StringVar(&opt.resetKey, "reset-key", "", "QUIC stateless reset key file (defaults to <ticket-keys>.reset)")
 	flag.Parse()

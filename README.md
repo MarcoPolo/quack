@@ -4,6 +4,8 @@ This project was formerly called m-quic.
 
 A from-scratch QUIC v1 and v2 transport with a caller-driven core, Linux UDP adapter, and hq-interop file transfer. See [DESIGN.md](DESIGN.md) for the API, ownership rules, and current limits.
 
+Add the module to a Go project with `go get quack.marcopolo.io@latest`.
+
 ## Run on loopback
 
 Generate a local certificate and put a file in the document root.
@@ -42,20 +44,22 @@ For production, point DNS at the server, make TCP ports 80 and 443 and UDP
 port 443 reachable, and run:
 
 ```sh
-go run ./cmd/h3web -addr :443 -domain quic.marcopolo.io \
+go run ./cmd/h3web -addr :443 -domain quic.marcopolo.io,quack.marcopolo.io \
   -cache /var/lib/h3web/acme -ticket-keys /var/lib/h3web/ticket-keys \
   -git /srv/git/m-quic.git
 curl --http3 https://quic.marcopolo.io/
-git clone https://quic.marcopolo.io/m-quic.git
+git clone https://quack.marcopolo.io/quack.git
 ```
 
-With `-domain`, the plain HTTP listener defaults to `:80` and handles ACME
-HTTP-01 challenges alongside HTTPS redirects. Use `-http` to configure that
-listener. The ACME cache defaults to `./acme-cache`. The server logs the
+Pass one domain or a comma-separated list to `-domain`. The plain HTTP listener
+defaults to `:80` and handles ACME HTTP-01 challenges for every configured
+domain. HTTPS redirects preserve configured hosts and use the first domain
+for other requests. Use `-http` to configure the listener. The ACME cache
+defaults to `./acme-cache`. The server logs the
 lowercase SHA-256 fingerprint of its in-memory self-signed certificate and
 uses that certificate while Let's Encrypt issuance runs in the background.
-The issued certificate serves the configured domain. IP access still uses
-the self-signed certificate and works with `curl -k`. Supply both
+HTTPS and HTTP/3 select the issued certificate by SNI. IP access still uses the
+self-signed certificate and works with `curl -k`. Supply both
 `-cert cert.pem` and `-key key.pem` to use an explicit PEM pair in place of
 automatic certificates. See the [h3web README](cmd/h3web/README.md) for HTTP/3
 0-RTT and ticket key configuration.
@@ -64,8 +68,10 @@ Successful responses advertise HTTP/3 via `Alt-Svc` using the HTTPS port
 (`h3=":443"` in production). TCP HTTPS supports HTTP/2 and HTTP/1.1.
 Use `-dir ./www` to serve static files and directory indexes alongside the
 landing page. The optional bare repo is served read-only over either
-transport using Git dumb HTTP. Run `git --git-dir=/srv/git/m-quic.git
-update-server-info` after updating the repo.
+transport using Git dumb HTTP at `/quack.git/` and the legacy `/m-quic.git/`.
+Run `git --git-dir=/srv/git/m-quic.git update-server-info` after updating the repo.
+Requests to `quack.marcopolo.io` with `?go-get=1` receive Go import metadata
+on the root and package paths.
 
 ## Verify
 
