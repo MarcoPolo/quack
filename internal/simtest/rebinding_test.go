@@ -12,8 +12,8 @@ import (
 	"testing/synctest"
 	"time"
 
-	"origin.cursor.com/marcopolo/m-quic/quic"
-	"origin.cursor.com/marcopolo/m-quic/udp"
+	"quack.marcopolo.io/quic"
+	"quack.marcopolo.io/udp"
 
 	"github.com/marcopolo/simnet"
 	qgo "github.com/quic-go/quic-go"

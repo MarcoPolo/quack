@@ -5,7 +5,7 @@ import (
 	"math/rand"
 	"testing"
 
-	"origin.cursor.com/marcopolo/m-quic/internal/testutil"
+	"quack.marcopolo.io/internal/testutil"
 )
 
 const (

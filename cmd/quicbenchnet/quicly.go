@@ -22,7 +22,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
-	"origin.cursor.com/marcopolo/m-quic/hq"
+	"quack.marcopolo.io/hq"
 )
 
 func quiclyBinary() string {

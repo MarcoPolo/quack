@@ -7,7 +7,7 @@ import (
 	"os/exec"
 
 	"golang.org/x/sys/unix"
-	"origin.cursor.com/marcopolo/m-quic/internal/perfcount"
+	"quack.marcopolo.io/internal/perfcount"
 )
 
 func perfWorker(args []string, fd *os.File) ([2]uint64, error) {

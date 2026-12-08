@@ -8,7 +8,7 @@ import (
 	"io/fs"
 	"strings"
 
-	"origin.cursor.com/marcopolo/m-quic/quic"
+	"quack.marcopolo.io/quic"
 )
 
 const ALPN = "hq-interop"

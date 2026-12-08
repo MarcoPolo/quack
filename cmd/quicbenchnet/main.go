@@ -24,7 +24,7 @@ import (
 	"syscall"
 	"time"
 
-	"origin.cursor.com/marcopolo/m-quic/hq"
+	"quack.marcopolo.io/hq"
 )
 
 const (

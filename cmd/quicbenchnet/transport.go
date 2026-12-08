@@ -18,10 +18,10 @@ import (
 
 	qgo "github.com/quic-go/quic-go"
 
-	"origin.cursor.com/marcopolo/m-quic/hq"
-	"origin.cursor.com/marcopolo/m-quic/internal/benchworker"
-	"origin.cursor.com/marcopolo/m-quic/quic"
-	"origin.cursor.com/marcopolo/m-quic/udp"
+	"quack.marcopolo.io/hq"
+	"quack.marcopolo.io/internal/benchworker"
+	"quack.marcopolo.io/quic"
+	"quack.marcopolo.io/udp"
 )
 
 // quic-go v0.65.0's protocol.MaxPacketBufferSize. Its normal connection

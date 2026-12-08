@@ -11,7 +11,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
-	"origin.cursor.com/marcopolo/m-quic/quic"
+	"quack.marcopolo.io/quic"
 )
 
 func TestLinuxSocketBuffers(t *testing.T) {

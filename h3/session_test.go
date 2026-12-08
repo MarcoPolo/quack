@@ -6,8 +6,8 @@ import (
 	"testing"
 	"testing/fstest"
 
-	"origin.cursor.com/marcopolo/m-quic/internal/testutil"
-	"origin.cursor.com/marcopolo/m-quic/quic"
+	"quack.marcopolo.io/internal/testutil"
+	"quack.marcopolo.io/quic"
 )
 
 func newSessionPair(t *testing.T, clientLimit, serverLimit uint64) (client, server *quic.Conn, exchange func()) {

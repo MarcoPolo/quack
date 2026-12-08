@@ -5,7 +5,7 @@ import (
 	"testing"
 	"testing/fstest"
 
-	"origin.cursor.com/marcopolo/m-quic/quic"
+	"quack.marcopolo.io/quic"
 )
 
 func TestDatagramSettings(t *testing.T) {

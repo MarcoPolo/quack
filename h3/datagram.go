@@ -3,7 +3,7 @@ package h3
 import (
 	"errors"
 
-	"origin.cursor.com/marcopolo/m-quic/quic"
+	"quack.marcopolo.io/quic"
 )
 
 const (

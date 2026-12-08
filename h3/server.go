@@ -12,7 +12,7 @@ import (
 	"strconv"
 	"strings"
 
-	"origin.cursor.com/marcopolo/m-quic/quic"
+	"quack.marcopolo.io/quic"
 )
 
 type request struct {

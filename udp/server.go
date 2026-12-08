@@ -11,9 +11,9 @@ import (
 	"slices"
 	"time"
 
-	"origin.cursor.com/marcopolo/m-quic/h3"
-	"origin.cursor.com/marcopolo/m-quic/hq"
-	"origin.cursor.com/marcopolo/m-quic/quic"
+	"quack.marcopolo.io/h3"
+	"quack.marcopolo.io/hq"
+	"quack.marcopolo.io/quic"
 )
 
 // Serve runs a multi-connection listener until ctx is canceled or the

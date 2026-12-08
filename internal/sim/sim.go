@@ -8,8 +8,8 @@ import (
 	"math/rand"
 	"testing/fstest"
 
-	"origin.cursor.com/marcopolo/m-quic/hq"
-	"origin.cursor.com/marcopolo/m-quic/quic"
+	"quack.marcopolo.io/hq"
+	"quack.marcopolo.io/quic"
 )
 
 type Observer interface {

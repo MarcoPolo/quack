@@ -7,7 +7,7 @@ import (
 	"net/netip"
 	"syscall"
 
-	"origin.cursor.com/marcopolo/m-quic/quic"
+	"quack.marcopolo.io/quic"
 )
 
 type plainSocket struct {

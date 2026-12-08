@@ -12,8 +12,8 @@ import (
 
 	"golang.org/x/sys/unix"
 
-	"origin.cursor.com/marcopolo/m-quic/quic"
-	"origin.cursor.com/marcopolo/m-quic/udp"
+	"quack.marcopolo.io/quic"
+	"quack.marcopolo.io/udp"
 )
 
 type cpuTime struct {

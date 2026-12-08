@@ -5,7 +5,7 @@ import (
 	"net/netip"
 	"testing"
 
-	"origin.cursor.com/marcopolo/m-quic/quic"
+	"quack.marcopolo.io/quic"
 )
 
 type allocationPacketConn struct {

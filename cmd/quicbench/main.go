@@ -24,11 +24,11 @@ import (
 	"testing/fstest"
 	"time"
 
-	"origin.cursor.com/marcopolo/m-quic/internal/callgrind"
-	"origin.cursor.com/marcopolo/m-quic/internal/perfcount"
-	"origin.cursor.com/marcopolo/m-quic/internal/testutil"
-	"origin.cursor.com/marcopolo/m-quic/quic"
-	"origin.cursor.com/marcopolo/m-quic/udp"
+	"quack.marcopolo.io/internal/callgrind"
+	"quack.marcopolo.io/internal/perfcount"
+	"quack.marcopolo.io/internal/testutil"
+	"quack.marcopolo.io/quic"
+	"quack.marcopolo.io/udp"
 )
 
 const callgrindBase = 0x43540000

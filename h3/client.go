@@ -5,7 +5,7 @@ import (
 	"io"
 	"net/url"
 
-	"origin.cursor.com/marcopolo/m-quic/quic"
+	"quack.marcopolo.io/quic"
 )
 
 // Client manages one client-side HTTP/3 session.

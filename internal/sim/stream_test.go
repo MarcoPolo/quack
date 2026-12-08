@@ -8,8 +8,8 @@ import (
 	"path/filepath"
 	"testing"
 
-	"origin.cursor.com/marcopolo/m-quic/hq"
-	"origin.cursor.com/marcopolo/m-quic/internal/testutil"
+	"quack.marcopolo.io/hq"
+	"quack.marcopolo.io/internal/testutil"
 )
 
 func TestSparseFileTransfer(t *testing.T) {

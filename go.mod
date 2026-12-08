@@ -1,4 +1,4 @@
-module origin.cursor.com/marcopolo/m-quic
+module quack.marcopolo.io
 
 go 1.27.3
 

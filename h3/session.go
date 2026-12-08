@@ -1,6 +1,6 @@
 package h3
 
-import "origin.cursor.com/marcopolo/m-quic/quic"
+import "quack.marcopolo.io/quic"
 
 const ALPN = "h3"
 

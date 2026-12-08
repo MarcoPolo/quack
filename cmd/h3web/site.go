@@ -15,7 +15,7 @@ import (
 	"regexp"
 	"strings"
 
-	"origin.cursor.com/marcopolo/m-quic/h3"
+	"quack.marcopolo.io/h3"
 )
 
 const (

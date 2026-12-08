@@ -3,7 +3,7 @@ package h3
 import (
 	"bytes"
 
-	"origin.cursor.com/marcopolo/m-quic/quic"
+	"quack.marcopolo.io/quic"
 )
 
 // ConfigureServerSessions installs HTTP/3's ticket settings policy. Call it

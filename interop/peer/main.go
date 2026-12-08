@@ -18,7 +18,7 @@ import (
 
 	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/qlog"
-	"origin.cursor.com/marcopolo/m-quic/internal/tlsinterop"
+	"quack.marcopolo.io/internal/tlsinterop"
 )
 
 func main() {

@@ -6,9 +6,9 @@ import (
 	"net/netip"
 	"testing"
 
-	"origin.cursor.com/marcopolo/m-quic/hq"
-	"origin.cursor.com/marcopolo/m-quic/internal/testutil"
-	"origin.cursor.com/marcopolo/m-quic/quic"
+	"quack.marcopolo.io/hq"
+	"quack.marcopolo.io/internal/testutil"
+	"quack.marcopolo.io/quic"
 )
 
 func TestRebindWhileAmplificationBlocksDelayedACK(t *testing.T) {

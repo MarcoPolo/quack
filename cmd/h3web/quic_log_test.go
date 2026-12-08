@@ -6,8 +6,8 @@ import (
 	"testing"
 	"time"
 
-	"origin.cursor.com/marcopolo/m-quic/quic"
-	"origin.cursor.com/marcopolo/m-quic/udp"
+	"quack.marcopolo.io/quic"
+	"quack.marcopolo.io/udp"
 )
 
 func TestQUICCloseLine(t *testing.T) {

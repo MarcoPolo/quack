@@ -6,8 +6,8 @@ import (
 	"io"
 	"testing"
 
-	"origin.cursor.com/marcopolo/m-quic/internal/testutil"
-	"origin.cursor.com/marcopolo/m-quic/quic"
+	"quack.marcopolo.io/internal/testutil"
+	"quack.marcopolo.io/quic"
 )
 
 func TestEarlyRequests(t *testing.T) {

@@ -22,8 +22,8 @@ import (
 	"time"
 
 	"golang.org/x/crypto/acme/autocert"
-	"origin.cursor.com/marcopolo/m-quic/h3"
-	"origin.cursor.com/marcopolo/m-quic/udp"
+	"quack.marcopolo.io/h3"
+	"quack.marcopolo.io/udp"
 )
 
 func TestSelfSigned(t *testing.T) {

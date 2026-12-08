@@ -14,11 +14,11 @@ import (
 
 	qgo "github.com/quic-go/quic-go"
 
-	"origin.cursor.com/marcopolo/m-quic/h3"
-	"origin.cursor.com/marcopolo/m-quic/hq"
-	"origin.cursor.com/marcopolo/m-quic/internal/testutil"
-	"origin.cursor.com/marcopolo/m-quic/quic"
-	"origin.cursor.com/marcopolo/m-quic/udp"
+	"quack.marcopolo.io/h3"
+	"quack.marcopolo.io/hq"
+	"quack.marcopolo.io/internal/testutil"
+	"quack.marcopolo.io/quic"
+	"quack.marcopolo.io/udp"
 )
 
 func TestHTTP3FetchMany(t *testing.T) {
