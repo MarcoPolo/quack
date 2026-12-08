@@ -24,6 +24,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -43,17 +44,13 @@ func main() {
 	flag.StringVar(&opt.httpAddr, "http", "", "HTTP redirect and ACME listener (default :80 with -domain, off otherwise)")
 	flag.StringVar(&opt.cert, "cert", "", "PEM certificate file")
 	flag.StringVar(&opt.key, "key", "", "PEM private key file")
-	flag.StringVar(&opt.domain, "domain", "", "public domain for ACME and clone URL")
+	flag.StringVar(&opt.domain, "domain", "", "comma-separated public domains for ACME (first is the default redirect host)")
 	flag.StringVar(&opt.cache, "cache", "./acme-cache", "ACME certificate cache directory")
 	flag.StringVar(&opt.dir, "dir", "", "directory of static files")
 	flag.StringVar(&opt.git, "git", "", "bare Git repo to serve at /m-quic.git/")
 	flag.StringVar(&opt.ticketKeys, "ticket-keys", "", "HTTP/3 session ticket key file (empty keeps keys in memory)")
 	flag.StringVar(&opt.resetKey, "reset-key", "", "QUIC stateless reset key file (defaults to <ticket-keys>.reset)")
 	flag.Parse()
-	if opt.httpAddr == "" && opt.domain != "" {
-		opt.httpAddr = ":80"
-	}
-
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if err := run(ctx, opt); err != nil && !errors.Is(err, context.Canceled) {
@@ -62,8 +59,11 @@ func main() {
 }
 
 func run(ctx context.Context, opt options) error {
-	opt.domain = strings.TrimSuffix(strings.ToLower(opt.domain), ".")
-	app := site{domain: opt.domain}
+	domains := publicDomains(opt.domain)
+	if opt.httpAddr == "" && len(domains) > 0 {
+		opt.httpAddr = ":80"
+	}
+	app := site{domains: domains}
 	for _, item := range []struct {
 		dir  string
 		root **os.Root
@@ -90,7 +90,7 @@ func run(ctx context.Context, opt options) error {
 	}
 	defer sock.Close()
 
-	tlsConfig, manager, err := certificates(opt)
+	tlsConfig, manager, err := certificates(opt, domains)
 	if err != nil {
 		return err
 	}
@@ -130,7 +130,9 @@ func run(ctx context.Context, opt options) error {
 		go refreshTicketKeys(ctx, keys, opt.ticketKeys)
 	}
 	if manager != nil {
-		go refreshCertificate(ctx, manager, app.domain)
+		for _, domain := range domains {
+			go refreshCertificate(ctx, manager, domain)
+		}
 	}
 	errs := make(chan error, 3)
 	udpDone := make(chan struct{})
@@ -163,6 +165,21 @@ func run(ctx context.Context, opt options) error {
 	sock.Close()
 	<-udpDone
 	return err
+}
+
+func publicDomains(value string) []string {
+	var domains []string
+	for part := range strings.SplitSeq(value, ",") {
+		domain := normalizeDomain(strings.TrimSpace(part))
+		if domain != "" && !slices.Contains(domains, domain) {
+			domains = append(domains, domain)
+		}
+	}
+	return domains
+}
+
+func normalizeDomain(name string) string {
+	return strings.ToLower(strings.TrimSuffix(name, "."))
 }
 
 func serveHTTP3(ctx context.Context, sock net.PacketConn, tlsConfig *tls.Config, app site, resetKey [32]byte) error {

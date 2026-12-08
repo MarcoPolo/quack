@@ -10,7 +10,6 @@ import (
 	"errors"
 	"log"
 	"net"
-	"strings"
 	"sync/atomic"
 	"time"
 
@@ -19,10 +18,12 @@ import (
 
 type certificateManager struct {
 	*autocert.Manager
-	current atomic.Pointer[tls.Certificate]
+	// The domain entries are fixed at startup. Each polling goroutine updates
+	// its domain's certificate independently.
+	current map[string]*atomic.Pointer[tls.Certificate]
 }
 
-func certificates(opt options) (*tls.Config, *certificateManager, error) {
+func certificates(opt options, domains []string) (*tls.Config, *certificateManager, error) {
 	if (opt.cert == "") != (opt.key == "") {
 		return nil, nil, errors.New("-cert and -key must be set together")
 	}
@@ -36,16 +37,22 @@ func certificates(opt options) (*tls.Config, *certificateManager, error) {
 		return nil, nil, err
 	}
 	log.Printf("Self-signed certificate SHA-256 fingerprint (lowercase hex): %x", sha256.Sum256(fallback.Certificate[0]))
-	if opt.domain == "" {
+	if len(domains) == 0 {
 		return &tls.Config{Certificates: []tls.Certificate{fallback}}, nil, nil
 	}
-	manager := &certificateManager{Manager: &autocert.Manager{
-		Prompt: autocert.AcceptTOS, HostPolicy: autocert.HostWhitelist(opt.domain),
-		Cache: autocert.DirCache(opt.cache),
-	}}
+	manager := &certificateManager{
+		Manager: &autocert.Manager{
+			Prompt: autocert.AcceptTOS, HostPolicy: autocert.HostWhitelist(domains...),
+			Cache: autocert.DirCache(opt.cache),
+		},
+		current: make(map[string]*atomic.Pointer[tls.Certificate], len(domains)),
+	}
+	for _, domain := range domains {
+		manager.current[domain] = new(atomic.Pointer[tls.Certificate])
+	}
 	return &tls.Config{GetCertificate: func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
-		if strings.EqualFold(strings.TrimSuffix(hello.ServerName, "."), opt.domain) {
-			if cert := manager.current.Load(); cert != nil && time.Now().Before(cert.Leaf.NotAfter) {
+		if current := manager.current[normalizeDomain(hello.ServerName)]; current != nil {
+			if cert := current.Load(); cert != nil && time.Now().Before(cert.Leaf.NotAfter) {
 				return cert, nil
 			}
 		}
@@ -53,7 +60,7 @@ func certificates(opt options) (*tls.Config, *certificateManager, error) {
 	}}, manager, nil
 }
 
-// Only this goroutine calls GetCertificate, which may block during issuance.
+// Each domain has its own goroutine because issuance may block.
 // Polling also picks up renewals performed by autocert.
 func refreshCertificate(ctx context.Context, manager *certificateManager, domain string) {
 	ticker := time.NewTicker(time.Minute)
@@ -67,7 +74,7 @@ func refreshCertificate(ctx context.Context, manager *certificateManager, domain
 		if err != nil {
 			log.Printf("ACME certificate for %s: %v", domain, err)
 		} else {
-			manager.current.Store(cert)
+			manager.current[domain].Store(cert)
 		}
 		select {
 		case <-ctx.Done():

@@ -13,6 +13,7 @@ import (
 	"os"
 	"path"
 	"regexp"
+	"slices"
 	"strings"
 
 	"quack.marcopolo.io/h3"
@@ -24,15 +25,25 @@ const (
 )
 
 type site struct {
-	static, git  *os.Root
-	domain, port string
+	static, git *os.Root
+	domains     []string
+	port        string
+}
+
+func hostname(authority string) string {
+	if host, _, err := net.SplitHostPort(authority); err == nil {
+		return host
+	}
+	return authority
 }
 
 func (s site) authority(host string) string {
-	if s.domain != "" {
-		host = s.domain
-	} else if name, _, err := net.SplitHostPort(host); err == nil {
-		host = name
+	host = hostname(host)
+	if len(s.domains) > 0 {
+		host = normalizeDomain(host)
+		if !slices.Contains(s.domains, host) {
+			host = s.domains[0]
+		}
 	}
 	if s.port != "443" {
 		return net.JoinHostPort(strings.Trim(host, "[]"), s.port)

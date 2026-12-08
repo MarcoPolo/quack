@@ -3,12 +3,17 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
+	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -16,6 +21,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -188,7 +194,7 @@ func gitCommand(t *testing.T, dir string, args ...string) {
 
 func TestHTTPS(t *testing.T) {
 	root, files := testRepository(t)
-	app := site{git: root, domain: "quic.marcopolo.io", port: "443"}
+	app := site{git: root, domains: []string{"quic.marcopolo.io"}, port: "443"}
 	server := httptest.NewUnstartedServer(app)
 	server.EnableHTTP2 = true
 	server.StartTLS()
@@ -247,49 +253,57 @@ func TestHTTPS(t *testing.T) {
 }
 
 func TestHTTPRedirectAndACME(t *testing.T) {
-	app := site{domain: "quic.marcopolo.io", port: "443"}
-	cache := autocert.DirCache(t.TempDir())
-	if err := cache.Put(t.Context(), "test+http-01", []byte("test authorization")); err != nil {
+	app := site{domains: []string{"quic.marcopolo.io", "quack.marcopolo.io"}, port: "443"}
+	_, manager, err := certificates(options{cache: t.TempDir()}, app.domains)
+	if err != nil {
 		t.Fatal(err)
 	}
-	manager := &autocert.Manager{HostPolicy: autocert.HostWhitelist(app.domain), Cache: cache}
-	server := httptest.NewServer(logHTTP(manager.HTTPHandler(http.HandlerFunc(app.redirect))))
-	defer server.Close()
-	client := server.Client()
-	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	if err := manager.Cache.Put(t.Context(), "test+http-01", []byte("test authorization")); err != nil {
+		t.Fatal(err)
+	}
+	handler := logHTTP(manager.HTTPHandler(http.HandlerFunc(app.redirect)))
 	for _, test := range []struct {
-		path, location, body string
-		status               int
+		host, path, location, body string
+		status                     int
 	}{
-		{"/?test=1", "https://quic.marcopolo.io/?test=1", "", 301},
-		{challengePath + "test", "", "test authorization", 200},
+		{"quic.marcopolo.io", "/?test=1", "https://quic.marcopolo.io/?test=1", "", 301},
+		{"QUACK.marcopolo.io.:80", "/quic?test=1", "https://quack.marcopolo.io/quic?test=1", "", 301},
+		{"other.example", "/?test=1", "https://quic.marcopolo.io/?test=1", "", 301},
+		{"quic.marcopolo.io", challengePath + "test", "", "test authorization", 200},
+		{"quack.marcopolo.io", challengePath + "test", "", "test authorization", 200},
+		{"other.example", challengePath + "test", "", "", 403},
 	} {
-		req, err := http.NewRequestWithContext(t.Context(), "GET", server.URL+test.path, nil)
-		if err != nil {
-			t.Fatal(err)
+		req := httptest.NewRequestWithContext(t.Context(), "GET", test.path, nil)
+		req.Host = test.host
+		resp := httptest.NewRecorder()
+		handler.ServeHTTP(resp, req)
+		if test.body != "" && resp.Body.String() != test.body {
+			t.Errorf("%s %s: got %q, want %q", test.host, test.path, resp.Body, test.body)
 		}
-		req.Host = app.domain
-		resp, err := client.Do(req)
-		if err != nil {
-			t.Fatal(err)
+		if resp.Code != test.status || resp.Header().Get("Location") != test.location {
+			t.Errorf("%s %s: got %d, Location %q", test.host, test.path, resp.Code, resp.Header().Get("Location"))
 		}
-		body, err := io.ReadAll(resp.Body)
-		resp.Body.Close()
-		if err != nil {
-			t.Fatal(err)
-		}
-		if test.body != "" && string(body) != test.body {
-			t.Errorf("%s: got %q, want %q", test.path, body, test.body)
-		}
-		if resp.StatusCode != test.status || resp.Header.Get("Location") != test.location {
-			t.Errorf("%s: got %s, Location %q", test.path, resp.Status, resp.Header.Get("Location"))
+	}
+}
+
+func TestPublicDomains(t *testing.T) {
+	for _, test := range []struct {
+		value string
+		want  []string
+	}{
+		{"", nil},
+		{"quic.marcopolo.io", []string{"quic.marcopolo.io"}},
+		{" QUIC.marcopolo.io.,, Quack.marcopolo.io , quic.marcopolo.io", []string{"quic.marcopolo.io", "quack.marcopolo.io"}},
+	} {
+		if got := publicDomains(test.value); !slices.Equal(got, test.want) {
+			t.Errorf("publicDomains(%q) = %v, want %v", test.value, got, test.want)
 		}
 	}
 }
 
 func TestCertificateSelection(t *testing.T) {
-	const domain = "quic.marcopolo.io"
-	cfg, manager, err := certificates(options{domain: domain, cache: t.TempDir()})
+	domains := []string{"quic.marcopolo.io", "quack.marcopolo.io"}
+	cfg, manager, err := certificates(options{cache: t.TempDir()}, domains)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -301,10 +315,66 @@ func TestCertificateSelection(t *testing.T) {
 		}
 		return cert
 	}
-	fallback := get(domain)
-	issued := &tls.Certificate{Leaf: &x509.Certificate{NotAfter: time.Now().Add(time.Hour)}}
-	manager.current.Store(issued)
-	if get(domain) != issued || get("") != fallback || get("other.example") != fallback {
-		t.Fatal("certificate selection did not preserve the fallback for other names")
+	fallback := get("")
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	for _, domain := range domains {
+		if get(domain) != fallback {
+			t.Fatalf("%s: expected fallback before certificate was loaded", domain)
+		}
+		cacheCertificate(t, manager.Cache, domain)
+		go refreshCertificate(ctx, manager, domain)
+	}
+	ticker := time.NewTicker(time.Millisecond)
+	defer ticker.Stop()
+	for _, domain := range domains {
+		cert := get(domain)
+		for cert == fallback {
+			select {
+			case <-ctx.Done():
+				t.Fatalf("%s: certificate was not loaded from cache", domain)
+			case <-ticker.C:
+				cert = get(domain)
+			}
+		}
+		if err := cert.Leaf.VerifyHostname(domain); err != nil {
+			t.Error(err)
+		}
+		if get(strings.ToUpper(domain)+".") != cert {
+			t.Errorf("%s: normalized SNI did not select its cached certificate", domain)
+		}
+	}
+	for _, name := range []string{"", "other.example"} {
+		if get(name) != fallback {
+			t.Errorf("%q: expected fallback certificate", name)
+		}
+	}
+}
+
+func cacheCertificate(t *testing.T, cache autocert.Cache, domain string) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyDER, err := x509.MarshalECPrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	template := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		DNSNames:     []string{domain},
+		NotBefore:    now.Add(-time.Hour),
+		NotAfter:     now.AddDate(0, 0, 90),
+	}
+	certDER, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
+	data = append(data, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certDER})...)
+	if err := cache.Put(t.Context(), domain, data); err != nil {
+		t.Fatal(err)
 	}
 }
