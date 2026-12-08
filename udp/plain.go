@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/netip"
 	"syscall"
+	"time"
 
 	"quack.marcopolo.io/quic"
 )
@@ -59,6 +60,13 @@ func (s *plainSocket) receive(in *batch) (int, error) {
 	in.addresses[0] = unmap(peer)
 	in.packets[0].Data = in.storage[0][:n]
 	return 1, nil
+}
+
+func (s *plainSocket) setReadDeadline(deadline time.Time) error {
+	if s.generic != nil {
+		return s.generic.conn.SetReadDeadline(deadline)
+	}
+	return s.conn.SetReadDeadline(deadline)
 }
 
 func (s *plainSocket) close() {}

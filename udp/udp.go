@@ -504,7 +504,7 @@ func run(ctx context.Context, sock net.PacketConn, peer netip.AddrPort, c *quic.
 				wake = deadline
 			}
 		}
-		if err := sock.SetReadDeadline(readDeadline(ctx, wake)); err != nil {
+		if err := wire.setReadDeadline(readDeadline(ctx, wake)); err != nil {
 			return err
 		}
 		n, err := wire.receive(&in)

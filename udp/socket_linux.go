@@ -7,8 +7,10 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"os"
 	"runtime"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/unix"
@@ -27,6 +29,8 @@ type multiHeader struct {
 type linuxSocket struct {
 	plainSocket
 	raw                            syscall.RawConn
+	readRaw, deadlineRaw           syscall.RawConn
+	deadlineFile                   *os.File
 	readFn, writeFn, gsoFn         func(uintptr) bool
 	readResult, writeResult        syscallResult
 	sendCount                      int
@@ -106,12 +110,21 @@ func newSocket(conn *net.UDPConn, peer netip.AddrPort) (*linuxSocket, error) {
 	if err := s.setPeer(peer); err != nil {
 		return nil, err
 	}
-	s.raw = raw
+	s.raw, s.readRaw = raw, raw
 	s.readFn, s.writeFn, s.gsoFn = s.recvMmsg, s.sendMmsg, s.sendGSOMessage
 	raw.Control(func(fd uintptr) {
 		s.gro = unix.SetsockoptInt(int(fd), unix.IPPROTO_UDP, unix.UDP_GRO, 1) == nil
 	})
 	s.sendBatch, s.recvBatch, s.gso = true, true, true
+	// The file's RawConn returns the poller's deadline error directly.
+	// The UDPConn's RawConn allocates a net.OpError on every expiration.
+	if file, err := conn.File(); err == nil {
+		if deadlineRaw, err := file.SyscallConn(); err == nil && file.SetReadDeadline(time.Time{}) == nil {
+			s.deadlineFile, s.deadlineRaw = file, deadlineRaw
+		} else {
+			file.Close()
+		}
+	}
 	if s.gro {
 		for i := range s.groData {
 			s.groData[i] = make([]byte, groBufferSize)
@@ -336,7 +349,7 @@ func (s *linuxSocket) receive(in *batch) (int, error) {
 			h.SetControllen(len(s.oob[i]))
 			s.messages[i] = multiHeader{header: h}
 		}
-		err := s.raw.Read(s.readFn)
+		err := s.readRaw.Read(s.readFn)
 		n, err := s.readResult.result(err)
 		if err != nil {
 			if !isTimeout(err) && unsupported(err) {
@@ -417,7 +430,25 @@ func (s *linuxSocket) sendMmsg(fd uintptr) bool {
 	return s.sendReady()
 }
 
+func (s *linuxSocket) setReadDeadline(deadline time.Time) error {
+	// Keep the caller's socket deadline in sync for the plain receive fallback
+	// and check for closure of the original descriptor on each driver iteration.
+	if err := s.plainSocket.setReadDeadline(deadline); err != nil {
+		return err
+	}
+	if s.recvBatch && s.deadlineFile != nil {
+		if err := s.deadlineFile.SetReadDeadline(deadline); err != nil {
+			return err
+		}
+		s.readRaw = s.deadlineRaw
+	}
+	return nil
+}
+
 func (s *linuxSocket) close() {
+	if s.deadlineFile != nil {
+		s.deadlineFile.Close()
+	}
 	if s.gro {
 		s.raw.Control(func(fd uintptr) { unix.SetsockoptInt(int(fd), unix.IPPROTO_UDP, unix.UDP_GRO, 0) })
 	}

@@ -320,7 +320,7 @@ func serve(ctx context.Context, sock net.PacketConn, cfg quic.Config, files fs.F
 		if t != quic.Never {
 			wake = minTime(wake, start.Add(time.Duration(t)))
 		}
-		if err := sock.SetReadDeadline(readDeadline(ctx, wake)); err != nil {
+		if err := wire.setReadDeadline(readDeadline(ctx, wake)); err != nil {
 			return err
 		}
 		n, err := wire.receive(&in)
