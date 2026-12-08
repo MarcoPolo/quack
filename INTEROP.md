@@ -8,13 +8,13 @@ The full matrix used quack image `932b6ba`. Targeted reruns at `baebf37` covered
 
 | Client → server | Pass | Unsupported | Fail |
 | --- | --- | --- | --- |
-| m-quic → m-quic | H, DC, LR, C20, M, S, R, Z, B, U, A, L1, L2, C1, C2, 6, V2, BP, BA | 3, E, CM | — |
-| quic-go → m-quic | H, DC, LR, C20, M, S, R, Z, B, U, L1, L2, C1, C2, 6, BP, BA | 3, E, V2, CM | A |
-| quinn → m-quic | H, DC, LR, C20, M, S, R, Z, B, U, A, L1, L2, C1, C2, 6, BP, BA | 3, E, CM | V2 |
-| quicly → m-quic | H, DC, LR, M, S, R, B, A, L1, L2, C1, C2, BP, BA | C20, Z, 3, U, E, V2, CM | 6 |
-| m-quic → quic-go | H, DC, LR, C20, M, S, R, Z, B, U, A, L1, L2, C1, C2, 6, BP, BA | 3, E, V2, CM | — |
-| m-quic → quinn | H, DC, LR, C20, M, S, R, Z, B, U, A, L1, L2, C1, C2, 6, BP, BA | 3, E, V2, CM | — |
-| m-quic → quicly | H, DC, LR, M, S, R, B, U, A, L1, L2, C1, C2, BP, BA | C20, Z, 3, E, V2, CM | 6 |
+| quack → quack | H, DC, LR, C20, M, S, R, Z, B, U, A, L1, L2, C1, C2, 6, V2, BP, BA | 3, E, CM | — |
+| quic-go → quack | H, DC, LR, C20, M, S, R, Z, B, U, L1, L2, C1, C2, 6, BP, BA | 3, E, V2, CM | A |
+| quinn → quack | H, DC, LR, C20, M, S, R, Z, B, U, A, L1, L2, C1, C2, 6, BP, BA | 3, E, CM | V2 |
+| quicly → quack | H, DC, LR, M, S, R, B, A, L1, L2, C1, C2, BP, BA | C20, Z, 3, U, E, V2, CM | 6 |
+| quack → quic-go | H, DC, LR, C20, M, S, R, Z, B, U, A, L1, L2, C1, C2, 6, BP, BA | 3, E, V2, CM | — |
+| quack → quinn | H, DC, LR, C20, M, S, R, Z, B, U, A, L1, L2, C1, C2, 6, BP, BA | 3, E, V2, CM | — |
+| quack → quicly | H, DC, LR, M, S, R, B, U, A, L1, L2, C1, C2, BP, BA | C20, Z, 3, E, V2, CM | 6 |
 
 The test abbreviations are H (handshake), DC (data transfer and clean close), LR (long RTT), C20 (ChaCha20), M (multiplexing), S (Retry), R (resumption), Z (0-RTT), 3 (HTTP/3), B (blackhole), U (key update), E (ECN), A (anti-amplification), L1 (handshake loss), L2 (transfer loss), C1 (handshake corruption), C2 (transfer corruption), 6 (IPv6), V2 (compatible v2 negotiation), BP (port rebinding), BA (address rebinding), and CM (active migration).
 
@@ -31,14 +31,14 @@ Logs are under `/workspace/quic-logs/qir` in `head-932b6ba-srv.txt`, `head-932b6
 ## Expanded runner interop (2026-11-19)
 
 Measured with image 60e5e2b = 08ae927 + 65731bd (v2 before HRR) + 0c673e1 (queue all PATH_RESPONSEs) + 908a61d (complete flights across PTO probes) + 58affca (0-RTT STREAM packing) + 60e5e2b (quicclient exits after sending close). 0c673e1, 58affca and 60e5e2b landed first. 65731bd and 908a61d were held back (see "Held-back commits") and are now relanded on top of the BUG#4 fix as 6696bf6 and 1143e01. See "Fix status" for what has changed since this table was measured.
-Runs: quic-interop-runner on m-quic-bench (VM1) / m-quic-bench-2 (VM2), 2026-11-19 04:45-07:00 PST. Previously failing cells were run twice (results agree unless noted). Logs: VM ~/work/logs/fx-60e5e2b-vm{1,2}.txt, ~/work/logs/mfix-vm{1,2}.txt, ~/work/qir/fx-*/ and mf-*/.
+Runs: quic-interop-runner on bench VM 1 / bench VM 2, 2026-11-19 04:45-07:00 PST. Previously failing cells were run twice (results agree unless noted). Logs: VM ~/work/logs/fx-60e5e2b-vm{1,2}.txt, ~/work/logs/mfix-vm{1,2}.txt, ~/work/qir/fx-*/ and mf-*/.
 
 Legend: **PASS**. **peer** = peer behaviour / runner false positive. **env** = our test host. **BUG#n** = open quack bug (list below). **unimpl** = feature not implemented in quack. **unsupp** = the peer doesn't support it (runner "?").
 Test abbreviations: M multiplexing, Z zerortt, R resumption, S retry, A amplificationlimit, L1/L2 handshake/transfer loss, C1/C2 handshake/transfer corruption, BP/BA rebind-port/addr, CM connectionmigration, U keyupdate, C20 chacha20.
 
 ### Per implementation
 
-| Peer | m-quic **client** -> peer server | peer client -> m-quic **server** |
+| Peer | quack **client** -> peer server | peer client -> quack **server** |
 |---|---|---|
 | aioquic | PASS all (3f2d754, not rerun) | PASS all (3f2d754, not rerun) |
 | picoquic | PASS except A **peer** (runner false positive: server validated our address via its own CID, RFC 9000 §8.1), CM **unimpl**. BP now PASS (0c673e1) | PASS all (3f2d754) |
@@ -100,7 +100,7 @@ Short regression of stage4 (7e795f7): quack client vs quic-go, quinn, quicly ser
 ### Open quack bugs (need Codex), in priority order
 
 1. **BUG#1: client stops probing during the handshake when the server's first flight is lost (RFC 9002 §6.2.2.1, Appendix A.8 `SetLossDetectionTimer`).**
-   - Repro: kwik server vs quack client, `handshakeloss`. It failed in 1 of 2 runs (VM2 `~/work/qir/fx-cli-kwik-2/kwik_m-quic/handshakeloss`, client port 60444).
+   - Repro: kwik server vs quack client, `handshakeloss`. It failed in 1 of 2 runs (VM2 `~/work/qir/fx-cli-kwik-2/kwik_quack/handshakeloss`, client port 60444).
    - The ClientHello (1522 B) spans 2 Initials. The server ACKs them (its Initial pn0 ACKs 1 and pn2 ACKs 5), but every ServerHello-bearing Initial is lost, so the client has no Handshake keys.
    - The client then re-sends CRYPTO that was already ACKed: offset 0+1125 twice (pn6 and pn7), then 1125+397 (pn8 at 49.41 s). After that it sends nothing until the idle timeout.
    - Expected behaviour: until the handshake is confirmed or a Handshake packet is ACKed, the client must keep the PTO armed even with no ack-eliciting packets in flight. It should send an Initial probe (PING/CRYPTO) on each PTO.
@@ -159,36 +159,36 @@ Every build that contains 65731bd fails 13/108 (12%). Builds without it fail 5/1
 - **908a61d** (complete flights across PTO probes) was not tested in isolation and is held on `side/908a61d-pto-flights` (that branch stacks it on all five fixes).
 - Both failures share BUG#4's mechanism: the server's handshake retransmissions lead with CRYPTO data the client already ACKed. Fix BUG#4 first, then reland both commits and rerun this check.
 - Update: after BUG#4 (da63d58) both commits were relanded as 6696bf6 and 1143e01. The rerun of this check (20 runs per VM, 40 cells per build) failed 2/40 on 1143e01 and 1/40 on main 37e227f. That is no regression. One of the 1143e01 failures is BUG#5.
-- Other regression cells with the fixes image are unchanged vs verify6 (client vs quic-go/quinn/quicly servers; server vs m-quic/quicly/quinn clients), apart from known artifacts (quic-go server 51 handshakes; quinn C1/V2).
+- Other regression cells with the fixes image are unchanged vs verify6 (client vs quic-go/quinn/quicly servers; server vs quack/quicly/quinn clients), apart from known artifacts (quic-go server 51 handshakes; quinn C1/V2).
 
 ## HTTP/3 official runner results at 8716409 (2026-11-21)
 
-Image `m-quic:rel-8716409` (also tagged `m-quic:local`). VM1 (client) finished at 11:36:55 PST and VM2 (server) at 11:38:46 PST (America/Los_Angeles, UTC-8).
+Image `quack:rel-8716409` (also tagged `quack:local`). VM1 (client) finished at 11:36:55 PST and VM2 (server) at 11:38:46 PST (America/Los_Angeles, UTC-8).
 
 quack offers `h3` alongside `hq-interop`. The official runner's `http3` testcase selects `h3`. HTTP/3 (RFC 9114) uses stateless QPACK (RFC 9204), with `SETTINGS_QPACK_MAX_TABLE_CAPACITY` and `SETTINGS_QPACK_BLOCKED_STREAMS` both set to 0. Field sections use Required Insert Count 0, static-table references, and raw literals. Huffman is decode-only. The QPACK encoder and decoder streams carry only their type bytes, and the peer may omit them. Dynamic-table references are rejected with `QPACK_DECOMPRESSION_FAILED` (`0x200`). Push, CONNECT, priority, datagrams, and HTTP/3 0-RTT are out of scope.
 
 | Client → server | Result |
 | --- | --- |
-| m-quic → m-quic | pass |
-| m-quic → quic-go | pass |
-| m-quic → quinn | pass |
-| m-quic → quicly | peer unsupported |
-| m-quic → neqo | pass |
-| m-quic → ngtcp2 | pass |
-| m-quic → aioquic | pass |
-| quic-go → m-quic | pass |
-| quinn → m-quic | pass |
-| quicly → m-quic | peer unsupported |
-| neqo → m-quic | pass |
-| ngtcp2 → m-quic | pass |
-| aioquic → m-quic | pass |
+| quack → quack | pass |
+| quack → quic-go | pass |
+| quack → quinn | pass |
+| quack → quicly | peer unsupported |
+| quack → neqo | pass |
+| quack → ngtcp2 | pass |
+| quack → aioquic | pass |
+| quic-go → quack | pass |
+| quinn → quack | pass |
+| quicly → quack | peer unsupported |
+| neqo → quack | pass |
+| ngtcp2 → quack | pass |
+| aioquic → quack | pass |
 
 The quicly interop image does not run `http3`. The runner marked both directions unsupported and created no log directory for either cell.
 
 Short core regression (same as stage6): `handshake`, `transfer`, `multiplexing`, `retry`, `resumption`, `zerortt`, `blackhole`, `keyupdate`, `amplificationlimit`, `handshakeloss`, `transferloss`, `handshakecorruption`, `transfercorruption`, `v2`, `rebind-port`, `rebind-addr`.
 
 - quack client vs quic-go, quinn, and quicly: all supported cells passed. V2 was unsupported on all three peers, and Z was unsupported vs quicly.
-- quack server vs m-quic: all cells passed, including V2.
+- quack server vs quack: all cells passed, including V2.
 - quack server vs quic-go: all supported cells passed. V2 was unsupported.
 - quack server vs quicly: all supported cells passed. Z, U, and V2 were unsupported.
 - quack server vs quinn: all supported cells passed except C1 and V2. In V2, the Quinn client omitted `version_information`, the server stayed on v1, and the runner reported `Wrong version in server Initial. Expected 0x6b3343cf, got {'0x1'}`. In C1, the Quinn client timed out (`connection lost`) on one of 50 files under 30% handshake corruption (`upbeat-extreme-bag`, 0 bytes downloaded). A one-cell `handshakecorruption` rerun on the same image passed. Both results match the previously recorded Quinn C1/V2 artifacts.
@@ -199,7 +199,7 @@ Box verification at `8716409` passed: gofmt, `go vet ./...`, `go test ./...`, `g
 
 ## Pass-2 MUST fixes at e6bb680 (2026-11-21)
 
-Image `m-quic:rel-e6bb680`. VM1 (client) finished at 22:54:56 PST and VM2 (server) at 22:57:04 PST (America/Los_Angeles, UTC-8).
+Image `quack:rel-e6bb680`. VM1 (client) finished at 22:54:56 PST and VM2 (server) at 22:57:04 PST (America/Los_Angeles, UTC-8).
 
 Three commits on `a1c2b35`:
 
@@ -214,7 +214,7 @@ Official runner `http3` results matched `8716409` for the cells run. quack → q
 Short core regression (same cells as stage6 and `8716409`, including `v2`, `rebind-port`, and `rebind-addr`):
 
 - quack client vs quic-go, quinn, and quicly: all supported cells passed, including BP and BA. V2 was unsupported on all three peers, and Z was unsupported vs quicly. No failures.
-- quack server vs m-quic: all cells passed, including V2, BP, and BA.
+- quack server vs quack: all cells passed, including V2, BP, and BA.
 - quack server vs quic-go: all supported cells passed, including BP and BA. V2 was unsupported.
 - quack server vs quicly: all supported cells passed, including BP and BA. Z, U, and V2 were unsupported.
 - quack server vs quinn: all supported cells passed, including C1, BP, and BA, except V2 (known Quinn-image artifact: `Wrong version in server Initial. Expected 0x6b3343cf, got {'0x1'}`).
@@ -225,7 +225,7 @@ Box verification at `e6bb680` passed: gofmt, `go vet ./...`, `go test ./...`, `g
 
 ## HTTP/3 datagrams at 5442b43 (2026-11-21)
 
-Image `m-quic:rel-5442b43`. VM1 (client) finished at 23:40:51 PST and VM2 (server) at 23:42:37 PST (America/Los_Angeles, UTC-8).
+Image `quack:rel-5442b43`. VM1 (client) finished at 23:40:51 PST and VM2 (server) at 23:42:37 PST (America/Los_Angeles, UTC-8).
 
 Two commits on `3e7e700`.
 
@@ -294,19 +294,19 @@ The quic-interop-runner matrix paired the quack server with quack, quic-go, Quin
 
 - **PEER · Quinn client → quack, V2.** The runner reports a failure because the Quinn interop image lacks v2 support.
 - **PEER · Quinn client → quack, L1.** The coalesced client Finished and 1-RTT STREAM request were lost (`srv-3f2d754` / `slc-3f2d754-1`, port 35137). Quinn retransmitted Finished and confirmed the handshake. Its 1-RTT PTO probes (packets 5–10 at 8.1, 15.0, and 28.9 s) carried only `NEW_CONNECTION_ID`, leaving the request unrecovered as the PTO backed off exponentially. Quinn's packets 1–4 were ACK-only, so quack sent no standalone ACK to trigger packet-threshold loss detection for packet 0. A possible quack mitigation is to carry ACK ranges for received ACK-only 1-RTT packets on PING or PMTU probes, as `4dd452b` and `5052eda` do in Handshake and Initial. [RFC 9000 §13.2.1](https://www.rfc-editor.org/rfc/rfc9000.html#section-13.2.1)
-- **PEER · quack → Quinn server, C1.** Every Initial carrying ServerHello was corrupted (coalesced packet 1 and packets 4 and 6 in `cli-3f2d754/quinn_m-quic`, port 40893). After about 41.3 s, Quinn sent only Handshake PTO probes, which the client could not decrypt. Quinn stopped sending Initial ACKs and retransmitting ServerHello even though quack's Initial retransmissions carried ACK ranges (`5052eda`).
-- **PEER / RUNNER · quack → quic-go server, C1.** The runner reported `Expected 50 handshakes. Got: 51` (`cli-3f2d754/quic-go_m-quic`, port 49842). quic-go sent only ACK-only Initials under SCID `ad66d2ea`. About 7 s later, a retransmitted ClientHello with the same client DCID `2e9ef230ddbc5f63` created a second server connection under SCID `fea067b6`. The client completed on the second connection. The runner counts distinct server Initial SCIDs, so it counted both.
+- **PEER · quack → Quinn server, C1.** Every Initial carrying ServerHello was corrupted (coalesced packet 1 and packets 4 and 6 in `cli-3f2d754/quinn_quack`, port 40893). After about 41.3 s, Quinn sent only Handshake PTO probes, which the client could not decrypt. Quinn stopped sending Initial ACKs and retransmitting ServerHello even though quack's Initial retransmissions carried ACK ranges (`5052eda`).
+- **PEER / RUNNER · quack → quic-go server, C1.** The runner reported `Expected 50 handshakes. Got: 51` (`cli-3f2d754/quic-go_quack`, port 49842). quic-go sent only ACK-only Initials under SCID `ad66d2ea`. About 7 s later, a retransmitted ClientHello with the same client DCID `2e9ef230ddbc5f63` created a second server connection under SCID `fea067b6`. The client completed on the second connection. The runner counts distinct server Initial SCIDs, so it counted both.
 
 The three L1/C1 reruns per peer pairing are recorded in `~/work/logs/verify6-3f2d754-vm2.txt` (server) and `~/work/logs/verify6-3f2d754-vm1.txt` (client).
 
 | Client → server | L1 pass / fail | C1 pass / fail |
 | --- | --- | --- |
-| quic-go → m-quic | 2 / 1 | 3 / 0 |
-| Quinn → m-quic | 1 / 2 | 3 / 0 |
-| quicly → m-quic | 3 / 0 | 3 / 0 |
-| m-quic → quic-go | 3 / 0 | 3 / 0 |
-| m-quic → Quinn | 3 / 0 | 1 / 2 |
-| m-quic → quicly | 3 / 0 | 3 / 0 |
+| quic-go → quack | 2 / 1 | 3 / 0 |
+| Quinn → quack | 1 / 2 | 3 / 0 |
+| quicly → quack | 3 / 0 | 3 / 0 |
+| quack → quic-go | 3 / 0 | 3 / 0 |
+| quack → Quinn | 3 / 0 | 1 / 2 |
+| quack → quicly | 3 / 0 | 3 / 0 |
 
 The quic-go client L1 miss in VM2 run 3 was a loss timeout (`slc-3f2d754-3`, port 46127). The simulator dropped all three retransmissions of the last two missing ServerHello bytes. quic-go timed out on connection 44 and exited, and the runner reported `Expected 50 handshakes. Got: 44`.
 
@@ -334,7 +334,7 @@ Run from a clean checkout to associate the result with its reported commit. The 
 
 ## Evidence and workloads
 
-The in-memory packet simulator compared SHA-256 digests of sparse files of 52,428,800 and 1,073,741,824 bytes. Run `go test -count=1 -run TestSparseFileTransfer -v ./internal/sim` for the 50 MiB case and set `MQUIC_LARGE_TRANSFER=1` for the 1 GiB case. The default CLI configuration also downloaded both sizes over IPv4 loopback and passed byte-for-byte comparison. The local interop script passed all 73 applicable cells at the tested revision.
+The in-memory packet simulator compared SHA-256 digests of sparse files of 52,428,800 and 1,073,741,824 bytes. Run `go test -count=1 -run TestSparseFileTransfer -v ./internal/sim` for the 50 MiB case and set `QUACK_LARGE_TRANSFER=1` for the 1 GiB case. The default CLI configuration also downloaded both sizes over IPv4 loopback and passed byte-for-byte comparison. The local interop script passed all 73 applicable cells at the tested revision.
 
 Every supported cell compares all downloaded bytes against the source. An ours client reports each connection attempt, its completed stream count, handshake confirmation, TLS cipher and PSK state, early-data status, QUIC version, accepted Retry, and key-update initiation and peer confirmation. An ours server reports the same handshake state, served stream counts, validated Retry token, and confirmed key update, keyed by its local CID. The runner applies these checks to **both** endpoints in the ours-to-ours row and to the ours endpoint in every other row. Foreign-client checks below are required in addition to the server checks.
 
@@ -422,7 +422,7 @@ Fresh `go run ./cmd/quicbench -counter=auto -n 15` Callgrind runs on `b93c93c` a
 
 ### quack as client
 
-The official image was `932b6ba`. The evidence is under `/workspace/quic-logs/qir/evidence-cli/<server>_m-quic/<test>/`. For the 0-RTT rows, the three test values are protected client 1-RTT bytes from the same deterministic workload with the image code, the branch at `832b264` (including `8ebd408`), and the short-request send ceiling plus the client CID change. The simulated responder verifies all 40 exchanges, delays Initial feedback by 25 ms, and models the observed replay volume. The official limit is 5,000 bytes across both connections.
+The official image was `932b6ba`. The evidence is under `/workspace/quic-logs/qir/evidence-cli/<server>_quack/<test>/`. For the 0-RTT rows, the three test values are protected client 1-RTT bytes from the same deterministic workload with the image code, the branch at `832b264` (including `8ebd408`), and the short-request send ceiling plus the client CID change. The simulated responder verifies all 40 exchanges, delays Initial feedback by 25 ms, and models the observed replay volume. The official limit is 5,000 bytes across both connections.
 
 | Failure | Classification | Evidence | Fix commit |
 | --- | --- | --- | --- |

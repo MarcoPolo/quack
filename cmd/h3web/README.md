@@ -12,7 +12,7 @@ the ticket key file's parent directory and make it writable by the server user.
 ```sh
 go run ./cmd/h3web -addr :443 -domain quic.marcopolo.io,quack.marcopolo.io \
   -cache /var/lib/h3web/acme -ticket-keys /var/lib/h3web/ticket-keys \
-  -git /srv/git/m-quic.git
+  -git /srv/git/quack.git
 ```
 
 `-domain` accepts a single host or a comma-separated list. The HTTP listener
@@ -20,10 +20,14 @@ defaults to `:80` and serves ACME HTTP-01 challenges for each host. Redirects
 preserve a configured host and use the first listed host otherwise. Both
 TCP HTTPS and HTTP/3 select the certificate by SNI.
 
-The quack repository is available at `https://quack.marcopolo.io/quack.git`.
-Both `/quack.git/` and the legacy `/m-quic.git/` serve the bare repo passed to
-`-git`. GET and HEAD requests to `quack.marcopolo.io` with `?go-get=1` receive
-Go import metadata on any path.
+Clone the quack repository from `https://github.com/MarcoPolo/quack`.
+The optional `-git` flag serves a local bare repo at `/quack.git/`.
+
+GET and HEAD requests to `quack.marcopolo.io` with `?go-get=1` serve vanity
+metadata on any path. The `go-import` tag points to the GitHub repository,
+and `go-source` links to directories and file lines on `main`. Use
+`-go-repo` to override the repository URL for both tags. It defaults to
+`https://github.com/MarcoPolo/quack` and requires an HTTPS URL.
 
 ```sh
 go get quack.marcopolo.io@latest

@@ -21,8 +21,8 @@ func TestLoopback(t *testing.T) {
 		t.Skip("uses real loopback UDP sockets")
 	}
 	_, quiclyErr := exec.LookPath(quiclyBinary())
-	for _, server := range []string{mQuic, quicGo, quicly} {
-		for _, client := range []string{mQuic, quicGo, quicly} {
+	for _, server := range []string{implQuack, quicGo, quicly} {
+		for _, client := range []string{implQuack, quicGo, quicly} {
 			t.Run(client+"_to_"+server, func(t *testing.T) {
 				if (server == quicly || client == quicly) && quiclyErr != nil {
 					t.Skipf("quicly CLI unavailable (%v). Set QUICLY_BIN to enable", quiclyErr)
@@ -160,12 +160,12 @@ func checkSocketSample(t *testing.T, sample connectionSample) {
 		sample.UDPPayloadCeiling < 1200 || sample.ReceiveBuffer <= 0 || sample.SendBuffer <= 0 {
 		t.Fatalf("invalid socket or CPU sample: %+v", sample)
 	}
-	if sample.Impl == mQuic {
+	if sample.Impl == implQuack {
 		if sample.PLPMTU < 1200 || sample.PLPMTU > sample.UDPPayloadCeiling {
-			t.Fatalf("invalid m-quic PLPMTU: %+v", sample)
+			t.Fatalf("invalid quack PLPMTU: %+v", sample)
 		}
 		if sample.Sender == nil || sample.Sender.PeakCwnd <= 0 || sample.Sender.PeakBytesInFlight <= 0 {
-			t.Fatalf("missing m-quic sender stats: %+v", sample.Sender)
+			t.Fatalf("missing quack sender stats: %+v", sample.Sender)
 		}
 		if sample.Type == "connection" && sample.Bytes >= 1<<20 && sample.GSO && sample.Sender.GSOBatches == 0 {
 			t.Fatal("missing server GSO batches")

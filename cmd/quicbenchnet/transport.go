@@ -29,13 +29,13 @@ import (
 const quicGoPayloadCeiling = 1452
 
 func serve(ctx context.Context, impl string, sock *net.UDPConn, tlsConfig *tls.Config, report func(any) error) error {
-	if impl == mQuic {
-		return serveMQuic(ctx, sock, tlsConfig, report)
+	if impl == implQuack {
+		return serveQuack(ctx, sock, tlsConfig, report)
 	}
 	return serveQuicGo(ctx, sock, tlsConfig, report)
 }
 
-func serveMQuic(ctx context.Context, sock *net.UDPConn, tlsConfig *tls.Config, report func(any) error) error {
+func serveQuack(ctx context.Context, sock *net.UDPConn, tlsConfig *tls.Config, report func(any) error) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	var reportErr error
@@ -55,7 +55,7 @@ func serveMQuic(ctx context.Context, sock *net.UDPConn, tlsConfig *tls.Config, r
 			delete(starts, e.ID)
 			// quicly closes with transport NO_ERROR after its download.
 			if e.Streams > 0 && e.PeerClose != nil && e.PeerClose.Code == 0 {
-				sample := connectionSample{Impl: mQuic, Bytes: e.BytesServed, PLPMTU: e.PLPMTU,
+				sample := connectionSample{Impl: implQuack, Bytes: e.BytesServed, PLPMTU: e.PLPMTU,
 					Sender: &senderSample{e.Sender, e.Recovery, e.SocketSend}}
 				reportErr = reportServer(report, sock, start, sample, e.Socket.GSO, e.Socket.GRO, quic.DatagramSize)
 			}
@@ -240,7 +240,7 @@ func fetch(ctx context.Context, impl string, peer netip.AddrPort, size int64, tl
 	path := "/" + strconv.FormatInt(size, 10)
 	var gso, gro bool
 	ceiling := quic.DatagramSize
-	if impl == mQuic {
+	if impl == implQuack {
 		conf := quic.Config{TLS: tlsConfig, Random: rand.Reader, WallTime: time.Now(), EnableSenderStats: true}
 		requests := []udp.Request{{Path: path, Destination: d, Complete: d.finish}}
 		options := udp.FetchOptions{ReturnAfterClose: true, Report: func(e udp.ClientEvent) {

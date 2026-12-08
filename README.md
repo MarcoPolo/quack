@@ -1,7 +1,5 @@
 # quack
 
-This project was formerly called m-quic.
-
 A from-scratch QUIC v1 and v2 transport with a caller-driven core, Linux UDP adapter, and hq-interop file transfer. See [DESIGN.md](DESIGN.md) for the API, ownership rules, and current limits.
 
 Add the module to a Go project with `go get quack.marcopolo.io@latest`.
@@ -46,9 +44,9 @@ port 443 reachable, and run:
 ```sh
 go run ./cmd/h3web -addr :443 -domain quic.marcopolo.io,quack.marcopolo.io \
   -cache /var/lib/h3web/acme -ticket-keys /var/lib/h3web/ticket-keys \
-  -git /srv/git/m-quic.git
+  -git /srv/git/quack.git
 curl --http3 https://quic.marcopolo.io/
-git clone https://quack.marcopolo.io/quack.git
+git clone https://github.com/MarcoPolo/quack
 ```
 
 Pass one domain or a comma-separated list to `-domain`. The plain HTTP listener
@@ -68,10 +66,13 @@ Successful responses advertise HTTP/3 via `Alt-Svc` using the HTTPS port
 (`h3=":443"` in production). TCP HTTPS supports HTTP/2 and HTTP/1.1.
 Use `-dir ./www` to serve static files and directory indexes alongside the
 landing page. The optional bare repo is served read-only over either
-transport using Git dumb HTTP at `/quack.git/` and the legacy `/m-quic.git/`.
-Run `git --git-dir=/srv/git/m-quic.git update-server-info` after updating the repo.
-Requests to `quack.marcopolo.io` with `?go-get=1` receive Go import metadata
-on the root and package paths.
+transport using Git dumb HTTP at `/quack.git/`.
+Run `git --git-dir=/srv/git/quack.git update-server-info` after updating the repo.
+GET and HEAD requests to `quack.marcopolo.io` with `?go-get=1` serve vanity
+metadata on any path. The `go-import` tag points to
+`https://github.com/MarcoPolo/quack`, and the `go-source` tag links to
+directories and file lines on `main`. Set `-go-repo` to use a different HTTPS
+repository URL for both tags.
 
 ## Verify
 
@@ -107,4 +108,4 @@ Run `interop/run-local.sh` on Linux with the local peers described in [INTEROP.m
 
 The v2 column covers a compatible v1-to-v2 switch between our endpoints and direct v2 in both quic-go fixture directions.
 
-The [runner endpoint](run_endpoint.sh) uses the simulator base image and its `/certs`, `/www`, `/downloads`, and `/logs` mounts. Build it with `sudo docker build -t m-quic:local .` in an environment with Docker. [QUIC Interop Runner endpoint contract](https://github.com/quic-interop/quic-interop-runner/blob/master/quic.md)
+The [runner endpoint](run_endpoint.sh) uses the simulator base image and its `/certs`, `/www`, `/downloads`, and `/logs` mounts. Build it with `sudo docker build -t quack:local .` in an environment with Docker. [QUIC Interop Runner endpoint contract](https://github.com/quic-interop/quic-interop-runner/blob/master/quic.md)

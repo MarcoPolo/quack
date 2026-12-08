@@ -36,9 +36,9 @@ import (
 )
 
 const (
-	gitPath       = "/" + gitRepo
-	legacyGitPath = "/" + legacyGitRepo
-	vanityMeta    = `<meta name="go-import" content="quack.marcopolo.io git https://quack.marcopolo.io/quack.git">`
+	gitPath      = "/" + gitRepo
+	vanityMeta   = `<meta name="go-import" content="quack.marcopolo.io git https://github.com/MarcoPolo/quack">`
+	vanitySource = `<meta name="go-source" content="quack.marcopolo.io https://github.com/MarcoPolo/quack https://github.com/MarcoPolo/quack/tree/main{/dir} https://github.com/MarcoPolo/quack/blob/main{/dir}/{file}#L{line}">`
 )
 
 func TestSelfSigned(t *testing.T) {
@@ -113,13 +113,12 @@ func TestServe(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			done := make(chan error, 1)
 			gitRoot, gitFiles := testRepository(t)
-			app := site{static: mode.root, git: gitRoot, port: strconv.Itoa(int(peer.Port()))}
+			app := site{static: mode.root, git: gitRoot, port: strconv.Itoa(int(peer.Port())), goRepo: defaultGoRepo}
 			go func() {
 				done <- serveHTTP3(ctx, server, &tls.Config{Certificates: []tls.Certificate{cert}}, app, [32]byte{})
 			}()
 			for name, contents := range gitFiles {
 				mode.pages[gitPath+"/"+name] = contents
-				mode.pages[legacyGitPath+"/"+name] = contents
 			}
 			defer func() {
 				cancel()
@@ -134,7 +133,7 @@ func TestServe(t *testing.T) {
 					t.Fatal(err)
 				}
 				if path == "/" {
-					for _, part := range []string{"<title>quack</title>", "<h1>quack</h1>", "HTTP/3", "git clone https://quack.marcopolo.io/quack.git"} {
+					for _, part := range []string{"<title>quack</title>", "<h1>quack</h1>", "HTTP/3", "git clone https://github.com/MarcoPolo/quack"} {
 						if !strings.Contains(body.String(), part) {
 							t.Errorf("demo page missing %q: %s", part, &body)
 						}
@@ -143,7 +142,7 @@ func TestServe(t *testing.T) {
 					t.Errorf("%s: got %q, want %q", path, &body, want)
 				}
 			}
-			for _, path := range []string{"/missing", "/%2e%2e/index.html", gitPath + "/../HEAD", legacyGitPath + "/config"} {
+			for _, path := range []string{"/missing", "/%2e%2e/index.html", gitPath + "/../HEAD"} {
 				var body bytes.Buffer
 				err := udp.Fetch(ctx, listen(), peer, clientTLS, path, &body, nil)
 				var status *h3.StatusError
@@ -166,7 +165,7 @@ func TestServe(t *testing.T) {
 				if err := udp.FetchManyWithOptions(ctx, listen(), peer, cfg, requests, nil, opts); err != nil {
 					t.Fatal(err)
 				}
-				if test.wantMeta && !strings.Contains(body.String(), vanityMeta) ||
+				if test.wantMeta && (!strings.Contains(body.String(), vanityMeta) || !strings.Contains(body.String(), vanitySource)) ||
 					!test.wantMeta && strings.Contains(body.String(), `name="go-import"`) {
 					t.Errorf("%s%s: unexpected body %q", test.host, test.path, &body)
 				}
@@ -201,7 +200,7 @@ func testRepository(t *testing.T) (*os.Root, map[string]string) {
 	repo := filepath.Join(dir, "repo.git")
 	gitCommand(t, dir, "init", "source")
 	source := filepath.Join(dir, "source")
-	if err := os.WriteFile(filepath.Join(source, "README"), []byte("m-quic"), 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(source, "README"), []byte("quack"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	gitCommand(t, source, "add", "README")
@@ -251,7 +250,6 @@ func TestHTTPS(t *testing.T) {
 		{"HEAD", "/", "", "text/html; charset=utf-8", 200},
 		{"GET", gitPath + "/HEAD", files["HEAD"], "text/plain; charset=utf-8", 200},
 		{"GET", gitPath + "/info/refs", files["info/refs"], "text/plain; charset=utf-8", 200},
-		{"GET", legacyGitPath + "/info/refs", files["info/refs"], "text/plain; charset=utf-8", 200},
 		{"POST", gitPath + "/git-receive-pack", "", "", 405},
 		{"GET", "/missing", "", "", 404},
 	} {
@@ -275,7 +273,7 @@ func TestHTTPS(t *testing.T) {
 			t.Errorf("%s: Alt-Svc = %q", test.path, resp.Header.Get("Alt-Svc"))
 		}
 		if test.method == "GET" && test.path == "/" {
-			for _, part := range []string{test.body, "served over HTTP/2", "git clone https://quack.marcopolo.io/quack.git"} {
+			for _, part := range []string{test.body, "served over HTTP/2", "git clone https://github.com/MarcoPolo/quack"} {
 				if !strings.Contains(string(body), part) {
 					t.Errorf("landing page missing %q: %s", part, body)
 				}
@@ -288,13 +286,10 @@ func TestHTTPS(t *testing.T) {
 		}
 	}
 	dir := t.TempDir()
-	for _, path := range []string{gitPath, legacyGitPath} {
-		clone := strings.TrimPrefix(path, "/")
-		gitCommand(t, dir, "-c", "http.sslVerify=false", "clone", server.URL+path, clone)
-		data, err := os.ReadFile(filepath.Join(dir, clone, "README"))
-		if err != nil || string(data) != "m-quic" {
-			t.Fatalf("%s: cloned README = %q, %v", path, data, err)
-		}
+	gitCommand(t, dir, "-c", "http.sslVerify=false", "clone", server.URL+gitPath, "clone")
+	data, err := os.ReadFile(filepath.Join(dir, "clone", "README"))
+	if err != nil || string(data) != "quack" {
+		t.Fatalf("cloned README = %q, %v", data, err)
 	}
 }
 
@@ -306,7 +301,7 @@ func TestVanityHTTP2(t *testing.T) {
 	defer client.Close()
 	go (&http2.Server{}).ServeConn(server, &http2.ServeConnOpts{
 		Context: ctx,
-		Handler: site{port: "443"},
+		Handler: site{port: "443", goRepo: defaultGoRepo},
 	})
 	conn, err := (&http2.Transport{}).NewClientConn(client)
 	if err != nil {
@@ -346,8 +341,40 @@ func TestVanityHTTP2(t *testing.T) {
 		}
 		if !strings.Contains(string(body), test.contains) ||
 			(test.contains == "" && len(body) != 0) ||
-			(test.contains != vanityMeta && bytes.Contains(body, []byte(`name="go-import"`))) {
+			(test.contains == vanityMeta && (!bytes.Contains(body, []byte(vanitySource)) ||
+				!bytes.Contains(body, []byte("<body>go get quack.marcopolo.io</body>")))) ||
+			(test.contains != vanityMeta && (bytes.Contains(body, []byte(`name="go-import"`)) || bytes.Contains(body, []byte(`name="go-source"`)))) {
 			t.Errorf("%s %s: unexpected body %q", test.method, req.URL, body)
+		}
+	}
+}
+
+func TestCustomGoRepo(t *testing.T) {
+	repo, err := parseGoRepo("https://git.example.org/team/project/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	app := site{port: "443", goRepo: repo}
+	req := httptest.NewRequest("GET", "https://quack.marcopolo.io/pkg?go-get=1", nil)
+	resp := httptest.NewRecorder()
+	app.ServeHTTP(resp, req)
+	if resp.Code != http.StatusOK {
+		t.Fatalf("got HTTP status %d", resp.Code)
+	}
+	for _, tag := range []string{
+		`<meta name="go-import" content="quack.marcopolo.io git https://git.example.org/team/project">`,
+		`<meta name="go-source" content="quack.marcopolo.io https://git.example.org/team/project https://git.example.org/team/project/tree/main{/dir} https://git.example.org/team/project/blob/main{/dir}/{file}#L{line}">`,
+	} {
+		if !strings.Contains(resp.Body.String(), tag) {
+			t.Errorf("missing %s in %q", tag, resp.Body)
+		}
+	}
+}
+
+func TestInvalidGoRepo(t *testing.T) {
+	for _, repo := range []string{"", "http://example.org/repo", "https:/repo", "https://example.org/my repo", "https://example.org/repo?query", "https://example.org/repo#fragment"} {
+		if err := run(t.Context(), options{goRepo: repo}); err == nil || !strings.Contains(err.Error(), "-go-repo must be an HTTPS repository URL") {
+			t.Errorf("-go-repo %q: got %v", repo, err)
 		}
 	}
 }

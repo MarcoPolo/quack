@@ -242,7 +242,7 @@ func runQuicGo(ctx context.Context, sock net.PacketConn, cfg *tls.Config, server
 	return nil
 }
 
-func runMQuic(ctx context.Context, sock *net.UDPConn, cfg *tls.Config, server bool, peer, dir string, body *sink, m *measurement, packets *packetSizes) error {
+func runQuack(ctx context.Context, sock *net.UDPConn, cfg *tls.Config, server bool, peer, dir string, body *sink, m *measurement, packets *packetSizes) error {
 	conf := quic.Config{TLS: cfg, Random: rand.Reader, WallTime: time.Now(), MaxUDPPayloadSize: payloadCap}
 	obs := &observer{packets: packets}
 	if server {
@@ -290,8 +290,8 @@ func worker(impl string, server bool, peer, dir string, verify, diagnostic, prof
 	}
 	start := time.Now()
 	switch impl {
-	case "m-quic":
-		err = runMQuic(ctx, sock, cfg, server, peer, dir, body, m, packets)
+	case "quack":
+		err = runQuack(ctx, sock, cfg, server, peer, dir, body, m, packets)
 	case "quic-go":
 		var conn net.PacketConn = sock
 		if diagnostic {
@@ -330,7 +330,7 @@ func worker(impl string, server bool, peer, dir string, verify, diagnostic, prof
 }
 
 func main() {
-	impl := flag.String("impl", "", "m-quic or quic-go")
+	impl := flag.String("impl", "", "quack or quic-go")
 	server := flag.Bool("server", false, "serve one transfer")
 	peer := flag.String("peer", "", "server UDP address")
 	dir := flag.String("dir", "", "fixture directory")

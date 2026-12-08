@@ -28,10 +28,10 @@ import (
 )
 
 const (
-	mQuic   = "m-quic"
-	quicGo  = "quic-go"
-	quicly  = "quicly"
-	timeout = 120 * time.Second
+	implQuack = "quack"
+	quicGo    = "quic-go"
+	quicly    = "quicly"
+	timeout   = 120 * time.Second
 )
 
 func listenUDP(addr netip.AddrPort) (*net.UDPConn, error) {
@@ -78,7 +78,7 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 		return errors.New("usage: quicbenchnet server|client [flags]")
 	}
 	flags := flag.NewFlagSet(args[0], flag.ContinueOnError)
-	impl := flags.String("impl", mQuic, "m-quic, quicly, or quic-go")
+	impl := flags.String("impl", implQuack, "quack, quicly, or quic-go")
 	quiclyBin := flags.String("quicly-bin", quiclyBinary(), "quicly CLI path (default from QUICLY_BIN or PATH)")
 	report := json.NewEncoder(out)
 
@@ -150,7 +150,7 @@ func parseFlags(flags *flag.FlagSet, args []string, impl *string) error {
 	if flags.NArg() != 0 {
 		return fmt.Errorf("unexpected arguments %q", flags.Args())
 	}
-	if *impl != mQuic && *impl != quicGo && *impl != quicly {
+	if *impl != implQuack && *impl != quicGo && *impl != quicly {
 		return fmt.Errorf("unknown implementation %q", *impl)
 	}
 	return nil

@@ -11,8 +11,8 @@ import subprocess
 import tempfile
 
 SIZE = 10 * 1024 * 1024
-PAIRS = (("m-quic", "m-quic"), ("quic-go", "quic-go"),
-         ("m-quic", "quic-go"), ("quic-go", "m-quic"))
+PAIRS = (("quack", "quack"), ("quic-go", "quic-go"),
+         ("quack", "quic-go"), ("quic-go", "quack"))
 ROLES = ("client", "server")
 
 

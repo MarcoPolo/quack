@@ -18,10 +18,10 @@ func TestReordering(t *testing.T) {
 		name             string
 		qServer, qClient bool
 	}{
-		{name: "m-quic_to_m-quic"},
+		{name: "quack_to_quack"},
 		{name: "quic-go_to_quic-go", qServer: true, qClient: true},
-		{name: "quic-go_to_m-quic", qServer: true},
-		{name: "m-quic_to_quic-go", qClient: true},
+		{name: "quic-go_to_quack", qServer: true},
+		{name: "quack_to_quic-go", qClient: true},
 	} {
 		for _, mode := range []string{"baseline", "reordered"} {
 			t.Run(pair.name+"/"+mode, func(t *testing.T) {

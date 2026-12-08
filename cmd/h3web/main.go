@@ -8,7 +8,7 @@
 // available immediately while Let's Encrypt issues certificates in the background.
 //
 // Alt-Svc advertises HTTP/3 on the shared HTTPS port. Use curl --http3 or
-// --http3-only to test it, or git clone https://quack.marcopolo.io/quack.git
+// --http3-only to test it, or git clone https://github.com/MarcoPolo/quack
 // to fetch the published repository.
 package main
 
@@ -28,6 +28,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode"
 
 	"quack.marcopolo.io/h3"
 	"quack.marcopolo.io/quic"
@@ -35,7 +36,7 @@ import (
 )
 
 type options struct {
-	addr, httpAddr, cert, key, domain, cache, dir, git, ticketKeys, resetKey string
+	addr, httpAddr, cert, key, domain, cache, dir, git, ticketKeys, resetKey, goRepo string
 }
 
 func main() {
@@ -47,7 +48,8 @@ func main() {
 	flag.StringVar(&opt.domain, "domain", "", "comma-separated public domains for ACME (first is the default redirect host)")
 	flag.StringVar(&opt.cache, "cache", "./acme-cache", "ACME certificate cache directory")
 	flag.StringVar(&opt.dir, "dir", "", "directory of static files")
-	flag.StringVar(&opt.git, "git", "", "bare Git repo to serve at /quack.git/ and /m-quic.git/")
+	flag.StringVar(&opt.git, "git", "", "bare Git repo to serve at /quack.git/")
+	flag.StringVar(&opt.goRepo, "go-repo", defaultGoRepo, "HTTPS repository URL for Go vanity metadata")
 	flag.StringVar(&opt.ticketKeys, "ticket-keys", "", "HTTP/3 session ticket key file (empty keeps keys in memory)")
 	flag.StringVar(&opt.resetKey, "reset-key", "", "QUIC stateless reset key file (defaults to <ticket-keys>.reset)")
 	flag.Parse()
@@ -59,11 +61,15 @@ func main() {
 }
 
 func run(ctx context.Context, opt options) error {
+	goRepo, err := parseGoRepo(opt.goRepo)
+	if err != nil {
+		return err
+	}
 	domains := publicDomains(opt.domain)
 	if opt.httpAddr == "" && len(domains) > 0 {
 		opt.httpAddr = ":80"
 	}
-	app := site{domains: domains}
+	app := site{domains: domains, goRepo: goRepo}
 	for _, item := range []struct {
 		dir  string
 		root **os.Root
@@ -165,6 +171,16 @@ func run(ctx context.Context, opt options) error {
 	sock.Close()
 	<-udpDone
 	return err
+}
+
+func parseGoRepo(value string) (string, error) {
+	repo := strings.TrimRight(value, "/")
+	u, err := url.Parse(repo)
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil ||
+		strings.ContainsAny(repo, "?#") || strings.IndexFunc(repo, unicode.IsSpace) >= 0 {
+		return "", errors.New("-go-repo must be an HTTPS repository URL without credentials, a query, or a fragment")
+	}
+	return repo, nil
 }
 
 func publicDomains(value string) []string {

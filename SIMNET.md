@@ -46,19 +46,19 @@ Each pairing downloads 1 MiB over the same 10 Mbit/s bottleneck and 30 ms base R
 
 | Server → client | Baseline before | Reordered before | Baseline after | Reordered after |
 | --- | ---: | ---: | ---: | ---: |
-| m-quic → m-quic | 8.404 | 1.878 | 8.404 | 8.393 |
+| quack → quack | 8.404 | 1.878 | 8.404 | 8.393 |
 | quic-go → quic-go | 9.011 | 8.907 | 9.015 | 8.907 |
-| quic-go → m-quic | 8.723 | 8.619 | 8.727 | 8.619 |
-| m-quic → quic-go | 8.675 | 2.285 | 8.675 | 8.692 |
+| quic-go → quack | 8.723 | 8.619 | 8.727 | 8.619 |
+| quack → quic-go | 8.675 | 2.285 | 8.675 | 8.692 |
 
 The counters cover the quack sender. A spurious loss is a tracked lost packet that the peer later acknowledges. Congestion events count CUBIC loss reductions, including reductions later undone. The quack clients recorded zero for all three counters.
 
 | Server → client | Link | Spurious losses before → after | Congestion events before → after | Undos before → after |
 | --- | --- | ---: | ---: | ---: |
-| m-quic → m-quic | Baseline | 0 → 0 | 5 → 5 | 0 → 0 |
-| m-quic → m-quic | Reordered | 29 → 3 | 28 → 7 | 0 → 2 |
-| m-quic → quic-go | Baseline | 0 → 0 | 5 → 5 | 0 → 0 |
-| m-quic → quic-go | Reordered | 23 → 3 | 22 → 8 | 0 → 3 |
+| quack → quack | Baseline | 0 → 0 | 5 → 5 | 0 → 0 |
+| quack → quack | Reordered | 29 → 3 | 28 → 7 | 0 → 2 |
+| quack → quic-go | Baseline | 0 → 0 | 5 → 5 | 0 → 0 |
+| quack → quic-go | Reordered | 23 → 3 | 22 → 8 | 0 → 3 |
 
 With quack on both ends, the higher sending rate gives more datagrams an opportunity to overtake a delayed one. The count rises from 54 to 190 while goodput recovers to within 0.2% of baseline. The test requires at least 7 Mbit/s and a CUBIC undo for the reordered quack self-pair. quic-go pairings verify transfer completion and SHA-256.
 
@@ -78,10 +78,10 @@ The table reports the median per-flow goodput and the observed share and JFI ran
 
 | Flow A / B | Queue | A / B goodput (Mbit/s) | A share | Jain index |
 | --- | --- | ---: | ---: | ---: |
-| m-quic / m-quic | Shared CoDel | 5.066 / 4.635 | 47.8–52.2% | 0.998 |
-| m-quic / m-quic | Default FQ-CoDel | 4.871 / 4.871 | 49.5–50.5% | 1.000 |
-| m-quic / quic-go | Shared CoDel | 4.514 / 5.192 | 41.1–49.8% | 0.970–1.000 |
-| quic-go / m-quic | Shared CoDel | 5.070 / 4.656 | 51.4–57.5% | 0.978–0.999 |
+| quack / quack | Shared CoDel | 5.066 / 4.635 | 47.8–52.2% | 0.998 |
+| quack / quack | Default FQ-CoDel | 4.871 / 4.871 | 49.5–50.5% | 1.000 |
+| quack / quic-go | Shared CoDel | 4.514 / 5.192 | 41.1–49.8% | 0.970–1.000 |
+| quic-go / quack | Shared CoDel | 5.070 / 4.656 | 51.4–57.5% | 0.978–0.999 |
 | quic-go / quic-go | Shared CoDel | 4.861 / 4.849 | 47.9–53.6% | 0.995–1.000 |
 
 The shared queue and default FQ-CoDel cases each enforce Jain's fairness index of at least 0.90. Every case checks per-flow progress and at least 7 Mbit/s aggregate goodput. Median quack goodput share was 46.5% when it started first and 47.9% when quic-go started first.

@@ -58,7 +58,7 @@ else
     peer="$server_ip:$port"
 fi
 
-impls=(m-quic quicly quic-go)
+impls=(quack quicly quic-go)
 if (( ${#pairs[@]} == 0 )); then
     for server in "${impls[@]}"; do
         for client in "${impls[@]}"; do
@@ -68,7 +68,7 @@ if (( ${#pairs[@]} == 0 )); then
 fi
 declare -A seen_pairs=() seen_sizes=()
 for pair in "${pairs[@]}"; do
-    [[ $pair =~ ^(m-quic|quicly|quic-go):(m-quic|quicly|quic-go)$ ]] || die "Invalid pair: $pair"
+    [[ $pair =~ ^(quack|quicly|quic-go):(quack|quicly|quic-go)$ ]] || die "Invalid pair: $pair"
     [[ ! ${seen_pairs[$pair]+set} ]] || die "Duplicate pair: $pair"
     seen_pairs[$pair]=1
     if [[ $pair == *quicly* && $server_ip == *:* ]]; then

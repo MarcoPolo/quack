@@ -14,7 +14,7 @@ import (
 
 func TestSparseFileTransfer(t *testing.T) {
 	size := int64(50 << 20)
-	if os.Getenv("MQUIC_LARGE_TRANSFER") == "1" {
+	if os.Getenv("QUACK_LARGE_TRANSFER") == "1" {
 		size = 1 << 30
 	}
 	dir := t.TempDir()

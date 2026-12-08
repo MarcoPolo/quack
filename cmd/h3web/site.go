@@ -21,14 +21,14 @@ import (
 
 const (
 	gitRepo       = "quack.git"
-	legacyGitRepo = "m-quic.git"
 	vanityDomain  = "quack.marcopolo.io"
-	cloneURL      = "https://" + vanityDomain + "/" + gitRepo
+	defaultGoRepo = "https://github.com/MarcoPolo/quack"
 	challengePath = "/.well-known/acme-challenge/"
 
 	vanityPage = `<!doctype html>
 <html><head>
-<meta name="go-import" content="` + vanityDomain + ` git ` + cloneURL + `">
+<meta name="go-import" content="` + vanityDomain + ` git %[1]s">
+<meta name="go-source" content="` + vanityDomain + ` %[1]s %[1]s/tree/main{/dir} %[1]s/blob/main{/dir}/{file}#L{line}">
 </head><body>go get ` + vanityDomain + `</body></html>
 `
 )
@@ -37,6 +37,7 @@ type site struct {
 	static, git *os.Root
 	domains     []string
 	port        string
+	goRepo      string
 }
 
 func hostname(authority string) string {
@@ -135,7 +136,8 @@ func (s site) route(method string, target *url.URL, host, proto string, earlyDat
 	if target.RawQuery != "" && strings.EqualFold(strings.TrimSuffix(hostname(host), "."), vanityDomain) {
 		query := target.Query()
 		if value := query.Get("go-get"); value == "1" || (value == "" && query.Has("go-get")) {
-			return ok("text/html; charset=utf-8", io.NopCloser(strings.NewReader(vanityPage)))
+			page := fmt.Sprintf(vanityPage, html.EscapeString(s.goRepo))
+			return ok("text/html; charset=utf-8", io.NopCloser(strings.NewReader(page)))
 		}
 	}
 	repo, gitName, _ := strings.Cut(strings.TrimPrefix(target.Path, "/"), "/")
@@ -153,9 +155,9 @@ func (s site) route(method string, target *url.URL, host, proto string, earlyDat
 <p>A from-scratch Go QUIC and HTTP/3 stack. This page was served over %s.</p>
 %s<pre>git clone %s</pre>
 </html>
-`, html.EscapeString(proto), early, cloneURL)
+`, html.EscapeString(proto), early, defaultGoRepo)
 		return ok("text/html; charset=utf-8", io.NopCloser(strings.NewReader(page)))
-	case repo == gitRepo || repo == legacyGitRepo:
+	case repo == gitRepo:
 		if s.git != nil {
 			return gitFile(s.git, gitName)
 		}
