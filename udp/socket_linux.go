@@ -27,6 +27,11 @@ type multiHeader struct {
 type linuxSocket struct {
 	plainSocket
 	raw                            syscall.RawConn
+	readFn, writeFn, gsoFn         func(uintptr) bool
+	readResult, writeResult        syscallResult
+	sendCount                      int
+	gsoHeader                      unix.Msghdr
+	gsoControl                     [32]byte
 	to                             unix.RawSockaddrAny
 	toLen                          uint32
 	sendBatch, recvBatch, gso, gro bool
@@ -39,6 +44,21 @@ type linuxSocket struct {
 	oob                            [batchSize][96]byte
 	groData                        [batchSize][]byte
 	cursor, queued, offset         int
+}
+
+type syscallResult struct {
+	n     uintptr
+	errno syscall.Errno
+}
+
+func (r syscallResult) result(err error) (int, error) {
+	if err != nil {
+		return 0, err
+	}
+	if r.errno != 0 {
+		return 0, r.errno
+	}
+	return int(r.n), nil
 }
 
 func newPacketSocket(conn net.PacketConn, peer netip.AddrPort) (*linuxSocket, error) {
@@ -87,6 +107,7 @@ func newSocket(conn *net.UDPConn, peer netip.AddrPort) (*linuxSocket, error) {
 		return nil, err
 	}
 	s.raw = raw
+	s.readFn, s.writeFn, s.gsoFn = s.recvMmsg, s.sendMmsg, s.sendGSOMessage
 	raw.Control(func(fd uintptr) {
 		s.gro = unix.SetsockoptInt(int(fd), unix.IPPROTO_UDP, unix.UDP_GRO, 1) == nil
 	})
@@ -224,7 +245,7 @@ func (s *linuxSocket) send(out []quic.Datagram) error {
 	return nil
 }
 func (s *linuxSocket) sendGSO(out []quic.Datagram, size int) error {
-	var oob [32]byte
+	oob := s.gsoControl[:]
 	h := (*unix.Cmsghdr)(unsafe.Pointer(&oob[0]))
 	h.SetLen(unix.CmsgLen(2))
 	h.Level = unix.IPPROTO_UDP
@@ -235,32 +256,34 @@ func (s *linuxSocket) sendGSO(out []quic.Datagram, size int) error {
 		s.sendVec[i].Base = &d.Data[0]
 		s.sendVec[i].SetLen(len(d.Data))
 	}
-	msg := unix.Msghdr{
+	s.gsoHeader = unix.Msghdr{
 		Name: (*byte)(unsafe.Pointer(&s.to)), Namelen: s.toLen,
 		Iov: &s.sendVec[0], Control: &oob[0],
 	}
-	msg.SetIovlen(len(out))
-	msg.SetControllen(unix.CmsgSpace(2))
-	var op syscall.Errno
-	err := s.raw.Write(func(fd uintptr) bool {
-		_, _, op = unix.Syscall(unix.SYS_SENDMSG, fd, uintptr(unsafe.Pointer(&msg)), unix.MSG_DONTWAIT)
-		runtime.KeepAlive(s)
-		if op == unix.EAGAIN {
-			if s.sendStats != nil {
-				s.sendStats.EAGAINWaits++
-			}
-			return false
-		}
-		return op != unix.EINTR
-	})
-	if err != nil {
-		return err
-	}
-	if op != 0 {
-		return op
-	}
-	return nil
+	s.gsoHeader.SetIovlen(len(out))
+	s.gsoHeader.SetControllen(unix.CmsgSpace(2))
+	err := s.raw.Write(s.gsoFn)
+	_, err = s.writeResult.result(err)
+	clear(s.sendVec[:len(out)])
+	return err
 }
+
+func (s *linuxSocket) sendGSOMessage(fd uintptr) bool {
+	_, _, s.writeResult.errno = unix.Syscall(unix.SYS_SENDMSG, fd, uintptr(unsafe.Pointer(&s.gsoHeader)), unix.MSG_DONTWAIT)
+	runtime.KeepAlive(s)
+	return s.sendReady()
+}
+
+func (s *linuxSocket) sendReady() bool {
+	if s.writeResult.errno == unix.EAGAIN {
+		if s.sendStats != nil {
+			s.sendStats.EAGAINWaits++
+		}
+		return false
+	}
+	return s.writeResult.errno != unix.EINTR
+}
+
 func (s *linuxSocket) sendMessages(out []quic.Datagram) (int, error) {
 	for i, d := range out {
 		s.sendVec[i].Base = &d.Data[0]
@@ -269,7 +292,10 @@ func (s *linuxSocket) sendMessages(out []quic.Datagram) (int, error) {
 		h.SetIovlen(1)
 		s.sendHeaders[i] = multiHeader{header: h}
 	}
-	return s.mmsg(false, len(out))
+	s.sendCount = len(out)
+	err := s.raw.Write(s.writeFn)
+	clear(s.sendVec[:len(out)])
+	return s.writeResult.result(err)
 }
 func (s *linuxSocket) receive(in *batch) (int, error) {
 	for {
@@ -310,7 +336,8 @@ func (s *linuxSocket) receive(in *batch) (int, error) {
 			h.SetControllen(len(s.oob[i]))
 			s.messages[i] = multiHeader{header: h}
 		}
-		n, err := s.mmsg(true, batchSize)
+		err := s.raw.Read(s.readFn)
+		n, err := s.readResult.result(err)
 		if err != nil {
 			if !isTimeout(err) && unsupported(err) {
 				s.recvBatch = false
@@ -378,35 +405,16 @@ func (s *linuxSocket) unpack(in *batch) int {
 	}
 	return n
 }
-func (s *linuxSocket) mmsg(read bool, count int) (int, error) {
-	wait := s.raw.Write
-	op := uintptr(unix.SYS_SENDMMSG)
-	messages := &s.sendHeaders[0]
-	if read {
-		wait = s.raw.Read
-		op = unix.SYS_RECVMMSG
-		messages = &s.messages[0]
-	}
-	var n uintptr
-	var errno syscall.Errno
-	err := wait(func(fd uintptr) bool {
-		n, _, errno = unix.Syscall6(op, fd, uintptr(unsafe.Pointer(messages)), uintptr(count), unix.MSG_DONTWAIT, 0, 0)
-		runtime.KeepAlive(s)
-		if errno == unix.EAGAIN {
-			if !read && s.sendStats != nil {
-				s.sendStats.EAGAINWaits++
-			}
-			return false
-		}
-		return errno != unix.EINTR
-	})
-	if err != nil {
-		return 0, err
-	}
-	if errno != 0 {
-		return 0, errno
-	}
-	return int(n), nil
+func (s *linuxSocket) recvMmsg(fd uintptr) bool {
+	s.readResult.n, _, s.readResult.errno = unix.Syscall6(unix.SYS_RECVMMSG, fd, uintptr(unsafe.Pointer(&s.messages[0])), batchSize, unix.MSG_DONTWAIT, 0, 0)
+	runtime.KeepAlive(s)
+	return s.readResult.errno != unix.EAGAIN && s.readResult.errno != unix.EINTR
+}
+
+func (s *linuxSocket) sendMmsg(fd uintptr) bool {
+	s.writeResult.n, _, s.writeResult.errno = unix.Syscall6(unix.SYS_SENDMMSG, fd, uintptr(unsafe.Pointer(&s.sendHeaders[0])), uintptr(s.sendCount), unix.MSG_DONTWAIT, 0, 0)
+	runtime.KeepAlive(s)
+	return s.sendReady()
 }
 
 func (s *linuxSocket) close() {
