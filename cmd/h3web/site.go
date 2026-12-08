@@ -133,10 +133,14 @@ func (s site) route(method string, target *url.URL, host, proto string, earlyDat
 	if target == nil {
 		return missing
 	}
+	goRepo := s.goRepo
+	if goRepo == "" {
+		goRepo = defaultGoRepo
+	}
 	if target.RawQuery != "" && strings.EqualFold(strings.TrimSuffix(hostname(host), "."), vanityDomain) {
 		query := target.Query()
 		if value := query.Get("go-get"); value == "1" || (value == "" && query.Has("go-get")) {
-			page := fmt.Sprintf(vanityPage, html.EscapeString(s.goRepo))
+			page := fmt.Sprintf(vanityPage, html.EscapeString(goRepo))
 			return ok("text/html; charset=utf-8", io.NopCloser(strings.NewReader(page)))
 		}
 	}
@@ -155,7 +159,7 @@ func (s site) route(method string, target *url.URL, host, proto string, earlyDat
 <p>A from-scratch Go QUIC and HTTP/3 stack. This page was served over %s.</p>
 %s<pre>git clone %s</pre>
 </html>
-`, html.EscapeString(proto), early, defaultGoRepo)
+`, html.EscapeString(proto), early, html.EscapeString(goRepo))
 		return ok("text/html; charset=utf-8", io.NopCloser(strings.NewReader(page)))
 	case repo == gitRepo:
 		if s.git != nil {

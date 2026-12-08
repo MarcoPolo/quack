@@ -371,6 +371,28 @@ func TestCustomGoRepo(t *testing.T) {
 	}
 }
 
+func TestGoRepoPages(t *testing.T) {
+	const customRepo = "https://git.example.org/team/project"
+	for _, test := range []struct {
+		configured string
+		path       string
+		want       string
+	}{
+		{customRepo, "/", "<pre>git clone " + customRepo + "</pre>"},
+		{"", "/", "<pre>git clone " + defaultGoRepo + "</pre>"},
+		{"", "/pkg?go-get=1", `name="go-import" content="quack.marcopolo.io git ` + defaultGoRepo + `"`},
+		{"", "/pkg?go-get=1", `name="go-source" content="quack.marcopolo.io ` + defaultGoRepo + " "},
+	} {
+		app := site{port: "443", goRepo: test.configured}
+		req := httptest.NewRequest("GET", "https://quack.marcopolo.io"+test.path, nil)
+		resp := httptest.NewRecorder()
+		app.ServeHTTP(resp, req)
+		if resp.Code != http.StatusOK || !strings.Contains(resp.Body.String(), test.want) {
+			t.Errorf("repository %q, path %s: want %q, got status %d and body %q", test.configured, test.path, test.want, resp.Code, resp.Body)
+		}
+	}
+}
+
 func TestInvalidGoRepo(t *testing.T) {
 	for _, repo := range []string{"", "http://example.org/repo", "https:/repo", "https://example.org/my repo", "https://example.org/repo?query", "https://example.org/repo#fragment"} {
 		if err := run(t.Context(), options{goRepo: repo}); err == nil || !strings.Contains(err.Error(), "-go-repo must be an HTTPS repository URL") {

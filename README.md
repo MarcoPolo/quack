@@ -1,5 +1,7 @@
 # quack
 
+*“If it quacks like a quic and looks like a quic…”*
+
 A from-scratch QUIC v1 and v2 transport with a caller-driven core, Linux UDP adapter, and hq-interop file transfer. See [DESIGN.md](DESIGN.md) for the API, ownership rules, and current limits.
 
 Add the module to a Go project with `go get quack.marcopolo.io@latest`.
