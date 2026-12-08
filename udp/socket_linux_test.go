@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"testing"
 	"time"
+	"unsafe"
 
 	"golang.org/x/sys/unix"
 
@@ -305,6 +306,38 @@ func TestLinuxSocketDeadlineAlloc(t *testing.T) {
 		}
 	}); allocs != 0 {
 		t.Fatalf("allocations per deadline = %g, want 0", allocs)
+	}
+}
+
+func TestLinuxSocketScopedAddressAlloc(t *testing.T) {
+	nic, err := net.InterfaceByName("lo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ip := netip.MustParseAddr("fe80::1")
+	var raw unix.RawSockaddrAny
+	addr := (*unix.RawSockaddrInet6)(unsafe.Pointer(&raw))
+	addr.Family, addr.Addr, addr.Scope_id = unix.AF_INET6, ip.As16(), uint32(nic.Index)
+	peer := netip.AddrPortFrom(ip.WithZone(nic.Name), 4433)
+	other := netip.AddrPortFrom(peer.Addr(), 4434)
+	networkPort(&addr.Port, peer.Port())
+	s := linuxSocket{ipv6: true}
+	if allocs := testing.AllocsPerRun(100, func() {
+		if got := s.address(&raw); got != peer {
+			t.Fatalf("address = %v, want %v", got, peer)
+		}
+		if err := s.setPeer(peer); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.setPeer(other); err != nil {
+			t.Fatal(err)
+		}
+		to := (*unix.RawSockaddrInet6)(unsafe.Pointer(&s.to))
+		if to.Scope_id != addr.Scope_id || readPort(&to.Port) != other.Port() {
+			t.Fatalf("destination = %+v, want %v", to, other)
+		}
+	}); allocs != 0 {
+		t.Fatalf("allocations per scoped address cycle = %g, want 0", allocs)
 	}
 }
 
