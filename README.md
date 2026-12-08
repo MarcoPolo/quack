@@ -96,18 +96,6 @@ The harness counts instructions per isolated role, including its TLS handshake g
 
 ## Interoperability status
 
-Run `interop/run-local.sh` on Linux with the local peers described in [INTEROP.md](INTEROP.md). All 73 applicable local cases passed with bounded stream windows. The table below covers the local fixtures. The [official runner results](INTEROP.md#official-runner-results-at-baebf37) combine the full matrix at `932b6ba` with targeted reruns at `baebf37`. The remaining failures are Quinn client v2 negotiation, IPv6 with quicly in both roles, and a truncated amplification-limit capture with a quic-go client.
-
-| client → server | handshake | transfer | multiplexing | chacha20 | retry | resumption | zerortt | keyupdate | v2 | http3 | close | transfer-lossy |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| ours → ours | pass | pass | pass | pass | pass | pass | pass | pass | pass | ours unsupported | pass | pass |
-| ours → quicly | pass | pass | pass | pass | pass | pass | pass | pass | peer unsupported | ours unsupported | pass | pass |
-| quicly → ours | pass | pass | pass | pass | pass | pass | pass | pass | peer unsupported | ours unsupported | pass | pass |
-| ours → quinn | pass | pass | pass | pass | pass | pass | pass | pass | peer unsupported | ours unsupported | pass | pass |
-| quinn → ours | pass | pass | pass | pass | pass | pass | pass | pass | peer unsupported | ours unsupported | pass | pass |
-| ours → quic-go | pass | pass | pass | pass | pass | pass | pass | pass | pass | ours unsupported | pass | pass |
-| quic-go → ours | pass | pass | pass | pass | pass | pass | pass | pass | pass | ours unsupported | pass | pass |
-
-The v2 column covers a compatible v1-to-v2 switch between our endpoints and direct v2 in both quic-go fixture directions.
+See [INTEROP.md](INTEROP.md) for interoperability results.
 
 The [runner endpoint](run_endpoint.sh) uses the simulator base image and its `/certs`, `/www`, `/downloads`, and `/logs` mounts. Build it with `sudo docker build -t quack:local .` in an environment with Docker. [QUIC Interop Runner endpoint contract](https://github.com/quic-interop/quic-interop-runner/blob/master/quic.md)
