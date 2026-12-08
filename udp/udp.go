@@ -326,11 +326,43 @@ func readDeadline(ctx context.Context, t time.Time) time.Time {
 	return t
 }
 func isTimeout(err error) bool {
-	if e, ok := err.(net.Error); ok {
-		return e.Timeout()
+	e, ok := timeoutError(err)
+	return ok && e.Timeout()
+}
+
+// Match errors.As traversal order, including the first match in a joined error.
+func timeoutError(err error) (net.Error, bool) {
+	for err != nil {
+		if e, ok := err.(net.Error); ok {
+			return e, true
+		}
+		if custom, ok := err.(interface{ As(any) bool }); ok {
+			if e, ok := asTimeoutError(custom); ok {
+				return e, true
+			}
+		}
+		switch wrapped := err.(type) {
+		case interface{ Unwrap() error }:
+			err = wrapped.Unwrap()
+		case interface{ Unwrap() []error }:
+			for _, child := range wrapped.Unwrap() {
+				if e, ok := timeoutError(child); ok {
+					return e, true
+				}
+			}
+			return nil, false
+		default:
+			return nil, false
+		}
 	}
+	return nil, false
+}
+
+func asTimeoutError(custom interface{ As(any) bool }) (net.Error, bool) {
+	// Only user-defined As methods need an addressable interface target.
 	var e net.Error
-	return err != nil && errors.As(err, &e) && e.Timeout()
+	ok := custom.As(&e)
+	return e, ok
 }
 
 // ErrActiveMigrationDisabled is returned when the peer forbids a local address change.
