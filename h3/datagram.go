@@ -17,12 +17,40 @@ var ErrDatagramsUnavailable = errors.New("h3: HTTP Datagrams unavailable")
 
 type httpDatagram struct {
 	id   uint64
-	data []byte
+	size int
+	data [sessionScratchSize]byte
+}
+
+type datagramQueue struct {
+	slots       [maxQueuedDatagrams]httpDatagram
+	head, count int
+}
+
+func (q *datagramQueue) push(id uint64, data []byte) {
+	if q.count == len(q.slots) {
+		return
+	}
+	d := &q.slots[(q.head+q.count)%len(q.slots)]
+	d.id, d.size = id, copy(d.data[:], data)
+	q.count++
+}
+
+func (q *datagramQueue) front() *httpDatagram {
+	if q == nil || q.count == 0 {
+		return nil
+	}
+	return &q.slots[q.head]
+}
+
+func (q *datagramQueue) pop() {
+	q.head = (q.head + 1) % len(q.slots)
+	q.count--
 }
 
 func (s *session) enableDatagramRequest(id uint64) {
 	if s.datagramRequests == nil {
 		s.datagramRequests = make(map[uint64]bool)
+		s.datagrams = new(datagramQueue)
 	}
 	s.datagramRequests[id] = true
 }
@@ -78,21 +106,32 @@ func (s *session) receiveDatagrams(c *quic.Conn, headersKnown func(uint64) bool)
 			}
 			continue
 		}
-		if s.datagramsReady(c) && len(s.datagrams) < maxQueuedDatagrams {
-			s.datagrams = append(s.datagrams, httpDatagram{id: id, data: append([]byte(nil), data...)})
+		if s.datagramsReady(c) {
+			s.datagrams.push(id, data)
 		}
 	}
 }
 
 func (s *session) readDatagram() (id uint64, payload []byte, ok bool) {
-	if len(s.datagrams) == 0 {
+	d := s.datagrams.front()
+	if d == nil {
 		return 0, nil, false
 	}
-	d := s.datagrams[0]
-	copy(s.datagrams, s.datagrams[1:])
-	s.datagrams[len(s.datagrams)-1] = httpDatagram{}
-	s.datagrams = s.datagrams[:len(s.datagrams)-1]
-	return d.id, d.data, true
+	s.datagrams.pop()
+	return d.id, append([]byte(nil), d.data[:d.size]...), true
+}
+
+func (s *session) readDatagramInto(dst []byte) (id uint64, n int, ok bool) {
+	d := s.datagrams.front()
+	if d == nil {
+		return 0, 0, false
+	}
+	if len(dst) < d.size {
+		return d.id, d.size, false
+	}
+	copy(dst, d.data[:d.size])
+	s.datagrams.pop()
+	return d.id, d.size, true
 }
 
 // WriteDatagram queues an HTTP Datagram on an open DATAGRAM request.
@@ -113,4 +152,16 @@ func (r *Responder) WriteDatagram(c *quic.Conn, id uint64, p []byte) error {
 // ReadDatagram takes the next HTTP Datagram received by Step.
 func (r *Responder) ReadDatagram() (id uint64, payload []byte, ok bool) {
 	return r.session.readDatagram()
+}
+
+// ReadDatagramInto copies and consumes the next HTTP Datagram received by Step.
+// If dst is too short, it returns the stream ID and required size with ok false.
+func (cl *Client) ReadDatagramInto(dst []byte) (id uint64, n int, ok bool) {
+	return cl.session.readDatagramInto(dst)
+}
+
+// ReadDatagramInto copies and consumes the next HTTP Datagram received by Step.
+// If dst is too short, it returns the stream ID and required size with ok false.
+func (r *Responder) ReadDatagramInto(dst []byte) (id uint64, n int, ok bool) {
+	return r.session.readDatagramInto(dst)
 }

@@ -290,3 +290,46 @@ func TestServerDatagramSettingsDirection(t *testing.T) {
 		})
 	}
 }
+
+func TestHTTPDatagramAlloc(t *testing.T) {
+	client, server, cl, r, step := newDatagramSession(t)
+	id, err := cl.RequestDatagrams(client, "/messages")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var buf [32]byte
+	payload := []byte("message")
+	exchange := func(write func(*quic.Conn, uint64, []byte) error, c *quic.Conn, read func([]byte) (uint64, int, bool)) {
+		t.Helper()
+		if err := write(c, id, payload); err != nil {
+			t.Fatal(err)
+		}
+		for range 100 {
+			step()
+			gotID, n, ok := read(nil)
+			if !ok && n == 0 {
+				continue
+			}
+			if gotID != id || n != len(payload) || ok {
+				t.Fatalf("short read = (%d, %d, %t), want (%d, %d, false)", gotID, n, ok, id, len(payload))
+			}
+			gotID, n, ok = read(buf[:])
+			if gotID != id || !ok || !bytes.Equal(buf[:n], payload) {
+				t.Fatalf("datagram = (%d, %q, %t)", gotID, buf[:n], ok)
+			}
+			return
+		}
+		t.Fatal("no HTTP Datagram received")
+	}
+	roundTrip := func() {
+		exchange(cl.WriteDatagram, client, r.ReadDatagramInto)
+		exchange(r.WriteDatagram, server, cl.ReadDatagramInto)
+	}
+	// Complete request setup and cycle through the transport's reusable slots.
+	for range 2 * maxQueuedDatagrams {
+		roundTrip()
+	}
+	if allocs := testing.AllocsPerRun(100, roundTrip); allocs != 0 {
+		t.Fatalf("allocations per round trip = %g, want 0", allocs)
+	}
+}

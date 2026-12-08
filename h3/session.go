@@ -4,6 +4,8 @@ import "quack.marcopolo.io/quic"
 
 const ALPN = "h3"
 
+const sessionScratchSize = 16 << 10
+
 const (
 	controlStream = 0
 	encoderStream = 2
@@ -29,13 +31,13 @@ type session struct {
 	peerDatagrams      bool
 	settingsEnd        uint64
 	datagramRequests   map[uint64]bool
-	datagrams          []httpDatagram
+	datagrams          *datagramQueue
 	frameType          uint64
 	metadata           []byte
 	goaway, sentGoaway bool
 	goawayID           uint64
 	maxPushID          uint64
-	scratch            [16 << 10]byte
+	scratch            [sessionScratchSize]byte
 }
 
 func criticalIndex(typ uint64) int {
